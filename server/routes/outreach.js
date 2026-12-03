@@ -75,7 +75,7 @@ module.exports = function outreachRoutes(deps) {
   r.get('/overview', handle(async () => {
     const settings = await out.getOutreachSettings(db);
     const senders = await out.marketSenders(deps, settings);
-    const mailboxes = (await db.query('SELECT id, email, from_name, status, last_error, verified_at, created_at FROM mailboxes ORDER BY created_at')).rows;
+    const mailboxes = (await db.query('SELECT id, email AS from_email, from_name, status, last_error, verified_at, created_at FROM mailboxes ORDER BY created_at')).rows;
     const emails = new Map((await db.query('SELECT * FROM emails')).rows.map(e => [e.channel_id, e]));
     const items = priority.rankCandidates(await listCandidates(db)).map(row => itemOf(row, emails.get(row.id)));
     const st = (list) => items.filter(i => list.includes(i.contact?.status)).length;
