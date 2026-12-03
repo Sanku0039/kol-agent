@@ -15,6 +15,7 @@ const work = require('./channel-work');
 const { saveContacts } = require('./outreach');
 const { startSendQueue } = require('./send-queue');
 const { startReplySync } = require('./reply-sync');
+const { startScheduler } = require('./agent');
 
 function buildDeps(config, overrides = {}) {
   const db = overrides.db || openDb(config.dbPath);
@@ -37,7 +38,7 @@ function buildDeps(config, overrides = {}) {
   deps.enrich = (rows) => work.enrichChannels(deps, rows, { onEvidence: (row, ev) => saveContacts(db, row.id, ev) });
   deps.reviewChannels = (rows, opts) => work.reviewChannels(deps, rows, opts);
   deps.startBackground = () => {
-    const stops = [startSendQueue(deps), startReplySync(deps)];
+    const stops = [startSendQueue(deps), startReplySync(deps), startScheduler(deps)];
     return () => stops.forEach(s => s());
   };
   deps.routes = buildRoutes(deps);
@@ -50,6 +51,7 @@ function buildRoutes(deps) {
   add('/settings', './routes/settings');
   add('/discovery', './routes/discovery');
   add('/outreach', './routes/outreach');
+  add('/agent', './routes/agent');
   return mounts;
 }
 

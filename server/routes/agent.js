@@ -1,0 +1,79 @@
+const express = require('express');
+const { handle } = require('./http');
+const { fail } = require('../util');
+const kolAgent = require('../kol-agent');
+const agent = require('../agent');
+const out = require('../outreach');
+const { MARKETS } = require('../outreach-email');
+
+module.exports = function agentRoutes(deps) {
+  const { db, youtube, llm, quota } = deps;
+  const r = express.Router();
+
+  /** Header strip: each Gmail in use, the markets it sends for, today's count. */
+  async function todayPerSender(outreach) {
+    const senders = await out.marketSenders(deps, outreach);
+    const usage = await out.sendsTodayBySender(db);
+    const keys = new Map();
+    for (const m of MARKETS) {
+      const ms = senders.markets[m];
+      if (!ms.key) continue;
+      const row = keys.get(ms.key) || { key: ms.key, from: ms.from, configured: ms.configured, markets: [], paused: [] };
+      (outreach.send_markets.includes(m) ? row.markets : row.paused).push(m);
+      keys.set(ms.key, row);
+    }
+    return {
+      senders: [...keys.values()].map(x => ({ ...x, ...(usage[x.key] || { sent: 0, queued: 0 }) })),
+      no_sender: MARKETS.filter(m => !senders.markets[m].key),
+      market_senders: senders.markets,
+    };
+  }
+
+  r.get('/overview', handle(async () => {
+    const settings = await agent.getAgentSettings(db);
+    const outreach = await out.getOutreachSettings(db);
+    const per = await todayPerSender(outreach);
+    const sender = per.market_senders[settings.market] || { configured: false };
+    const runs = (await db.query('SELECT * FROM agent_runs ORDER BY created_at DESC LIMIT 10')).rows.map(agent.runRow);
+    return {
+      settings,
+      default_keywords: kolAgent.DEFAULT_KEYWORDS,
+      estimate_quota: kolAgent.estimateQuota(settings.keywords),
+      quota: quota.status(),
+      ready: { youtube: youtube.isConfigured(), llm: llm.isConfigured(), sender: !!sender.configured },
+      sender: { configured: !!sender.configured, from: sender.from || null },
+      today: {
+        ...(await out.outreachToday(db)),
+        daily_cap: outreach.daily_cap,
+        auto_send: outreach.auto_send,
+        senders: per.senders,
+        no_sender: per.no_sender,
+      },
+      running: runs.find(x => x.status === 'running') || null,
+      runs,
+    };
+  }));
+
+  r.put('/settings', handle(async (req) => {
+    const b = req.body || {};
+    const patch = {};
+    for (const k of ['market', 'keywords', 'max_new', 'schedule_enabled', 'schedule_hour_utc']) if (b[k] !== undefined) patch[k] = b[k];
+    return agent.saveAgentSettings(db, patch);
+  }));
+
+  r.post('/runs', handle(async () => {
+    const { id } = await agent.startRun(deps, 'manual');
+    return { id };
+  }));
+
+  r.get('/runs/:id', handle(async (req) => {
+    const run = agent.runRow(await db.queryOne('SELECT * FROM agent_runs WHERE id = ?', [req.params.id]));
+    if (!run) throw fail('RUN_NOT_FOUND', 'Run not found', 404);
+    return run;
+  }));
+
+  // "Stop after this step": the run checks before each step.
+  r.post('/runs/:id/stop', handle(async (req) => agent.requestStop(db, req.params.id)));
+
+  return r;
+};
