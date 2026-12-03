@@ -1,0 +1,237 @@
+/**
+ * Outreach around the pure rules in outreach-email.js: where a channel's
+ * contacts are kept, which address we write to, AI drafting, and putting
+ * approved drafts on the send schedule under each country's own Gmail.
+ *
+ * Flow: draft (AI) → the operator checks the first batch → after that, new
+ * drafts are scheduled automatically. A draft the checks flagged always
+ * waits for a person. Sends are spread under a daily cap per Gmail.
+ */
+const o = require('./outreach-email');
+const priority = require('./priority');
+const { mapLimit } = require('./llm-fit-review');
+const { extractContacts } = require('./contact-extract');
+const { getSetting, patchSetting } = require('./settings');
+const { listCandidates } = require('./channels');
+const { completeFor } = require('./channel-work');
+const { inList } = require('./db');
+const { newId, nowIso, parseJson } = require('./util');
+
+const DRAFT_CONCURRENCY = 4;
+
+function cleanOutreachSettings(raw = {}) {
+  const s = raw && typeof raw === 'object' ? raw : {};
+  return {
+    brief: o.cleanBrief(s.brief),
+    auto_send: !!s.auto_send,
+    daily_cap: Math.max(1, Math.min(200, parseInt(s.daily_cap, 10) || 40)),
+    // How many the "send" button releases at a time, per Gmail.
+    batch_size: Math.max(1, Math.min(50, parseInt(s.batch_size, 10) || 5)),
+    // Paused markets keep their drafts; nothing of theirs is sent.
+    send_markets: Array.isArray(s.send_markets) ? o.MARKETS.filter(m => s.send_markets.includes(m)) : [...o.MARKETS],
+    first_batch_sent: !!s.first_batch_sent,
+    // Each country's Gmail: a mailbox id or 'env'. null = that country does not send.
+    sender_by_market: o.cleanSenderMap(s.sender_by_market),
+  };
+}
+
+async function getOutreachSettings(db) {
+  return cleanOutreachSettings(await getSetting(db, 'outreach', {}));
+}
+
+async function saveOutreachSettings(db, patch) {
+  await patchSetting(db, 'outreach', patch);
+  return getOutreachSettings(db);
+}
+
+/** Store contacts found in a channel's public text. */
+async function saveContacts(db, channelId, ev) {
+  const contacts = extractContacts([
+    { where: 'about', text: ev.about },
+    ...(ev.videoDescriptions || []).map(text => ({ where: 'video', text })),
+  ]);
+  await db.exec(
+    `INSERT INTO channel_contacts (channel_id, data, primary_channel, checked_at) VALUES (?, ?, ?, ?)
+     ON CONFLICT(channel_id) DO UPDATE SET data = excluded.data, primary_channel = excluded.primary_channel, checked_at = excluded.checked_at`,
+    [channelId, JSON.stringify(contacts), contacts.primary.channel, nowIso()]
+  );
+  return contacts;
+}
+
+/** The address we would write to: one the operator typed, else the first public one. */
+function outreachEmailOf(row) {
+  if (row.manual_email) return { email: row.manual_email, source: 'manual' };
+  const c = typeof row.contacts === 'string' ? parseJson(row.contacts, null) : row.contacts;
+  const e = c?.emails?.[0]?.value;
+  return e ? { email: e, source: 'public' } : { email: null, source: null };
+}
+
+/**
+ * Which Gmail sends for each market. A market without one does not send;
+ * it never borrows another country's account.
+ */
+async function marketSenders({ db, mailer }, settings) {
+  const mbs = (await db.query('SELECT id, email, status FROM mailboxes')).rows;
+  const env = mailer.envSender();
+  const describe = (key) => {
+    if (!key) return { key: null, from: null, configured: false };
+    if (key === 'env') return { key, from: env.from, configured: env.configured };
+    const m = mbs.find(x => x.id === key);
+    return { key, from: m?.email || null, configured: m?.status === 'active' };
+  };
+  const markets = {};
+  for (const m of o.MARKETS) markets[m] = describe(settings.sender_by_market[m]);
+  return { markets, describe, any: Object.values(markets).some(x => x.configured) };
+}
+
+const todayUtc = (now = new Date()) => now.toISOString().slice(0, 10);
+
+/** Emails that count against a day's cap: queued, going out, or sent since `day`. */
+async function bookedSince(db, day) {
+  return (await db.query(
+    `SELECT sender_key, status, scheduled_at, sent_at FROM emails
+     WHERE status IN ('scheduled', 'sending') OR sent_at >= ?`,
+    [day]
+  )).rows;
+}
+
+/** Sent / queued today per Gmail (UTC day, the day the cap counts). */
+async function sendsTodayBySender(db, now = new Date()) {
+  const today = todayUtc(now);
+  const by = {};
+  for (const r of await bookedSince(db, today)) {
+    const g = by[r.sender_key || 'none'] || (by[r.sender_key || 'none'] = { sent: 0, queued: 0 });
+    if (r.sent_at && o.utcDay(r.sent_at) === today) g.sent++;
+    else if ((r.status === 'scheduled' && o.utcDay(r.scheduled_at) === today) || r.status === 'sending') g.queued++;
+  }
+  return by;
+}
+
+async function outreachToday(db, now = new Date()) {
+  const by = await sendsTodayBySender(db, now);
+  return Object.values(by).reduce((a, g) => ({ sent: a.sent + g.sent, queued: a.queued + g.queued }), { sent: 0, queued: 0 });
+}
+
+/**
+ * Put draft emails on the schedule, highest priority first, each under its
+ * country's Gmail and that Gmail's daily cap. Flagged drafts, paused markets
+ * and countries without a Gmail stay drafts.
+ * @returns {Array<{email_id, at, sender}>}
+ */
+async function scheduleOutreach(deps, emailIds, { limit, now = new Date() } = {}) {
+  const { db } = deps;
+  if (!emailIds.length) return [];
+  const settings = await getOutreachSettings(db);
+  const senders = await marketSenders(deps, settings);
+  const today = todayUtc(now);
+  const booked = await bookedSince(db, today);
+  const usedOnFor = (key) => (dayStartIso) => {
+    const d = dayStartIso.slice(0, 10);
+    return booked.filter(b => {
+      if (b.sender_key !== key) return false;
+      if (b.status === 'scheduled') return o.utcDay(b.scheduled_at) === d;
+      if (b.status === 'sending') return d === today;
+      return o.utcDay(b.sent_at) === d;
+    }).length;
+  };
+
+  const rows = (await listCandidates(db, `email_id IN (${inList(emailIds)}) AND email_status = 'draft'`, emailIds))
+    .filter(r => !(r.draft_issues || []).length);
+  const { picked } = o.pickBatch(priority.rankCandidates(rows), { markets: settings.send_markets });
+  const senderOf = (r) => {
+    const ms = senders.markets[o.marketOf(r.country)];
+    return ms && ms.configured ? ms.key : null;
+  };
+  const { groups } = o.groupBySender(picked, senderOf, { limit: limit || Infinity });
+
+  const scheduled = [];
+  for (const [key, group] of groups) {
+    const times = o.planSendTimes(group.length, { now, dailyCap: settings.daily_cap, usedOn: usedOnFor(key) });
+    for (let i = 0; i < group.length; i++) {
+      const res = await db.exec(
+        `UPDATE emails SET status = 'scheduled', scheduled_at = ?, sender_key = ?, error = NULL, updated_at = ?
+         WHERE id = ? AND status = 'draft'`,
+        [times[i], key, nowIso(), group[i].email_id]
+      );
+      if (res.changes) scheduled.push({ email_id: group[i].email_id, at: times[i], sender: key });
+    }
+  }
+  return scheduled.sort((a, b) => String(a.at).localeCompare(String(b.at)));
+}
+
+async function setDraftState(db, channelId, fields) {
+  const cur = await db.queryOne('SELECT channel_id FROM drafts WHERE channel_id = ?', [channelId]);
+  const at = nowIso();
+  if (!cur) {
+    await db.exec(
+      'INSERT INTO drafts (channel_id, status, issues, whatsapp, model, input_tokens, output_tokens, error, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [channelId, fields.status, fields.issues ?? null, fields.whatsapp ?? null, fields.model ?? null,
+        fields.input_tokens || 0, fields.output_tokens || 0, fields.error ?? null, at]
+    );
+    return;
+  }
+  const keys = Object.keys(fields);
+  await db.exec(
+    `UPDATE drafts SET ${keys.map(k => `${k} = ?`).join(', ')}, updated_at = ? WHERE channel_id = ?`,
+    [...keys.map(k => fields[k]), at, channelId]
+  );
+}
+
+async function markDrafting(db, channelIds) {
+  for (const id of channelIds) await setDraftState(db, id, { status: 'pending', error: null });
+}
+
+/**
+ * AI-write the first email for each channel (rows from the candidates view).
+ * @returns {{ drafted, flagged, errors, ready, scheduled, input_tokens, output_tokens, model }}
+ */
+async function draftOutreach(deps, rows) {
+  const { db, llm } = deps;
+  const settings = await getOutreachSettings(db);
+  const ready = [];
+  const usage = { drafted: 0, flagged: 0, errors: 0, input_tokens: 0, output_tokens: 0, model: null };
+  await markDrafting(db, rows.map(r => r.id));
+  await mapLimit(rows, DRAFT_CONCURRENCY, async (row) => {
+    try {
+      const { email } = outreachEmailOf(row);
+      if (!email) throw new Error('no email');
+      const pr = priority.priorityOf(row);
+      const r = await o.writeOutreach({ ...row, ...pr }, settings.brief, { complete: completeFor(llm, 'draft') });
+      usage.input_tokens += r.input_tokens || 0;
+      usage.output_tokens += r.output_tokens || 0;
+      usage.model = r.model || usage.model;
+
+      const existing = await db.queryOne('SELECT id, status FROM emails WHERE channel_id = ?', [row.id]);
+      let emailId = existing?.id;
+      if (existing && existing.status === 'draft') {
+        await db.exec('UPDATE emails SET to_email = ?, subject = ?, body = ?, updated_at = ? WHERE id = ?', [email, r.subject, r.body, nowIso(), existing.id]);
+      } else if (!existing) {
+        emailId = newId();
+        await db.exec(
+          "INSERT INTO emails (id, channel_id, to_email, subject, body, status, created_at) VALUES (?, ?, ?, ?, ?, 'draft', ?)",
+          [emailId, row.id, email, r.subject, r.body, nowIso()]
+        );
+      } else {
+        throw new Error(`already ${existing.status}`);
+      }
+      await setDraftState(db, row.id, {
+        status: 'done', error: null, issues: JSON.stringify(r.issues), whatsapp: r.whatsapp || null,
+        model: r.model || null, input_tokens: r.input_tokens || 0, output_tokens: r.output_tokens || 0,
+      });
+      usage.drafted++;
+      if (r.issues.length) usage.flagged++;
+      else ready.push(emailId);
+    } catch (e) {
+      usage.errors++;
+      await setDraftState(db, row.id, { status: 'error', error: String(e.message || e).slice(0, 500) });
+    }
+  });
+  // Once a person has checked the first batch, new clean drafts go straight on.
+  const scheduled = settings.auto_send ? await scheduleOutreach(deps, ready) : [];
+  return { ...usage, ready: ready.length, scheduled: scheduled.length };
+}
+
+module.exports = {
+  cleanOutreachSettings, getOutreachSettings, saveOutreachSettings, saveContacts, outreachEmailOf, marketSenders,
+  sendsTodayBySender, outreachToday, scheduleOutreach, draftOutreach, markDrafting, setDraftState, todayUtc,
+};

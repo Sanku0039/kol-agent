@@ -151,8 +151,9 @@ CREATE TABLE IF NOT EXISTS replies (
   to_email TEXT,
   subject TEXT,
   body TEXT,
-  message_id TEXT UNIQUE,
-  received_at TEXT
+  message_id TEXT,
+  received_at TEXT,
+  UNIQUE (message_id, email_id)
 );
 CREATE INDEX IF NOT EXISTS idx_replies_email ON replies(email_id);
 

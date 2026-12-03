@@ -1,0 +1,324 @@
+/**
+ * Email outreach: drafts to check, the send queue, replies, the stages the
+ * operator ticks after the email, and the sending Gmails.
+ */
+const express = require('express');
+const { handle } = require('./http');
+const { fail, newId, nowIso, parseJson, EMAIL_SHAPE } = require('../util');
+const { inList } = require('../db');
+const o = require('../outreach-email');
+const priority = require('../priority');
+const out = require('../outreach');
+const { listCandidates, candidatesByIds } = require('../channels');
+const { syncReplies } = require('../reply-sync');
+
+const SENT = ['sent'];
+const QUEUED = ['scheduled', 'sending'];
+
+function itemOf(r, e) {
+  const { email, source } = out.outreachEmailOf(r);
+  const contacts = r.contacts;
+  return {
+    channel_id: r.id,
+    channel_name: r.channel_name,
+    channel_url: r.channel_url,
+    country: r.country,
+    subscribers: r.subscribers ?? null,
+    avg_views: r.avg_views ?? null,
+    found_at: r.created_at,
+    source: r.source,
+    priority: r.priority,
+    priority_score: r.priority_score,
+    priority_source: r.priority_source,
+    email,
+    email_source: source,
+    contacts_checked: !!contacts,
+    primary_channel: contacts?.primary?.channel || null,
+    whatsapp: contacts?.whatsapp?.find(w => w.how !== 'phone')?.value || null,
+    whatsapp_draft: r.whatsapp_draft,
+    has_wa_groups: !!contacts?.whatsapp_groups?.length,
+    draft_status: r.draft_status,
+    draft_error: r.draft_error,
+    draft_issues: r.draft_issues || [],
+    contact: e ? {
+      id: e.id,
+      status: e.status,
+      to_email: e.to_email,
+      subject: e.subject,
+      // Only drafts carry their body (they are edited on screen); a sent
+      // email is fetched when "view email" is opened.
+      body: e.status === 'draft' ? e.body : null,
+      scheduled_send_at: e.scheduled_at,
+      sent_at: e.sent_at,
+      send_error: e.error,
+      sender_key: e.sender_key,
+      reply_at: e.reply_at,
+      reply_content: e.reply_text || null,
+      reply_analysis: parseJson(e.reply_analysis, null),
+      contacted_at: e.contacted_at || null,
+      cooperated_at: e.cooperated_at || null,
+    } : null,
+  };
+}
+
+module.exports = function outreachRoutes(deps) {
+  const { db, llm, tasks, mailer, secrets } = deps;
+  const r = express.Router();
+
+  async function draftable(channelIds, { regenerate = false } = {}) {
+    const rows = channelIds ? await candidatesByIds(db, channelIds) : await listCandidates(db);
+    return rows.filter(x => out.outreachEmailOf(x).email && o.marketOf(x.country)
+      && x.draft_status !== 'pending'
+      && (!x.email_id || (x.email_status === 'draft' && (regenerate || x.draft_status === 'error'))));
+  }
+
+  r.get('/overview', handle(async () => {
+    const settings = await out.getOutreachSettings(db);
+    const senders = await out.marketSenders(deps, settings);
+    const mailboxes = (await db.query('SELECT id, email, from_name, status, last_error, verified_at, created_at FROM mailboxes ORDER BY created_at')).rows;
+    const emails = new Map((await db.query('SELECT * FROM emails')).rows.map(e => [e.channel_id, e]));
+    const items = priority.rankCandidates(await listCandidates(db)).map(row => itemOf(row, emails.get(row.id)));
+    const st = (list) => items.filter(i => list.includes(i.contact?.status)).length;
+    const stats = {
+      total: items.length,
+      with_email: items.filter(i => i.email).length,
+      need_manual: items.filter(i => !i.email && i.contacts_checked).length,
+      unchecked: items.filter(i => !i.contacts_checked).length,
+      to_draft: items.filter(i => i.email && !i.contact && i.draft_status !== 'pending' && o.marketOf(i.country)).length,
+      drafting: items.filter(i => i.draft_status === 'pending').length,
+      drafts: st(['draft']),
+      scheduled: st(QUEUED),
+      sent: st(SENT),
+      replied: st(['replied']),
+      failed: st(['failed']),
+    };
+    return {
+      settings,
+      env_sender: mailer.envSender(),
+      mailboxes,
+      market_senders: senders.markets,
+      today: await out.sendsTodayBySender(db),
+      items,
+      stats,
+    };
+  }));
+
+  r.put('/settings', handle(async (req) => {
+    const b = req.body || {};
+    const before = await out.getOutreachSettings(db);
+    const patch = {};
+    if (b.brief && typeof b.brief === 'object') patch.brief = o.cleanBrief(b.brief);
+    if (typeof b.auto_send === 'boolean') patch.auto_send = b.auto_send;
+    if (b.daily_cap !== undefined) patch.daily_cap = b.daily_cap;
+    if (b.batch_size !== undefined) patch.batch_size = b.batch_size;
+    if (Array.isArray(b.send_markets)) patch.send_markets = o.MARKETS.filter(m => b.send_markets.includes(m));
+    let changed = [];
+    if (b.sender_by_market && typeof b.sender_by_market === 'object') {
+      const next = o.cleanSenderMap({ ...before.sender_by_market, ...b.sender_by_market });
+      for (const m of o.MARKETS) {
+        const v = next[m];
+        if (v === 'env' && !mailer.envSender().configured) throw fail('NO_SENDER', 'No .env Gmail configured');
+        if (v && v !== 'env' && !(await db.queryOne('SELECT id FROM mailboxes WHERE id = ?', [v]))) throw fail('MAILBOX_NOT_FOUND', `Gmail not found for ${m}`, 404);
+      }
+      if (o.duplicateSenders(next).length) throw fail('SENDER_TAKEN', 'A Gmail can send for one country only', 409);
+      patch.sender_by_market = next;
+      changed = o.MARKETS.filter(m => before.sender_by_market[m] !== next[m]);
+    }
+    const saved = await out.saveOutreachSettings(db, patch);
+
+    // Queued emails of a market that was paused, or whose Gmail changed, go
+    // back to draft; the changed ones are planned again under the new Gmail.
+    const paused = before.send_markets.filter(m => !saved.send_markets.includes(m));
+    const affected = [...new Set([...paused, ...changed])];
+    let replanned = 0;
+    if (affected.length) {
+      const ids = (await db.query(
+        "SELECT e.id, c.country FROM emails e JOIN channels c ON c.id = e.channel_id WHERE e.status = 'scheduled'"
+      )).rows.filter(x => affected.includes(o.marketOf(x.country))).map(x => x.id);
+      if (ids.length) {
+        await db.exec(`UPDATE emails SET status = 'draft', scheduled_at = NULL WHERE status = 'scheduled' AND id IN (${inList(ids)})`, ids);
+        replanned = (await out.scheduleOutreach(deps, ids)).length;
+      }
+    }
+    return { ...saved, replanned };
+  }));
+
+  // AI-write first emails (all channels that can have one, or the ids given).
+  r.post('/drafts', handle(async (req) => {
+    if (!llm.isConfigured()) throw fail('LLM_NOT_CONFIGURED', 'No LLM configured');
+    const ids = Array.isArray(req.body?.channel_ids) ? req.body.channel_ids.map(String) : null;
+    const rows = await draftable(ids, { regenerate: !!req.body?.regenerate });
+    if (!rows.length) return { queued: 0 };
+    await out.markDrafting(db, rows.map(x => x.id));
+    tasks.run('drafts', () => out.draftOutreach(deps, rows));
+    return { queued: rows.length };
+  }));
+
+  // A person edited the draft: it is no longer held back by the checks.
+  r.patch('/emails/:id', handle(async (req) => {
+    const subject = String(req.body?.subject || '').trim();
+    const body = String(req.body?.body || '').trim();
+    if (!subject || !body) throw fail('BAD_DRAFT', 'subject and body are required');
+    const res = await db.exec(
+      "UPDATE emails SET subject = ?, body = ?, updated_at = ? WHERE id = ? AND status = 'draft'",
+      [subject.slice(0, 200), body.slice(0, 5000), nowIso(), req.params.id]
+    );
+    if (!res.changes) throw fail('NOT_DRAFT', 'Only drafts can be edited', 409);
+    await db.exec("UPDATE drafts SET issues = '[]' WHERE channel_id = (SELECT channel_id FROM emails WHERE id = ?)", [req.params.id]);
+    return { ok: true };
+  }));
+
+  // The operator approves a batch (the first one after reading it) and may
+  // switch on auto-send for everything drafted afterwards.
+  r.post('/send', handle(async (req) => {
+    const settings = await out.getOutreachSettings(db);
+    if (!(await out.marketSenders(deps, settings)).any) throw fail('NO_SENDER', 'No country has a sending Gmail yet');
+    const ids = Array.isArray(req.body?.email_ids) ? req.body.email_ids.map(String).slice(0, 500) : [];
+    if (!ids.length) throw fail('NO_EMAILS', 'email_ids required');
+    const scheduled = await out.scheduleOutreach(deps, ids, { limit: settings.batch_size });
+    const patch = { first_batch_sent: true };
+    if (req.body?.enable_auto === true) patch.auto_send = true;
+    return {
+      scheduled: scheduled.length,
+      first_at: scheduled[0]?.at || null,
+      last_at: scheduled[scheduled.length - 1]?.at || null,
+      settings: await out.saveOutreachSettings(db, patch),
+    };
+  }));
+
+  // The email exactly as it went out.
+  r.get('/emails/:id', handle(async (req) => {
+    const e = await db.queryOne('SELECT id, to_email, subject, body, status, sent_at FROM emails WHERE id = ?', [req.params.id]);
+    if (!e) throw fail('EMAIL_NOT_FOUND', 'Email not found', 404);
+    return e;
+  }));
+
+  // Stages after the email: the creator reached us on chat ("contacted"),
+  // then the deal was agreed ("cooperated"). Cooperated implies contacted;
+  // un-ticking contacted clears both.
+  r.put('/emails/:id/stage', handle(async (req) => {
+    const { contacted, cooperated } = req.body || {};
+    if (typeof contacted !== 'boolean' && typeof cooperated !== 'boolean') throw fail('BAD_STAGE', 'contacted or cooperated (boolean) required');
+    const e = await db.queryOne('SELECT id, contacted_at, cooperated_at FROM emails WHERE id = ?', [req.params.id]);
+    if (!e) throw fail('EMAIL_NOT_FOUND', 'Email not found', 404);
+    const now = nowIso();
+    let contactedAt = e.contacted_at || null;
+    let cooperatedAt = e.cooperated_at || null;
+    if (contacted === true) contactedAt = contactedAt || now;
+    if (contacted === false) { contactedAt = null; cooperatedAt = null; }
+    if (cooperated === true) { cooperatedAt = cooperatedAt || now; contactedAt = contactedAt || now; }
+    if (cooperated === false) cooperatedAt = null;
+    await db.exec('UPDATE emails SET contacted_at = ?, cooperated_at = ?, updated_at = ? WHERE id = ?', [contactedAt, cooperatedAt, now, e.id]);
+    return { id: e.id, contacted_at: contactedAt, cooperated_at: cooperatedAt };
+  }));
+
+  // Read the inboxes now instead of waiting for the next tick.
+  r.post('/replies/sync', handle(async () => {
+    const res = await (deps.syncReplies || ((d) => syncReplies(d)))(deps);
+    return { checked: res.checked, replies: res.replies, bounces: res.bounces, errors: res.errors.map(x => x.error) };
+  }));
+
+  // After fixing a Gmail, put the failed (not bounced) emails back on the schedule.
+  r.post('/retry-failed', handle(async () => {
+    const settings = await out.getOutreachSettings(db);
+    if (!(await out.marketSenders(deps, settings)).any) throw fail('NO_SENDER', 'No country has a sending Gmail yet');
+    const ids = (await db.query(
+      "SELECT id FROM emails WHERE status = 'failed' AND sent_at IS NULL AND (error IS NULL OR error NOT LIKE 'Bounced%')"
+    )).rows.map(x => x.id);
+    if (!ids.length) return { scheduled: 0 };
+    await db.exec(`UPDATE emails SET status = 'draft', error = NULL, attempts = 0 WHERE id IN (${inList(ids)})`, ids);
+    const scheduled = await out.scheduleOutreach(deps, ids);
+    return { scheduled: scheduled.length, first_at: scheduled[0]?.at || null, last_at: scheduled[scheduled.length - 1]?.at || null };
+  }));
+
+  // Find contacts for channels that have none yet (~1 quota unit each, no LLM).
+  r.post('/contacts', handle(async (req) => {
+    const ids = Array.isArray(req.body?.channel_ids) ? req.body.channel_ids.map(String) : null;
+    const rows = (ids ? await candidatesByIds(db, ids) : await listCandidates(db, 'contacts IS NULL AND youtube_id IS NOT NULL')).slice(0, 200);
+    if (!rows.length) return { checked: 0, found: 0 };
+    const { evidence } = await deps.enrich(rows);
+    const after = await candidatesByIds(db, Object.keys(evidence));
+    return { checked: Object.keys(evidence).length, found: after.filter(x => x.primary_channel && x.primary_channel !== 'none').length };
+  }));
+
+  // An email the operator found by hand (YouTube About page). With
+  // auto-send on, it is drafted and scheduled right away.
+  r.post('/channels/:id/manual-email', handle(async (req) => {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    if (!EMAIL_SHAPE.test(email)) throw fail('BAD_EMAIL', 'Not an email address');
+    const [row] = await candidatesByIds(db, [req.params.id]);
+    if (!row) throw fail('CHANNEL_NOT_FOUND', 'Channel not found', 404);
+    await db.exec('UPDATE channels SET manual_email = ?, updated_at = ? WHERE id = ?', [email, nowIso(), row.id]);
+    if (row.email_id && row.email_status === 'draft') await db.exec('UPDATE emails SET to_email = ? WHERE id = ?', [email, row.email_id]);
+    const settings = await out.getOutreachSettings(db);
+    let drafting = false;
+    if (settings.auto_send && llm.isConfigured() && !row.email_id && o.marketOf(row.country)) {
+      await out.markDrafting(db, [row.id]);
+      tasks.run('manual-email draft', () => out.draftOutreach(deps, [{ ...row, manual_email: email }]));
+      drafting = true;
+    }
+    return { ok: true, email, drafting };
+  }));
+
+  // ---- Sending Gmails -----------------------------------------------------
+
+  // Log in before saving, so a typo never becomes a country's sender. Saved
+  // only; it sends once it is assigned to a country.
+  r.post('/mailboxes', handle(async (req) => {
+    if (!secrets.usable) throw fail('NO_ENCRYPTION_KEY', 'Set MAILBOX_ENCRYPTION_KEY first');
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const pass = String(req.body?.app_password || '').replace(/\s+/g, '');
+    const fromName = String(req.body?.from_name || '').trim().slice(0, 100) || null;
+    if (!EMAIL_SHAPE.test(email)) throw fail('BAD_EMAIL', 'Not an email address');
+    if (pass.length < 8) throw fail('BAD_PASSWORD', 'App password missing');
+    const check = await mailer.verifyLogin({ user: email, pass });
+    if (!check.ok) throw fail('LOGIN_FAILED', check.error || 'Gmail rejected the login');
+    const creds = secrets.encrypt({ user: email, pass });
+    const existing = await db.queryOne('SELECT id FROM mailboxes WHERE email = ?', [email]);
+    const id = existing?.id || newId();
+    if (existing) {
+      await db.exec("UPDATE mailboxes SET credentials = ?, from_name = COALESCE(?, from_name), status = 'active', last_error = NULL, verified_at = ? WHERE id = ?",
+        [creds, fromName, nowIso(), id]);
+    } else {
+      await db.exec("INSERT INTO mailboxes (id, email, from_name, credentials, status, verified_at, created_at) VALUES (?, ?, ?, ?, 'active', ?, ?)",
+        [id, email, fromName, creds, nowIso(), nowIso()]);
+    }
+    return { ok: true, id, from: email };
+  }));
+
+  // Removing a Gmail stops its country from sending; its queue goes back to draft.
+  r.delete('/mailboxes/:id', handle(async (req) => {
+    const mb = await db.queryOne('SELECT id FROM mailboxes WHERE id = ?', [req.params.id]);
+    if (!mb) throw fail('MAILBOX_NOT_FOUND', 'Gmail not found', 404);
+    const settings = await out.getOutreachSettings(db);
+    const map = { ...settings.sender_by_market };
+    for (const m of o.MARKETS) if (map[m] === mb.id) map[m] = null;
+    await out.saveOutreachSettings(db, { sender_by_market: map });
+    await db.exec("UPDATE emails SET status = 'draft', scheduled_at = NULL WHERE status = 'scheduled' AND sender_key = ?", [mb.id]);
+    await db.exec('DELETE FROM mailboxes WHERE id = ?', [mb.id]);
+    return { ok: true };
+  }));
+
+  // A test email from one Gmail to itself, showing what a creator receives.
+  r.post('/mailboxes/test', handle(async (req) => {
+    const key = req.body?.key ? String(req.body.key) : null;
+    if (!key) throw fail('NO_SENDER', 'Which Gmail? (key)');
+    const sender = await mailer.resolve(key);
+    const settings = await out.getOutreachSettings(db);
+    const sample = await db.queryOne('SELECT subject, body FROM emails WHERE body IS NOT NULL ORDER BY created_at DESC LIMIT 1');
+    const subject = `[TEST] ${sample?.subject || `${settings.brief.app_name} outreach test`}`;
+    const text = sample?.body
+      ? `This is a test from KOL Agent. Creators receive the text below the line.\n\n----------\n\n${sample.body}`
+      : 'This is a test from KOL Agent. If you can read this, sending works.';
+    try {
+      await mailer.send({ senderKey: key, to: sender.from, subject, text });
+      if (key !== 'env') await db.exec('UPDATE mailboxes SET last_error = NULL, verified_at = ? WHERE id = ?', [nowIso(), key]);
+      return { ok: true, to: sender.from };
+    } catch (e) {
+      if (key !== 'env') await db.exec('UPDATE mailboxes SET last_error = ? WHERE id = ?', [String(e.message).slice(0, 300), key]);
+      throw fail('SEND_FAILED', e.message, 502);
+    }
+  }));
+
+  return r;
+};

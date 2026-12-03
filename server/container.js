@@ -9,26 +9,37 @@ const { createSecrets } = require('./secrets');
 const { createLlm } = require('./llm');
 const { createQuota } = require('./youtube-quota');
 const { createYouTube } = require('./youtube');
+const { createMailer } = require('./mailer');
 const { createTasks } = require('./tasks');
 const work = require('./channel-work');
+const { saveContacts } = require('./outreach');
+const { startSendQueue } = require('./send-queue');
+const { startReplySync } = require('./reply-sync');
 
 function buildDeps(config, overrides = {}) {
   const db = overrides.db || openDb(config.dbPath);
   const quota = overrides.quota || createQuota({ db, dailyLimit: config.youtube.dailyQuota });
+  const secrets = overrides.secrets || createSecrets(config.mailboxKey);
   const deps = {
     config,
     db,
     auth: overrides.auth || createAuth({ email: config.admin.email, password: config.admin.password, secret: config.sessionSecret }),
-    secrets: overrides.secrets || createSecrets(config.mailboxKey),
+    secrets,
     llm: overrides.llm || createLlm({ config, db }),
     quota,
     youtube: overrides.youtube || createYouTube({ apiKey: config.youtube.apiKey, quota }),
+    mailer: overrides.mailer || createMailer({ config, db, secrets }),
     tasks: overrides.tasks || createTasks(),
     ...overrides,
   };
-  // Shared channel work: the Discovery routes and the Agent call the same.
-  deps.enrich = (rows) => work.enrichChannels(deps, rows);
+  // Shared channel work: the Discovery and Outreach routes and the Agent all
+  // read a channel's public text the same way, and keep the contacts in it.
+  deps.enrich = (rows) => work.enrichChannels(deps, rows, { onEvidence: (row, ev) => saveContacts(db, row.id, ev) });
   deps.reviewChannels = (rows, opts) => work.reviewChannels(deps, rows, opts);
+  deps.startBackground = () => {
+    const stops = [startSendQueue(deps), startReplySync(deps)];
+    return () => stops.forEach(s => s());
+  };
   deps.routes = buildRoutes(deps);
   return deps;
 }
@@ -38,6 +49,7 @@ function buildRoutes(deps) {
   const add = (path, file) => mounts.push({ path, router: require(file)(deps) });
   add('/settings', './routes/settings');
   add('/discovery', './routes/discovery');
+  add('/outreach', './routes/outreach');
   return mounts;
 }
 
