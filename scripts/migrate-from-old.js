@@ -31,6 +31,7 @@
  */
 const fs = require('fs');
 const path = require('path');
+require('dotenv').config({ quiet: true });
 const Database = require('better-sqlite3');
 const { openDb } = require('../server/db');
 const { costUsd } = require('../server/llm');

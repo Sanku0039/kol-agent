@@ -74,9 +74,17 @@ test('complete: refuses without an API key', async () => {
 
 test('costUsd: keeps fractions of a cent', () => {
   // 16.8k in + 4.1k out on deepseek-chat ≈ $0.009
-  const c = costUsd('deepseek-chat', 16800, 4100);
+  const c = costUsd('deepseek-chat', 16800, 4100, {});
   assert.ok(c > 0.008 && c < 0.01, String(c));
-  assert.equal(costUsd('unknown-model', 1000, 1000), 0);
+  assert.equal(costUsd('unknown-model', 1000, 1000, {}), 0);
+});
+
+test('costUsd: LLM_PRICE_INPUT / _OUTPUT (US cents per 1M tokens) win when set', () => {
+  const env = { LLM_PRICE_INPUT: '30', LLM_PRICE_OUTPUT: '120' };
+  // A model name the table does not know, as DeepSeek sometimes answers.
+  assert.equal(costUsd('deepseek-flash', 1_000_000, 1_000_000, env), 1.5);
+  assert.equal(costUsd('deepseek-chat', 1_000_000, 0, env), 0.3);
+  assert.equal(costUsd('deepseek-flash', 1000, 1000, { LLM_PRICE_INPUT: '30' }), 0, 'both or neither');
 });
 
 test('dailySpend groups the ledger by day', async () => {

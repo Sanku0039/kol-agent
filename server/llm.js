@@ -12,7 +12,11 @@
 const crypto = require('crypto');
 const { nowIso } = require('./util');
 
-// USD per million tokens. Unknown models cost what LLM_PRICE_IN / _OUT say (default 0).
+// USD per million tokens, used when LLM_PRICE_INPUT / LLM_PRICE_OUTPUT are
+// not set. Those two give your model's price in US cents per million tokens
+// (30 / 120 = $0.30 / $1.20) and win when set: DeepSeek, for one, also
+// answers as "deepseek-flash", which no table would know. Unlisted and
+// unpriced = $0.
 const PRICES = {
   'deepseek-chat': { in: 0.27, out: 1.10 },
   'deepseek-reasoner': { in: 0.55, out: 2.19 },
@@ -22,14 +26,15 @@ const PRICES = {
 };
 
 function priceOf(model, env = process.env) {
-  const known = PRICES[String(model || '').toLowerCase()];
-  if (known) return known;
-  return { in: Number(env.LLM_PRICE_IN) || 0, out: Number(env.LLM_PRICE_OUT) || 0 };
+  const input = parseFloat(env.LLM_PRICE_INPUT);
+  const output = parseFloat(env.LLM_PRICE_OUTPUT);
+  if (Number.isFinite(input) && Number.isFinite(output)) return { in: input / 100, out: output / 100 };
+  return PRICES[String(model || '').toLowerCase()] || { in: 0, out: 0 };
 }
 
 /** Cost in USD, unrounded: one review is a small fraction of a cent. */
-function costUsd(model, inputTokens, outputTokens) {
-  const p = priceOf(model);
+function costUsd(model, inputTokens, outputTokens, env = process.env) {
+  const p = priceOf(model, env);
   return ((inputTokens || 0) * p.in + (outputTokens || 0) * p.out) / 1e6;
 }
 
