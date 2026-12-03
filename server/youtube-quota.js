@@ -8,7 +8,7 @@
  *
  * Costs: search.list 100, channels.list 1, playlistItems.list 1.
  */
-const COSTS = { search: 100, channels: 1, playlistItems: 1 };
+const COSTS = { search: 100, channels: 1, playlistItems: 1, videos: 1 };
 
 /** 'YYYY-MM-DD' in America/Los_Angeles. */
 function pacificDay(now = new Date()) {

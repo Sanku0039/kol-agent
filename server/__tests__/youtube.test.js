@@ -29,7 +29,7 @@ test('quota: booked per day, survives a new instance (restart), refuses past the
   now = new Date('2026-12-04T18:00:00Z');
   assert.equal(again.status().used, 0, 'new Pacific day starts at 0');
   assert.deepEqual(again.history(10).map(h => h.day), ['2026-12-03']);
-  assert.throws(() => q.canCall('videos'), /Unknown/);
+  assert.throws(() => q.canCall('comments'), /Unknown/);
 });
 
 function fakeFetch(handler) {
@@ -90,4 +90,14 @@ test('youtube: playlistItems returns title + description', async () => {
   const yt = createYouTube({ apiKey: 'k', quota: createQuota({ db }), fetchImpl: f });
   assert.deepEqual(await yt.playlistItems('UU1', 8), [{ title: 'T1', description: 'mail me a@b.com', published_at: '2026-11-01T00:00:00Z' }]);
   assert.equal(f.calls[0].searchParams.get('maxResults'), '8');
+});
+
+test('youtube: videoChannels maps video ids to their channel for 1 unit', async () => {
+  const db = openDb(':memory:');
+  const quota = createQuota({ db });
+  const f = fakeFetch(() => ({ body: { items: [{ id: 'v1', snippet: { channelId: 'UCa' } }, { id: 'v2', snippet: {} }] } }));
+  const yt = createYouTube({ apiKey: 'k', quota, fetchImpl: f });
+  assert.deepEqual(await yt.videoChannels(['v1', 'v2']), { v1: 'UCa' });
+  assert.equal(f.calls[0].pathname.endsWith('/videos'), true);
+  assert.equal(quota.status().used, 1);
 });

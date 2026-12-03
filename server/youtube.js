@@ -70,7 +70,17 @@ function createYouTube({ apiKey, quota, fetchImpl = fetch }) {
     }));
   }
 
-  return { isConfigured, search, channels, playlistItems, quota };
+  /** Which channel posted each video (id → channel id), up to 50 ids per call. */
+  async function videoChannels(ids) {
+    const out = {};
+    for (let i = 0; i < ids.length; i += 50) {
+      const data = await call('videos', { part: 'snippet', id: ids.slice(i, i + 50), maxResults: 50 });
+      for (const it of data.items || []) if (it.snippet?.channelId) out[it.id] = it.snippet.channelId;
+    }
+    return out;
+  }
+
+  return { isConfigured, search, channels, playlistItems, videoChannels, quota };
 }
 
 module.exports = { createYouTube };
