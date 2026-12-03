@@ -1,0 +1,31 @@
+{
+  "name": "kol-agent",
+  "version": "1.0.0",
+  "private": true,
+  "description": "An AI agent that finds YouTube creators in Pakistan, India and Bangladesh, writes the first email, and works out what each creator deal really cost per user.",
+  "author": "Sanku",
+  "main": "server/index.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node server/index.js",
+    "demo": "node server/demo.js",
+    "build": "cd client && npm install && npx vite build",
+    "dev:client": "cd client && npx vite",
+    "test": "node --test --test-concurrency=1 server/__tests__/*.test.js",
+    "test:client": "cd client && npx vitest run"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "better-sqlite3": "^12.8.0",
+    "dotenv": "^17.4.0",
+    "express": "^5.2.1",
+    "imapflow": "^1.7.8",
+    "mailparser": "^3.15.1",
+    "nodemailer": "^8.0.4"
+  },
+  "allowScripts": {
+    "better-sqlite3": true
+  }
+}

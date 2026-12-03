@@ -1,0 +1,52 @@
+/**
+ * Settings that come from the environment. Read once at start-up; tests and
+ * the demo build their own config with loadConfig(overrides).
+ */
+const path = require('path');
+
+const ROOT = path.resolve(__dirname, '..');
+
+function loadConfig(overrides = {}, env = process.env) {
+  const str = (k, d = '') => (env[k] !== undefined && env[k] !== '' ? String(env[k]) : d);
+  const int = (k, d) => {
+    const n = parseInt(env[k], 10);
+    return Number.isFinite(n) ? n : d;
+  };
+  const cfg = {
+    port: int('PORT', 8080),
+    dbPath: path.resolve(ROOT, str('KOL_DB_PATH', './data/kol-agent.db')),
+    demo: str('KOL_DEMO') === 'true',
+    admin: { email: str('ADMIN_EMAIL').toLowerCase(), password: str('ADMIN_PASSWORD') },
+    sessionSecret: str('SESSION_SECRET'),
+    mailboxKey: str('MAILBOX_ENCRYPTION_KEY'),
+    youtube: { apiKey: str('YOUTUBE_API_KEY'), dailyQuota: int('YOUTUBE_QUOTA_DAILY', 10000) },
+    llm: {
+      apiKey: str('OPENAI_API_KEY'),
+      baseUrl: str('OPENAI_BASE_URL', 'https://api.deepseek.com/v1').replace(/\/+$/, ''),
+      model: str('OPENAI_MODEL', 'deepseek-chat'),
+    },
+    smtp: {
+      host: str('SMTP_HOST', 'smtp.gmail.com'),
+      port: int('SMTP_PORT', 465),
+      user: str('SMTP_USER'),
+      pass: str('SMTP_PASS').replace(/\s+/g, ''),
+    },
+    emailDryRun: str('EMAIL_DRY_RUN') === 'true',
+    // Background jobs (send queue, reply sync, daily schedule). Off in tests.
+    background: str('NODE_ENV') !== 'test' && str('KOL_BACKGROUND', 'true') !== 'false',
+    clientDist: path.join(ROOT, 'client', 'dist'),
+  };
+  return deepMerge(cfg, overrides);
+}
+
+function deepMerge(base, extra) {
+  const out = { ...base };
+  for (const [k, v] of Object.entries(extra || {})) {
+    out[k] = v && typeof v === 'object' && !Array.isArray(v) && base[k] && typeof base[k] === 'object'
+      ? deepMerge(base[k], v)
+      : v;
+  }
+  return out;
+}
+
+module.exports = { loadConfig, ROOT };
