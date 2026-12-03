@@ -1,0 +1,123 @@
+/**
+ * The work done on channels after a search, shared by the Discovery page and
+ * the Agent: read each channel's public text, review it with the LLM, and
+ * translate it for a Chinese-speaking operator.
+ */
+const { nowIso } = require('./util');
+const { inList } = require('./db');
+const { fetchChannelEvidence } = require('./youtube-discovery');
+const llmFitReview = require('./llm-fit-review');
+const evidenceTranslate = require('./evidence-translate');
+
+const CONCURRENCY = 4;
+
+/** llm.complete with a purpose label for the spend ledger. */
+const completeFor = (llm, purpose) => (args) => llm.complete({ ...args, purpose });
+
+/**
+ * Fetch About text + recent uploads for each channel and store the titles.
+ * Hooks in `onEvidence(row, evidence)` let later steps (contacts) use the
+ * same fetch.
+ * @returns {{ evidence: Record<channelId, object>, enriched: number }}
+ */
+async function enrichChannels({ db, youtube }, rows, { onEvidence } = {}) {
+  const ids = rows.map(r => r.youtube_id).filter(Boolean);
+  const byYoutube = ids.length ? await fetchChannelEvidence(youtube, ids) : {};
+  const evidence = {};
+  for (const row of rows) {
+    const ev = byYoutube[row.youtube_id];
+    if (!ev) continue;
+    evidence[row.id] = ev;
+    await db.exec('UPDATE channels SET recent_titles = ?, updated_at = ? WHERE id = ?', [JSON.stringify(ev.titles), nowIso(), row.id]);
+    if (onEvidence) await onEvidence(row, ev);
+  }
+  return { evidence, enriched: Object.keys(evidence).length };
+}
+
+async function markScoring(db, ids) {
+  const at = nowIso();
+  for (const id of ids) {
+    await db.exec(
+      `INSERT INTO scores (channel_id, status, scored_at) VALUES (?, 'pending', ?)
+       ON CONFLICT(channel_id) DO UPDATE SET status = 'pending', error = NULL`,
+      [id, at]
+    );
+  }
+}
+
+async function saveScore(db, channelId, r) {
+  await db.exec(
+    `INSERT INTO scores (channel_id, status, score, verdict, reasons, risks, pitch, language, model, prompt_version,
+       input_tokens, output_tokens, error, scored_at)
+     VALUES (?, 'done', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+     ON CONFLICT(channel_id) DO UPDATE SET status = 'done', score = excluded.score, verdict = excluded.verdict,
+       reasons = excluded.reasons, risks = excluded.risks, pitch = excluded.pitch, language = excluded.language,
+       model = excluded.model, prompt_version = excluded.prompt_version, input_tokens = excluded.input_tokens,
+       output_tokens = excluded.output_tokens, error = NULL, scored_at = excluded.scored_at`,
+    [channelId, r.score, r.verdict, JSON.stringify(r.reasons), JSON.stringify(r.risks), r.pitch_angle || null,
+      r.audience_language || null, r.model || null, r.prompt_version, r.input_tokens || 0, r.output_tokens || 0, nowIso()]
+  );
+}
+
+async function saveScoreError(db, channelId, message) {
+  await db.exec(
+    `INSERT INTO scores (channel_id, status, error, scored_at) VALUES (?, 'error', ?, ?)
+     ON CONFLICT(channel_id) DO UPDATE SET status = 'error', error = excluded.error`,
+    [channelId, String(message).slice(0, 500), nowIso()]
+  );
+}
+
+/**
+ * LLM review of each channel. Uses evidence already fetched in this run,
+ * else fetches it. @returns {{ reviewed, errors, input_tokens, output_tokens, model }}
+ */
+async function reviewChannels(deps, rows, { evidence = null } = {}) {
+  const { db, llm } = deps;
+  await markScoring(db, rows.map(r => r.id));
+  const ev = evidence || (await (deps.enrich ? deps.enrich(rows) : enrichChannels(deps, rows))).evidence;
+  const out = { reviewed: 0, errors: 0, input_tokens: 0, output_tokens: 0, model: null };
+  await llmFitReview.mapLimit(rows, CONCURRENCY, async (row) => {
+    const recent = ev[row.id]?.titles || row.recent_titles || [];
+    try {
+      const r = await llmFitReview.reviewCandidate({ ...row, recent_titles: recent }, { complete: completeFor(llm, 'score') });
+      await saveScore(db, row.id, r);
+      out.reviewed++;
+      out.input_tokens += r.input_tokens || 0;
+      out.output_tokens += r.output_tokens || 0;
+      out.model = r.model || out.model;
+    } catch (e) {
+      out.errors++;
+      await saveScoreError(db, row.id, e.message || e);
+    }
+  });
+  return out;
+}
+
+/** Faithful Chinese translation of each channel's description + recent titles. */
+async function translateChannels({ db, llm }, rows) {
+  if (rows.length) {
+    await db.exec(
+      `UPDATE channels SET evidence_zh_status = 'pending', evidence_zh_error = NULL WHERE id IN (${inList(rows.map(r => r.id))})`,
+      rows.map(r => r.id)
+    );
+  }
+  let done = 0;
+  await llmFitReview.mapLimit(rows, CONCURRENCY, async (row) => {
+    try {
+      const r = await evidenceTranslate.translateEvidence(
+        { description: row.description, titles: row.recent_titles || [] },
+        { complete: completeFor(llm, 'translate') }
+      );
+      await db.exec(
+        "UPDATE channels SET evidence_zh = ?, evidence_zh_status = 'done', evidence_zh_error = NULL WHERE id = ?",
+        [JSON.stringify({ description: r.description, titles: r.titles }), row.id]
+      );
+      done++;
+    } catch (e) {
+      await db.exec("UPDATE channels SET evidence_zh_status = 'error', evidence_zh_error = ? WHERE id = ?", [String(e.message).slice(0, 500), row.id]);
+    }
+  });
+  return { translated: done };
+}
+
+module.exports = { CONCURRENCY, completeFor, enrichChannels, reviewChannels, translateChannels, markScoring };

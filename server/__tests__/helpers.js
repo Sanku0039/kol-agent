@@ -56,4 +56,63 @@ async function startTestApp({ config, overrides } = {}) {
   };
 }
 
-module.exports = { ADMIN, testConfig, startTestApp };
+/**
+ * A YouTube client that serves canned channels. `channels` is a list of
+ * { id, title, description, country, subs, views, videos, keyword, uploads }.
+ */
+function fakeYouTube(channels, { quota } = {}) {
+  const calls = { search: 0, channels: 0, playlistItems: 0 };
+  const book = (ep) => { calls[ep]++; if (quota) quota.record(ep, 1); };
+  return {
+    calls,
+    quota,
+    isConfigured: () => true,
+    async search({ q }) {
+      book('search');
+      return channels.filter(c => !c.keyword || q.includes(c.keyword)).map(c => c.id);
+    },
+    async channels(ids, parts = ['snippet', 'statistics']) {
+      book('channels');
+      return channels.filter(c => ids.includes(c.id)).map(c => ({
+        id: c.id,
+        snippet: { title: c.title, description: c.description || '', country: c.country },
+        statistics: { subscriberCount: String(c.subs ?? 50000), viewCount: String(c.views ?? 2000000), videoCount: String(c.videos ?? 100) },
+        contentDetails: parts.includes('contentDetails') ? { relatedPlaylists: { uploads: `UU${c.id}` } } : undefined,
+      }));
+    },
+    async playlistItems(playlistId) {
+      book('playlistItems');
+      const c = channels.find(x => `UU${x.id}` === playlistId);
+      return (c?.uploads || []).map(u => ({ title: u.title, description: u.description || '' }));
+    },
+  };
+}
+
+/** An LLM whose answer depends on which prompt it is given. */
+function fakeLlm(answer) {
+  const calls = [];
+  return {
+    calls,
+    model: 'deepseek-chat',
+    isConfigured: () => true,
+    costUsd: (model, i, o) => ((i || 0) * 0.27 + (o || 0) * 1.1) / 1e6,
+    async complete(args) {
+      calls.push(args);
+      const text = await answer(args, calls.length);
+      return { text, model: 'deepseek-chat', usage: { inputTokens: 1000, outputTokens: 200 } };
+    },
+    async dailySpend() { return []; },
+  };
+}
+
+/** Which of our prompts this is, from its system text. */
+function promptKind(args) {
+  const s = String(args.system || '');
+  if (s.includes('You screen YouTube creators')) return 'review';
+  if (s.includes('You are a translator')) return 'translate';
+  if (s.includes('first outreach message')) return 'draft';
+  if (s.includes("reply to a brand's first outreach email")) return 'reply';
+  return 'other';
+}
+
+module.exports = { ADMIN, testConfig, startTestApp, fakeYouTube, fakeLlm, promptKind };

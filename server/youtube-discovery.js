@@ -1,0 +1,147 @@
+/**
+ * Finding channels on YouTube for the three markets.
+ *
+ * searchChannels: one search.list per (keyword × market), biased to the
+ *   market's region and language, then channels.list for the numbers. Each
+ *   channel gets the rule score from offerwall-fit.js; the best come first.
+ *
+ * fetchChannelEvidence: what the AI review and the contact finder read —
+ *   the full About text and the newest uploads' titles and descriptions.
+ *   Uses channels.list (1 unit per 50) + playlistItems.list (1 unit per
+ *   channel), never search.list, so 30 channels cost about 31 units.
+ */
+const { scoreChannel } = require('./offerwall-fit');
+
+// Search results lean towards videos in the market's own language.
+const REGION_LANGUAGE = { PK: 'ur', IN: 'hi', BD: 'bn' };
+
+function splitKeywords(keywords) {
+  const list = Array.isArray(keywords) ? keywords : String(keywords || '').split(/[,\n]/);
+  return [...new Set(list.map(k => String(k).trim()).filter(Boolean))].slice(0, 20);
+}
+
+/** One channels.list item → the row we keep, scored for the given markets. */
+function channelRecord(item, { markets, foundBy }) {
+  const s = item.snippet || {};
+  const st = item.statistics || {};
+  const subscribers = parseInt(st.subscriberCount, 10) || 0;
+  const videoCount = parseInt(st.videoCount, 10) || 0;
+  const views = parseInt(st.viewCount, 10) || 0;
+  const avgViews = videoCount > 0 ? Math.round(views / videoCount) : null;
+  const country = (s.country || '').toUpperCase() || null;
+  const fit = scoreChannel({ title: s.title, description: s.description, country, subscribers, avgViews }, { markets });
+  return {
+    youtube_id: item.id,
+    url: `https://www.youtube.com/channel/${item.id}`,
+    name: s.title || item.id,
+    country,
+    subscribers,
+    avg_views: avgViews,
+    video_count: videoCount,
+    description: String(s.description || '').slice(0, 2000),
+    rule_score: fit.score,
+    fit_reasons: fit.reasons,
+    fit_flags: fit.flags,
+    found_by: foundBy,
+  };
+}
+
+/**
+ * @param youtube  client from youtube.js
+ * @param {object} p
+ * @param {string[]|string} p.keywords
+ * @param {string[]} p.markets        e.g. ['PK']
+ * @param {number} [p.minSubscribers]
+ * @param {boolean} [p.strictCountry] drop channels whose country is set to
+ *                                    something outside the markets (blank is kept:
+ *                                    most creators never fill it in)
+ * @returns {{channels, searched, dropped_outside_market, below_min, errors, stopped}}
+ */
+async function searchChannels(youtube, { keywords, markets = [], minSubscribers = 1000, strictCountry = true }) {
+  const queries = splitKeywords(keywords);
+  const regions = markets.length ? markets : [null];
+  const byId = new Map();
+  const out = { channels: [], searched: 0, dropped_outside_market: 0, below_min: 0, errors: [], stopped: null };
+
+  for (const q of queries) {
+    for (const region of regions) {
+      let ids;
+      try {
+        ids = await youtube.search({ q, regionCode: region || undefined, relevanceLanguage: region ? REGION_LANGUAGE[region] : undefined });
+        out.searched++;
+      } catch (e) {
+        if (e.code === 'QUOTA_EXHAUSTED') { out.stopped = 'quota'; break; }
+        out.errors.push(`${q}: ${e.message}`);
+        continue;
+      }
+      const fresh = ids.filter(id => !byId.has(id));
+      if (!fresh.length) continue;
+      let items;
+      try {
+        items = await youtube.channels(fresh);
+      } catch (e) {
+        if (e.code === 'QUOTA_EXHAUSTED') { out.stopped = 'quota'; break; }
+        out.errors.push(`${q}: ${e.message}`);
+        continue;
+      }
+      for (const item of items) {
+        if (byId.has(item.id)) continue;
+        const rec = channelRecord(item, { markets, foundBy: region ? `${q} [${region}]` : q });
+        if (rec.subscribers < minSubscribers) { out.below_min++; continue; }
+        if (strictCountry && markets.length && rec.country && !markets.includes(rec.country)) {
+          out.dropped_outside_market++;
+          continue;
+        }
+        byId.set(item.id, rec);
+      }
+    }
+    if (out.stopped) break;
+  }
+  out.channels = [...byId.values()].sort((a, b) => b.rule_score - a.rule_score || b.subscribers - a.subscribers);
+  return out;
+}
+
+/**
+ * @param {string[]} youtubeIds  UC… ids
+ * @returns {Record<string, {about, titles:string[], videoDescriptions:string[]}>}
+ *          (a channel is missing when its lookup failed or the quota ran out)
+ */
+async function fetchChannelEvidence(youtube, youtubeIds, { perChannel = 8, concurrency = 6 } = {}) {
+  const out = {};
+  if (!youtubeIds.length) return out;
+  let items = [];
+  try {
+    items = await youtube.channels(youtubeIds, ['snippet', 'contentDetails']);
+  } catch (e) {
+    if (e.code !== 'QUOTA_EXHAUSTED') console.warn('[discovery] channel lookup failed:', e.message);
+    return out;
+  }
+  const uploads = [];
+  for (const it of items) {
+    out[it.id] = { about: it.snippet?.description || '', titles: [], videoDescriptions: [] };
+    const pl = it.contentDetails?.relatedPlaylists?.uploads;
+    if (pl) uploads.push([it.id, pl]);
+  }
+  let next = 0;
+  let quotaGone = false;
+  const worker = async () => {
+    while (next < uploads.length && !quotaGone) {
+      const [id, playlist] = uploads[next++];
+      try {
+        const videos = await youtube.playlistItems(playlist, perChannel);
+        out[id].titles = videos.map(v => v.title).filter(Boolean);
+        out[id].videoDescriptions = videos.map(v => v.description).filter(Boolean);
+      } catch (e) {
+        if (e.code === 'QUOTA_EXHAUSTED') quotaGone = true;
+        else console.warn(`[discovery] uploads failed for ${id}:`, e.message);
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, uploads.length) }, worker));
+  return out;
+}
+
+/** Quota a search will use: 100 per keyword per market, plus the lookups. */
+const estimateSearchQuota = (keywords, markets) => splitKeywords(keywords).length * Math.max(1, markets.length) * 101;
+
+module.exports = { REGION_LANGUAGE, splitKeywords, channelRecord, searchChannels, fetchChannelEvidence, estimateSearchQuota };

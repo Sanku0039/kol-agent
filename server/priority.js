@@ -1,0 +1,53 @@
+/**
+ * Outreach priority for discovery candidates.
+ *
+ * Every candidate gets contacted; the score only decides the order and the
+ * fee level (business rule from the operator, 2026-12-02):
+ *   P1  score >= 70  — contact first, offer the higher fee
+ *   P2  45..69       — regular
+ *   P3  < 45         — contact last, offer the lower fee
+ *
+ * The score is the LLM review when there is one, otherwise the rule score.
+ * The two aren't on the same scale (the rule score runs high: on the first
+ * real job it put 16 of the top 20 at >= 70, the LLM 10), so AI-scored rows
+ * always rank ahead of rule-only ones and the source is reported per row.
+ */
+
+const BANDS = [
+  { tier: 'P1', min: 70 },
+  { tier: 'P2', min: 45 },
+  { tier: 'P3', min: -Infinity },
+];
+
+function tierOf(score) {
+  return BANDS.find(b => score >= b.min).tier;
+}
+
+/** @returns {{priority:'P1'|'P2'|'P3', priority_score:number, priority_source:'ai'|'rule'}} */
+function priorityOf(row) {
+  const ai = row.llm_status === 'done' && row.llm_score !== null && row.llm_score !== undefined;
+  const score = Math.round(Number(ai ? row.llm_score : row.relevance_score) || 0);
+  return { priority: tierOf(score), priority_score: score, priority_source: ai ? 'ai' : 'rule' };
+}
+
+/** Annotate and sort: AI-scored first, then by score, then by subscribers. */
+function rankCandidates(rows) {
+  return rows
+    .map(r => ({ ...r, ...priorityOf(r) }))
+    .sort((a, b) =>
+      (a.priority_source === 'ai' ? 0 : 1) - (b.priority_source === 'ai' ? 0 : 1)
+      || b.priority_score - a.priority_score
+      || (b.subscribers || 0) - (a.subscribers || 0));
+}
+
+/** Tier counts over AI-scored rows, plus how many still only have a rule score. */
+function summarizePriorities(ranked) {
+  const out = { P1: 0, P2: 0, P3: 0, unreviewed: 0 };
+  for (const r of ranked) {
+    if (r.priority_source === 'ai') out[r.priority]++;
+    else out.unreviewed++;
+  }
+  return out;
+}
+
+module.exports = { BANDS, tierOf, priorityOf, rankCandidates, summarizePriorities };

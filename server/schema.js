@@ -268,4 +268,32 @@ CREATE TABLE IF NOT EXISTS llm_cache (
 );
 `;
 
-module.exports = { SCHEMA, SCHEMA_VERSION };
+/**
+ * One row per channel with its contacts, score, draft and email, under the
+ * field names the scoring / outreach modules read (channel_name,
+ * relevance_score, llm_score, …). Rebuilt on every start so it always
+ * matches this file.
+ */
+const VIEWS = `
+DROP VIEW IF EXISTS candidates;
+CREATE VIEW candidates AS
+SELECT
+  c.id, c.youtube_id, c.url AS channel_url, c.name AS channel_name, c.country, c.subscribers, c.avg_views,
+  c.video_count, c.description, c.recent_titles, c.rule_score AS relevance_score, c.fit_reasons, c.fit_flags,
+  c.found_by, c.search_id, c.source, c.manual_email, c.whatsapp AS imported_whatsapp, c.created_at,
+  c.evidence_zh, c.evidence_zh_status, c.evidence_zh_error,
+  s.status AS llm_status, s.score AS llm_score, s.verdict AS llm_verdict, s.reasons AS llm_reasons,
+  s.risks AS llm_risks, s.pitch AS llm_pitch, s.language AS llm_language, s.model AS llm_model,
+  s.prompt_version AS llm_prompt_version, s.input_tokens AS llm_input_tokens, s.output_tokens AS llm_output_tokens,
+  s.error AS llm_error,
+  cc.data AS contacts, cc.primary_channel, cc.checked_at AS contacts_at,
+  d.status AS draft_status, d.issues AS draft_issues, d.whatsapp AS whatsapp_draft, d.error AS draft_error,
+  e.id AS email_id, e.to_email, e.status AS email_status
+FROM channels c
+LEFT JOIN scores s ON s.channel_id = c.id
+LEFT JOIN channel_contacts cc ON cc.channel_id = c.id
+LEFT JOIN drafts d ON d.channel_id = c.id
+LEFT JOIN emails e ON e.channel_id = c.id;
+`;
+
+module.exports = { SCHEMA, VIEWS, SCHEMA_VERSION };

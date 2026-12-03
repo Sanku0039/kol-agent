@@ -9,6 +9,8 @@ const { createSecrets } = require('./secrets');
 const { createLlm } = require('./llm');
 const { createQuota } = require('./youtube-quota');
 const { createYouTube } = require('./youtube');
+const { createTasks } = require('./tasks');
+const work = require('./channel-work');
 
 function buildDeps(config, overrides = {}) {
   const db = overrides.db || openDb(config.dbPath);
@@ -21,8 +23,12 @@ function buildDeps(config, overrides = {}) {
     llm: overrides.llm || createLlm({ config, db }),
     quota,
     youtube: overrides.youtube || createYouTube({ apiKey: config.youtube.apiKey, quota }),
+    tasks: overrides.tasks || createTasks(),
     ...overrides,
   };
+  // Shared channel work: the Discovery routes and the Agent call the same.
+  deps.enrich = (rows) => work.enrichChannels(deps, rows);
+  deps.reviewChannels = (rows, opts) => work.reviewChannels(deps, rows, opts);
   deps.routes = buildRoutes(deps);
   return deps;
 }
@@ -31,6 +37,7 @@ function buildRoutes(deps) {
   const mounts = [];
   const add = (path, file) => mounts.push({ path, router: require(file)(deps) });
   add('/settings', './routes/settings');
+  add('/discovery', './routes/discovery');
   return mounts;
 }
 

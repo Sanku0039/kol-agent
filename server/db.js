@@ -15,7 +15,7 @@
 const fs = require('fs');
 const path = require('path');
 const Database = require('better-sqlite3');
-const { SCHEMA, SCHEMA_VERSION } = require('./schema');
+const { SCHEMA, VIEWS, SCHEMA_VERSION } = require('./schema');
 
 function openDb(file = ':memory:') {
   if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -23,6 +23,7 @@ function openDb(file = ':memory:') {
   raw.pragma('journal_mode = WAL');
   raw.pragma('busy_timeout = 5000');
   raw.exec(SCHEMA);
+  raw.exec(VIEWS);
   if (raw.pragma('user_version', { simple: true }) < SCHEMA_VERSION) raw.pragma(`user_version = ${SCHEMA_VERSION}`);
 
   const cache = new Map();

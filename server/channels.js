@@ -1,0 +1,91 @@
+/**
+ * Reading and writing channels. Rows come out of the `candidates` view with
+ * JSON columns parsed, in the shape the scoring and outreach modules expect.
+ */
+const { newId, nowIso, parseJson } = require('./util');
+const { inList } = require('./db');
+
+const JSON_LIST = ['fit_reasons', 'fit_flags', 'recent_titles', 'llm_reasons', 'llm_risks', 'draft_issues'];
+
+function hydrate(row) {
+  if (!row) return row;
+  const out = { ...row };
+  for (const k of JSON_LIST) out[k] = parseJson(row[k], []);
+  out.contacts = parseJson(row.contacts, null);
+  out.evidence_zh = parseJson(row.evidence_zh, null);
+  return out;
+}
+
+async function listCandidates(db, where = '1=1', params = []) {
+  return (await db.query(`SELECT * FROM candidates WHERE ${where}`, params)).rows.map(hydrate);
+}
+
+async function candidatesByIds(db, ids) {
+  if (!ids.length) return [];
+  return listCandidates(db, `id IN (${inList(ids)})`, ids);
+}
+
+async function searchCandidates(db, searchId) {
+  return listCandidates(db, 'id IN (SELECT channel_id FROM search_hits WHERE search_id = ?)', [searchId]);
+}
+
+/**
+ * Store what a search found. Channels already known are refreshed (numbers
+ * and rule score) but count as seen; new ones are inserted up to `maxNew`,
+ * the rest are left for a later search to pick up.
+ *
+ * @returns {{ inserted: string[], seen: string[], over_limit: number }}
+ */
+async function upsertChannels(db, { searchId, channels, maxNew = Infinity }) {
+  const out = { inserted: [], seen: [], over_limit: 0 };
+  const now = nowIso();
+  await db.transaction(async (tx) => {
+    for (const ch of channels) {
+      const existing = await tx.queryOne('SELECT id FROM channels WHERE youtube_id = ? OR url = ?', [ch.youtube_id, ch.url]);
+      if (existing) {
+        await tx.exec(
+          `UPDATE channels SET name = ?, country = COALESCE(?, country), subscribers = ?, avg_views = ?, video_count = ?,
+             description = ?, rule_score = ?, fit_reasons = ?, fit_flags = ?, updated_at = ? WHERE id = ?`,
+          [ch.name, ch.country, ch.subscribers, ch.avg_views, ch.video_count, ch.description, ch.rule_score,
+            JSON.stringify(ch.fit_reasons || []), JSON.stringify(ch.fit_flags || []), now, existing.id]
+        );
+        await tx.exec('INSERT OR IGNORE INTO search_hits (search_id, channel_id, was_new) VALUES (?, ?, 0)', [searchId, existing.id]);
+        out.seen.push(existing.id);
+        continue;
+      }
+      if (out.inserted.length >= maxNew) { out.over_limit++; continue; }
+      const id = newId();
+      await tx.exec(
+        `INSERT INTO channels (id, youtube_id, url, name, country, subscribers, avg_views, video_count, description,
+           rule_score, fit_reasons, fit_flags, found_by, search_id, source, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'youtube', ?)`,
+        [id, ch.youtube_id, ch.url, ch.name, ch.country, ch.subscribers, ch.avg_views, ch.video_count, ch.description,
+          ch.rule_score, JSON.stringify(ch.fit_reasons || []), JSON.stringify(ch.fit_flags || []), ch.found_by || null, searchId, now]
+      );
+      await tx.exec('INSERT INTO search_hits (search_id, channel_id, was_new) VALUES (?, ?, 1)', [searchId, id]);
+      out.inserted.push(id);
+    }
+  });
+  return out;
+}
+
+async function createSearch(db, { source = 'manual', runId = null, markets = [], keywords = [] }) {
+  const id = newId();
+  await db.exec(
+    'INSERT INTO searches (id, source, run_id, markets, keywords, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    [id, source, runId, JSON.stringify(markets), JSON.stringify(keywords), 'running', nowIso()]
+  );
+  return id;
+}
+
+async function finishSearch(db, id, { status = 'complete', found = 0, newChannels = 0, dropped = 0, quotaUsed = 0, error = null }) {
+  await db.exec(
+    `UPDATE searches SET status = ?, found = ?, new_channels = ?, dropped_outside_market = ?, quota_used = ?, error = ?, finished_at = ?
+     WHERE id = ?`,
+    [status, found, newChannels, dropped, quotaUsed, error, nowIso(), id]
+  );
+}
+
+const searchRow = (r) => (r ? { ...r, markets: parseJson(r.markets, []), keywords: parseJson(r.keywords, []) } : null);
+
+module.exports = { hydrate, listCandidates, candidatesByIds, searchCandidates, upsertChannels, createSearch, finishSearch, searchRow };
