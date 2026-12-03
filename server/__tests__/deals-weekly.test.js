@@ -9,7 +9,7 @@ const assert = require('node:assert/strict');
 const { openDb } = require('../db');
 const deals = require('../deals');
 const di = require('../deal-import');
-const { xlsxFromRows } = require('./xlsx-fixture');
+const { xlsxFromRows } = require('../xlsx-write');
 
 const DB = openDb(':memory:');
 const { queryOne, exec } = DB;

@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { zip } = require('./xlsx-fixture');
+const { zip } = require('../xlsx-write');
 const di = require('../deal-import');
 const { readXlsx } = require('../xlsx-lite');
 

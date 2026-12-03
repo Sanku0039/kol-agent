@@ -1,0 +1,240 @@
+/**
+ * Demo mode: made-up creators, a fake YouTube and a fake LLM, so the whole
+ * app runs with no keys and no real data.
+ *
+ * The fakes sit behind the real clients (they replace `fetch`), so quota and
+ * AI spend are booked exactly as in production. Every channel, email, reply
+ * and deal here is generated; names are built from word lists plus a number.
+ */
+const crypto = require('crypto');
+const { MARKETS } = require('./outreach-email');
+
+// ---- Deterministic randomness ---------------------------------------------
+
+function rng(seed) {
+  let s = crypto.createHash('sha256').update(String(seed)).digest().readUInt32LE(0) || 1;
+  return () => {
+    s ^= s << 13; s >>>= 0;
+    s ^= s >>> 17;
+    s ^= s << 5; s >>>= 0;
+    return s / 4294967296;
+  };
+}
+const pick = (r, list) => list[Math.floor(r() * list.length)];
+const between = (r, lo, hi) => Math.round(lo + r() * (hi - lo));
+const hashNum = (s) => crypto.createHash('md5').update(String(s)).digest().readUInt32LE(0);
+
+// ---- The made-up channels ---------------------------------------------------
+
+const WORDS = {
+  PK: { a: ['Kamai', 'Paisa', 'Rozgar', 'Digital', 'Smart', 'Online'], b: ['Point', 'Hub', 'Lab', 'Guru', 'Academy', 'Corner', 'Wala'] },
+  IN: { a: ['Paisa', 'Kamao', 'Smart', 'Desi', 'Online', 'Techno'], b: ['Tips', 'Adda', 'Guru', 'Hub', 'Bhai', 'Duniya', 'Zone'] },
+  BD: { a: ['Taka', 'Income', 'Smart', 'Digital', 'Online', 'Earning'], b: ['Bangla', 'Point', 'Tips', 'Hub', 'BD', 'Academy', 'Ghor'] },
+};
+
+// Titles: mostly earning-app content in each market's language, some
+// general tech, and a few gambling-adjacent ones the scoring should punish.
+const TITLES = {
+  PK: [
+    'Real earning app 2026 withdraw proof JazzCash',
+    'آن لائن پیسے کمانے کا آسان طریقہ',
+    'Easypaisa withdrawal live proof new app',
+    'Online earning without investment for students',
+    'Mobile se paise kaise kamaye 2026',
+    'گھر بیٹھے کمائی کریں',
+    'Task complete karo aur paise kamao',
+    'Best earning app in Pakistan honest review',
+  ],
+  IN: [
+    'Paise kamane wala app 2026 UPI withdrawal',
+    'पैसे कमाने वाला ऐप लाइव प्रूफ',
+    'Online paise kaise kamaye students ke liye',
+    'Best earning app without investment India',
+    'घर बैठे पैसे कैसे कमाएं',
+    'Daily ₹200 kamao simple tasks se',
+    'Earning app honest review Hindi',
+    'New task app UPI payment proof',
+  ],
+  BD: [
+    'টাকা ইনকাম করার সহজ উপায় bKash',
+    'Online income app bKash payment proof',
+    'মোবাইল দিয়ে টাকা আয় 2026',
+    'Nagad withdrawal live proof',
+    'Students der jonno online income',
+    'ঘরে বসে আয় করুন',
+    'Best earning app Bangladesh review',
+    'Task kore taka income',
+  ],
+};
+const OFF_TOPIC = ['Phone review under budget', 'Daily vlog with family', 'Cricket highlights reaction', 'Easy recipe at home', 'Free Fire gameplay'];
+const RISKY = ['Colour prediction trick 100% win', 'Double your money in 7 days', 'Casino app big win'];
+
+const PHONE = { PK: '+92 300 0000', IN: '+91 90000 0', BD: '+880 1700 000' };
+
+/** ~70 made-up channels per market. */
+function buildPool() {
+  const pool = [];
+  for (const m of MARKETS) {
+    const r = rng(`pool-${m}`);
+    const used = new Set();
+    for (let i = 1; pool.filter(c => c.country === m).length < 70; i++) {
+      const name = `${pick(r, WORDS[m].a)} ${pick(r, WORDS[m].b)} ${String(between(r, 1, 99)).padStart(2, '0')}`;
+      if (used.has(name)) continue;
+      used.add(name);
+      const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '');
+      const kind = r() < 0.12 ? 'risky' : r() < 0.2 ? 'off' : 'fit';
+      const titles = [];
+      for (let k = 0; k < 6; k++) {
+        const list = kind === 'fit' ? TITLES[m] : kind === 'off' ? (r() < 0.7 ? OFF_TOPIC : TITLES[m]) : (r() < 0.5 ? RISKY : TITLES[m]);
+        titles.push(`${pick(r, list)}${r() < 0.3 ? ` | Part ${k + 1}` : ''}`);
+      }
+      // About 6 in 10 list a business email; some only WhatsApp.
+      const contact = r();
+      const email = contact < 0.6 ? `${slug}@demo-creators.test` : null;
+      const wa = contact >= 0.6 && contact < 0.8 ? `${PHONE[m]}${String(i).padStart(3, '0')}` : null;
+      const about = [
+        kind === 'off' ? 'Vlogs, reviews and daily life.' : 'Online earning tips, app reviews and live withdrawal proofs.',
+        'New videos every week.',
+        email ? `Business inquiries: ${email}` : '',
+        wa ? `WhatsApp: ${wa}` : '',
+      ].filter(Boolean).join('\n');
+      const subs = Math.round(Math.exp(Math.log(3000) + r() * (Math.log(900000) - Math.log(3000))));
+      pool.push({
+        id: `UCdemo${m}${String(i).padStart(3, '0')}${slug.slice(0, 8)}`,
+        title: name,
+        handle: `@${slug}`,
+        country: m,
+        description: about,
+        subs,
+        videos: between(r, 40, 900),
+        views: Math.round(subs * between(r, 30, 260)),
+        uploads: titles.map(t => ({ title: t, description: email && r() < 0.3 ? `Contact: ${email}` : 'Download link in the pinned comment.' })),
+      });
+    }
+  }
+  return pool;
+}
+
+// ---- Fake YouTube (served to the real client through fetch) ----------------
+
+function youtubeFetch(pool) {
+  const json = (data) => ({ ok: true, status: 200, json: async () => data });
+  return async (url) => {
+    const u = new URL(String(url));
+    const endpoint = u.pathname.split('/').pop();
+    const p = Object.fromEntries(u.searchParams);
+    if (endpoint === 'search') {
+      // Each keyword "finds" a stable slice of the region's channels.
+      const list = pool.filter(c => !p.regionCode || c.country === p.regionCode);
+      const start = hashNum(p.q) % list.length;
+      const n = Math.min(list.length, 18);
+      const items = Array.from({ length: n }, (_, k) => list[(start + k * 3) % list.length]);
+      return json({ items: [...new Set(items)].map(c => ({ id: { kind: 'youtube#channel', channelId: c.id } })) });
+    }
+    if (endpoint === 'channels') {
+      const ids = String(p.id || '').split(',');
+      return json({
+        items: pool.filter(c => ids.includes(c.id)).map(c => ({
+          id: c.id,
+          snippet: { title: c.title, description: c.description, country: c.country, customUrl: c.handle },
+          statistics: { subscriberCount: String(c.subs), viewCount: String(c.views), videoCount: String(c.videos) },
+          contentDetails: { relatedPlaylists: { uploads: `UU${c.id.slice(2)}` } },
+        })),
+      });
+    }
+    if (endpoint === 'playlistItems') {
+      const c = pool.find(x => `UU${x.id.slice(2)}` === p.playlistId);
+      const day = Date.now() - 86400000;
+      return json({
+        items: (c?.uploads || []).slice(0, Number(p.maxResults) || 8).map((v, k) => ({
+          snippet: { title: v.title, description: v.description, publishedAt: new Date(day - k * 5 * 86400000).toISOString() },
+        })),
+      });
+    }
+    return { ok: false, status: 404, json: async () => ({ error: { message: 'not in the demo' } }) };
+  };
+}
+
+// ---- Fake LLM (OpenAI-shaped answers for each of our prompts) --------------
+
+const field = (text, key) => (new RegExp(`^${key}:\\s*(.*)$`, 'm').exec(text) || [])[1] || '';
+
+function reviewAnswer(user) {
+  const name = field(user, 'name');
+  const r = rng(`review-${name}`);
+  const risky = /colour prediction|double your money|casino/i.test(user);
+  const fit = (user.match(/earning|withdraw|kamai|kamao|paise|income|taka|টাকা|पैसे|پیسے|کمائی/gi) || []).length;
+  let score = risky ? between(r, 8, 30) : Math.min(95, 30 + Math.min(fit, 8) * 5 + between(r, -22, 14));
+  if (!fit && !risky) score = between(r, 15, 40);
+  const verdict = score >= 70 ? 'strong' : score >= 45 ? 'maybe' : 'reject';
+  return {
+    score,
+    verdict,
+    reasons: risky
+      ? ['近期视频涉及博彩类内容']
+      : fit >= 4 ? ['内容集中在赚钱 App 测评和提现证明', '观众是想在手机上赚钱的人'] : ['偶尔讲赚钱 App', '主要内容与赚钱无关'],
+    risks: risky ? ['品牌风险：赌博/翻倍类内容'] : score < 45 ? ['受众不匹配'] : [],
+    audience_language: /[؀-ۿ]/.test(user) ? 'urdu' : /[ऀ-ॿ]/.test(user) ? 'hindi' : /[ঀ-৿]/.test(user) ? 'regional' : 'mixed',
+    pitch_angle: risky ? '不建议合作' : '以“提现快、任务简单”为切入点，请他做一期实测视频',
+  };
+}
+
+function translateAnswer(user) {
+  const titles = [...user.matchAll(/^\d+\.\s+(.*)$/gm)].map(m => `（演示译文）${m[1]}`);
+  const desc = /<description>\n([\s\S]*?)\n<\/description>/.exec(user)?.[1] || '';
+  return { description: desc === '(empty)' ? '' : `（演示译文）${desc.slice(0, 200)}`, titles };
+}
+
+function draftAnswer(user) {
+  const name = field(user, 'channel_name') || 'there';
+  const r = rng(`draft-${name}-${Date.now()}`);
+  const opener = pick(r, [
+    'your recent withdrawal proof videos are clear and easy to follow',
+    'the way you test each earning app step by step before recommending it stands out',
+    'your honest app reviews clearly help people who are new to earning online',
+  ]);
+  const body = [
+    `Hi ${name},`,
+    '',
+    `I have been watching your channel and ${opener}. Your viewers clearly trust you to tell them what really works.`,
+    '',
+    'DemoEarn is a simple task app: people complete short tasks such as trying an app or answering a survey, and withdraw what they earn to their mobile wallet.',
+    '',
+    'Would you be open to making one dedicated video about DemoEarn, with our download link in the description? If it sounds interesting, just reply to this email or message us on WhatsApp or Telegram and we can share the details there.',
+    '',
+    'Thank you for your time, and keep up the great work.',
+  ].join('\n');
+  return {
+    subject: `${name} x DemoEarn: a video idea`,
+    body,
+    whatsapp: `Hi ${name}, we run DemoEarn, a simple task app. Would you make one video about it? Happy to share details here.`,
+  };
+}
+
+function replyAnswer(user) {
+  const intent = /not interested|no thanks/i.test(user) ? 'decline' : /how much|details|what/i.test(user) ? 'question' : 'willing';
+  return { intent, summary_zh: intent === 'willing' ? '愿意合作，让我们加 WhatsApp 细聊' : intent === 'question' ? '想先了解细节' : '暂时不合作' };
+}
+
+function llmFetch() {
+  return async (url, init) => {
+    const body = JSON.parse(init.body);
+    const system = body.messages.find(m => m.role === 'system')?.content || '';
+    const user = body.messages.filter(m => m.role === 'user').map(m => m.content).join('\n');
+    let out;
+    if (system.includes('You screen YouTube creators')) out = reviewAnswer(user);
+    else if (system.includes('You are a translator')) out = translateAnswer(user);
+    else if (system.includes('first outreach message')) out = draftAnswer(user);
+    else if (system.includes('reply to a brand')) out = replyAnswer(user);
+    else out = {};
+    const text = JSON.stringify(out);
+    const usage = { prompt_tokens: 700 + (user.length >> 1), completion_tokens: 60 + (text.length >> 2) };
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ model: body.model, choices: [{ message: { role: 'assistant', content: text } }], usage }),
+    };
+  };
+}
+
+module.exports = { buildPool, youtubeFetch, llmFetch, rng, pick, between };

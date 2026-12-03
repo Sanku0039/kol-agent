@@ -1,4 +1,5 @@
-// Builds small .xlsx files in memory for tests (a zip of XML parts).
+// Writes small .xlsx files in memory (a zip of XML parts): the demo's work
+// log and the tests' fixtures.
 const zlib = require('zlib');
 
 function zip(files) {

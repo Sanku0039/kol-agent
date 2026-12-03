@@ -1,0 +1,71 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { demoConfig, demoDeps, seed } = require('../demo');
+const { createApp } = require('../app');
+const { listDeals } = require('../deals');
+
+let deps;
+
+test.before(async () => {
+  // A full .env in the environment must not leak into the demo.
+  const config = demoConfig({ PORT: '0', YOUTUBE_API_KEY: 'real-key', OPENAI_API_KEY: 'real-key', SMTP_USER: 'me@gmail.com' });
+  assert.equal(config.youtube.apiKey, 'demo');
+  assert.equal(config.llm.apiKey, 'demo');
+  assert.notEqual(config.smtp.user, 'me@gmail.com');
+  assert.equal(config.emailDryRun, true);
+  deps = demoDeps(config);
+  await seed(deps);
+});
+
+test.after(() => deps.db.close());
+
+test('demo: every seeded run finishes all five steps', async () => {
+  const runs = (await deps.db.query('SELECT status, steps FROM agent_runs')).rows;
+  assert.equal(runs.length, 7);
+  for (const r of runs) {
+    assert.equal(r.status, 'done');
+    assert.deepEqual(JSON.parse(r.steps).map(s => s.key), ['search', 'contacts', 'score', 'draft', 'send']);
+  }
+});
+
+test('demo: only made-up addresses and names', async () => {
+  const emails = (await deps.db.query('SELECT to_email FROM emails')).rows.map(r => r.to_email);
+  assert.ok(emails.length > 20);
+  assert.ok(emails.every(e => e.endsWith('@demo-creators.test')), 'creator emails');
+  const mailboxes = (await deps.db.query('SELECT email FROM mailboxes')).rows.map(r => r.email);
+  assert.ok(mailboxes.every(e => e.endsWith('@demo-kol.test')));
+  const names = (await deps.db.query('SELECT name FROM channels UNION SELECT name FROM deals')).rows.map(r => r.name);
+  assert.ok(names.every(n => /^[A-Z][a-z]+ [A-Z][A-Za-z]+ \d{2}$/.test(n)), names.find(n => !/^[A-Z][a-z]+ [A-Z][A-Za-z]+ \d{2}$/.test(n)));
+});
+
+test('demo: sends, replies, deals and spend to look at', async () => {
+  const st = (await deps.db.query('SELECT status, COUNT(*) AS n FROM emails GROUP BY status')).rows;
+  const n = (s) => st.find(x => x.status === s)?.n || 0;
+  assert.ok(n('sent') > 0 && n('replied') > 0 && n('draft') > 0);
+  const { deals, imports } = await listDeals(deps.db);
+  assert.ok(deals.some(d => d.channel_id), 'deals linked to agent creators');
+  assert.ok(deals.some(d => d.estimated), 'estimated deals are flagged');
+  assert.ok(imports.some(i => i.options?.kind === 'weekly'));
+  const spend = (await deps.db.query('SELECT purpose, SUM(cost_usd) AS c FROM llm_ledger GROUP BY purpose')).rows;
+  assert.ok(spend.find(s => s.purpose === 'score')?.c > 0);
+});
+
+test('demo: health shows the demo login; a new run works without keys', async () => {
+  const app = createApp(deps);
+  const server = await new Promise(r => { const s = app.listen(0, () => r(s)); });
+  const base = `http://127.0.0.1:${server.address().port}/api`;
+  try {
+    const health = await (await fetch(`${base}/health`)).json();
+    assert.equal(health.demo, true);
+    assert.equal(health.demo_login.email, deps.config.admin.email);
+    const token = deps.auth.issue(deps.config.admin.email);
+    const res = await fetch(`${base}/agent/runs`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: '{}' });
+    const { id } = await res.json();
+    await deps.tasks.idle();
+    const run = await (await fetch(`${base}/agent/runs/${id}`, { headers: { authorization: `Bearer ${token}` } })).json();
+    assert.equal(run.status, 'done');
+    assert.equal(run.steps.find(s => s.key === 'search').status, 'done');
+  } finally {
+    server.close();
+  }
+});

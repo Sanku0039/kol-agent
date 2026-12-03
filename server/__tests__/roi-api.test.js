@@ -1,7 +1,7 @@
 const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const { startTestApp } = require('./helpers');
-const { xlsxFromRows } = require('./xlsx-fixture');
+const { xlsxFromRows } = require('../xlsx-write');
 const deals = require('../deals');
 
 let t;
