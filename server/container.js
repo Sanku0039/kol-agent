@@ -52,6 +52,9 @@ function buildRoutes(deps) {
   add('/discovery', './routes/discovery');
   add('/outreach', './routes/outreach');
   add('/agent', './routes/agent');
+  add('/creators', './routes/creators');
+  add('/deals', './routes/deals');
+  add('/analytics', './routes/analytics');
   return mounts;
 }
 
