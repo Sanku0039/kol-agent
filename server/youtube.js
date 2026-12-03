@@ -1,0 +1,76 @@
+/**
+ * The three YouTube Data API v3 calls the agent uses, each booked against
+ * the daily quota before it goes out:
+ *
+ *   search        search.list (type=channel)          100 units
+ *   channels      channels.list, up to 50 ids          1 unit
+ *   playlistItems playlistItems.list (recent uploads)  1 unit
+ *
+ * A call that would overrun the quota is refused with code QUOTA_EXHAUSTED
+ * instead of being sent.
+ */
+const API = 'https://www.googleapis.com/youtube/v3';
+
+function ytError(code, message) {
+  const e = new Error(message);
+  e.code = code;
+  return e;
+}
+
+function createYouTube({ apiKey, quota, fetchImpl = fetch }) {
+  const isConfigured = () => !!apiKey;
+
+  async function call(endpoint, params) {
+    if (!apiKey) throw ytError('YOUTUBE_NOT_CONFIGURED', 'YOUTUBE_API_KEY not configured');
+    const check = quota.canCall(endpoint, 1);
+    if (!check.allowed) {
+      throw ytError('QUOTA_EXHAUSTED', `YouTube quota for today is used up (${check.used}/${check.dailyLimit})`);
+    }
+    const url = new URL(`${API}/${endpoint}`);
+    for (const [k, v] of Object.entries({ ...params, key: apiKey })) {
+      if (v === undefined || v === null || v === '') continue;
+      url.searchParams.set(k, Array.isArray(v) ? v.join(',') : String(v));
+    }
+    // Booked before the response: Google charges the call either way.
+    quota.record(endpoint, 1);
+    const res = await fetchImpl(url, { signal: AbortSignal.timeout(30_000) });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.error) {
+      const msg = data.error?.message || `HTTP ${res.status}`;
+      throw ytError(res.status === 403 && /quota/i.test(msg) ? 'QUOTA_EXHAUSTED' : 'YOUTUBE_ERROR', `YouTube ${endpoint}: ${msg}`);
+    }
+    return data;
+  }
+
+  /** Channel ids for a keyword, optionally biased to a region and language. */
+  async function search({ q, regionCode, relevanceLanguage, maxResults = 50 }) {
+    const data = await call('search', {
+      part: 'snippet', type: 'channel', q, regionCode, relevanceLanguage, maxResults: Math.min(50, maxResults),
+    });
+    return (data.items || []).map(it => it.id?.channelId || it.snippet?.channelId).filter(Boolean);
+  }
+
+  /** Channel details for up to 50 ids per call. */
+  async function channels(ids, parts = ['snippet', 'statistics']) {
+    const out = [];
+    for (let i = 0; i < ids.length; i += 50) {
+      const data = await call('channels', { part: parts, id: ids.slice(i, i + 50), maxResults: 50 });
+      out.push(...(data.items || []));
+    }
+    return out;
+  }
+
+  /** Newest uploads in a playlist (title + description per video). */
+  async function playlistItems(playlistId, maxResults = 8) {
+    const data = await call('playlistItems', { part: 'snippet', playlistId, maxResults: Math.min(50, maxResults) });
+    return (data.items || []).map(it => ({
+      title: it.snippet?.title || '',
+      description: it.snippet?.description || '',
+      published_at: it.snippet?.publishedAt || null,
+    }));
+  }
+
+  return { isConfigured, search, channels, playlistItems, quota };
+}
+
+module.exports = { createYouTube };
