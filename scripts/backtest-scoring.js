@@ -5,7 +5,7 @@
  * creator really cost per user. Does the score say anything about cost?
  *
  *   node scripts/backtest-scoring.js [--market PK] [--work-log "PK Work Log.xlsx"]
- *       [--report migration/backtest-scoring.md] [--raw migration/backtest-PK.csv]
+ *       [--report migration/backtest-scoring-PK.md] [--raw migration/backtest-PK.csv]
  *
  * Population: every deal of the market's work-log import, plus the creators
  * the operator dropped from it (cost per user over the drop line), whose
@@ -38,7 +38,7 @@ const TARGET_CNY = 20;
 const TIERS = ['P1', 'P2', 'P3'];
 
 function args(argv) {
-  const a = { market: 'PK', workLog: null, report: 'migration/backtest-scoring.md', raw: null };
+  const a = { market: 'PK', workLog: null, report: null, raw: null };
   for (let i = 2; i < argv.length; i++) {
     const k = argv[i];
     if (k === '--market') a.market = argv[++i];
@@ -48,6 +48,7 @@ function args(argv) {
     else throw new Error(`Unknown option ${k}`);
   }
   a.raw = a.raw || `migration/backtest-${a.market}.csv`;
+  a.report = a.report || `migration/backtest-scoring-${a.market}.md`;
   return a;
 }
 
