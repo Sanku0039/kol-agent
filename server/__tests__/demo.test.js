@@ -19,13 +19,25 @@ test.before(async () => {
 
 test.after(() => deps.db.close());
 
-test('demo: every seeded run finishes all five steps', async () => {
-  const runs = (await deps.db.query('SELECT status, steps FROM agent_runs')).rows;
+test('demo: every seeded run finishes all six steps; the keyword agent plans from the fourth', async () => {
+  const runs = (await deps.db.query('SELECT status, steps FROM agent_runs ORDER BY created_at')).rows;
   assert.equal(runs.length, 7);
-  for (const r of runs) {
+  for (const [i, r] of runs.entries()) {
     assert.equal(r.status, 'done');
-    assert.deepEqual(JSON.parse(r.steps).map(s => s.key), ['search', 'contacts', 'score', 'draft', 'send']);
+    const steps = JSON.parse(r.steps);
+    assert.deepEqual(steps.map(s => s.key), ['plan', 'search', 'contacts', 'score', 'draft', 'send']);
+    assert.equal(steps[0].status, i >= 3 ? 'done' : 'skipped');
+    if (i >= 3) {
+      assert.equal(steps[0].detail.stop_reason, 'finished');
+      assert.ok(steps[0].detail.decisions.length > 0);
+      assert.ok(steps[1].detail.arms.fixed.units <= steps[1].detail.arms.fixed.budget);
+      assert.ok(steps[1].detail.arms.agent.units <= steps[1].detail.arms.agent.budget);
+    }
   }
+  const changes = (await deps.db.query("SELECT actor, run_id FROM keyword_changes WHERE actor = 'agent'")).rows;
+  assert.ok(changes.length > 0 && changes.every(c => c.run_id), 'agent keyword changes name their run');
+  const arms = new Set((await deps.db.query('SELECT DISTINCT arm FROM channels')).rows.map(r => r.arm));
+  assert.ok(arms.has('fixed') && arms.has('agent'));
 });
 
 test('demo: only made-up addresses and names', async () => {

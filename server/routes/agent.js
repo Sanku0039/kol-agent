@@ -58,7 +58,7 @@ module.exports = function agentRoutes(deps) {
   r.put('/settings', handle(async (req) => {
     const b = req.body || {};
     const patch = {};
-    for (const k of ['market', 'keywords', 'markets', 'max_new', 'schedule_enabled', 'schedule_hour_utc', 'daily_quota_cap', 'run_quota_budget']) {
+    for (const k of ['market', 'keywords', 'markets', 'max_new', 'schedule_enabled', 'schedule_hour_utc', 'daily_quota_cap', 'run_quota_budget', 'keyword_agent_enabled']) {
       if (b[k] !== undefined) patch[k] = b[k];
     }
     return agent.saveAgentSettings(db, patch);

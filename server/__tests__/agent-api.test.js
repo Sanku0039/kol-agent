@@ -83,8 +83,10 @@ test('the next run skips channels seen before and takes the ones left over', asy
   await t.deps.tasks.idle();
   const run3 = (await t.call('GET', `/agent/runs/${third.body.id}`)).body;
   assert.equal(run3.status, 'done');
-  assert.equal(run3.steps[0].count, 0);
-  assert.deepEqual(run3.steps.slice(1).map(s => s.status), ['skipped', 'skipped', 'skipped', 'skipped']);
+  assert.equal(run3.steps[0].key, 'plan');
+  assert.equal(run3.steps[0].status, 'skipped', 'the keyword agent is off by default');
+  assert.equal(run3.steps[1].count, 0);
+  assert.deepEqual(run3.steps.slice(2).map(s => s.status), ['skipped', 'skipped', 'skipped', 'skipped']);
 });
 
 test('stop: a stop request ends the run before the next step', async () => {

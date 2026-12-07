@@ -1,8 +1,13 @@
 /**
  * The KOL Agent's real steps, handed to kol-agent.js's executeRun:
  *
+ *   plan     the keyword agent (keyword-agent.js), when turned on: the
+ *            agent arm's searches and keyword changes
  *   search   YouTube for the market's keywords; channels seen before are
- *            skipped, at most `max_new` new ones are kept
+ *            skipped, at most `max_new` new ones are kept. With the keyword
+ *            agent on, this is the fixed arm (half the search budget, the
+ *            fixed list from a start that rotates by run), merged with
+ *            what the agent arm found
  *   contacts About text + recent uploads → email / WhatsApp / Telegram
  *   score    LLM fit review → P1 / P2 / P3
  *   draft    AI first email for every new channel with an email
@@ -19,6 +24,8 @@ const { getSetting, setSetting } = require('./settings');
 const { fail, newId, nowIso, parseJson } = require('./util');
 const { marketOf } = require('./outreach-email');
 const kw = require('./keyword-changes');
+const kwAgent = require('./keyword-agent');
+const crypto = require('crypto');
 
 async function getAgentSettings(db) {
   return kolAgent.cleanAgentSettings(await getSetting(db, 'agent', {}));
@@ -33,7 +40,7 @@ async function getAgentSettings(db) {
 async function saveAgentSettings(db, patch, { actor = 'human', reason = null, runId = null } = {}) {
   const cur = await getAgentSettings(db);
   const next = { ...cur, markets: JSON.parse(JSON.stringify(cur.markets)) };
-  for (const k of ['market', 'max_new', 'schedule_enabled', 'schedule_hour_utc', 'daily_quota_cap', 'run_quota_budget']) {
+  for (const k of ['market', 'max_new', 'schedule_enabled', 'schedule_hour_utc', 'daily_quota_cap', 'run_quota_budget', 'keyword_agent_enabled']) {
     if (patch[k] !== undefined && patch[k] !== null) next[k] = patch[k];
   }
   if (patch.markets && typeof patch.markets === 'object') {
@@ -87,6 +94,18 @@ function agentQuotaCap(db) {
   }
 }
 
+const rotate = (list, start) => (list.length ? [...list.slice(start % list.length), ...list.slice(0, start % list.length)] : []);
+const byFit = (a, b) => b.rule_score - a.rule_score || b.subscribers - a.subscribers;
+
+/**
+ * A channel both arms found in the same run counts for one of them, by a
+ * coin flip fixed by its id and the run: neither arm wins shared channels
+ * by searching first.
+ */
+function sharedArm(youtubeId, runId) {
+  return crypto.createHash('sha256').update(`${youtubeId}|${runId}`).digest()[0] & 1 ? 'agent' : 'fixed';
+}
+
 /**
  * @param settings  { market, keywords: [{ keyword, arm }], max_new }
  */
@@ -94,26 +113,137 @@ function agentSteps(deps, settings, runId) {
   const { db, youtube, llm, quota } = deps;
   const words = settings.keywords.map(k => k.keyword);
   const armOf = new Map(settings.keywords.map(k => [k.keyword, k.arm]));
+  const runUsed = () => (quota.runUsed ? quota.runUsed(runId) : quota.status().used);
+
+  // Keyword agent off: every keyword of both lists, as one search.
+  async function searchAll(searchId) {
+    const res = await searchChannels(youtube, { keywords: words, markets: [settings.market], minSubscribers: 1000, strictCountry: true });
+    const saved = await ch.upsertChannels(db, {
+      searchId, runId, channels: res.channels, maxNew: settings.max_new, armOf: (k) => armOf.get(k) || 'fixed',
+    });
+    return { found: res.channels.length, saved, dropped: res.dropped_outside_market, errors: res.errors, stopped: res.stopped, keywords: words };
+  }
+
+  // Keyword agent on: the fixed arm searches here, within its half of the
+  // budget (from the ledger), then both arms' channels are saved, each arm
+  // keeping at most its half of max_new.
+  async function searchArms(searchId, ab) {
+    const fixedList = settings.keywords.filter(k => k.arm === 'fixed').map(k => k.keyword);
+    const prior = (await db.queryOne('SELECT COUNT(*) AS n FROM agent_runs WHERE market = ? AND id != ? AND created_at <= (SELECT created_at FROM agent_runs WHERE id = ?)',
+      [settings.market, runId, runId])).n;
+    const order = rotate(fixedList, prior);
+    const fixed = new Map();
+    const searched = [];
+    const errors = [];
+    let units = 0;
+    let dropped = 0;
+    let stop = null;
+    for (const k of order) {
+      if (units + kwAgent.LIMITS.search_estimate > ab.budget.fixed.units) { stop = 'arm_budget'; break; }
+      if (!quota.canCall('search', 1).allowed) { stop = 'quota_exhausted'; break; }
+      const before = runUsed();
+      const res = await searchChannels(youtube, { keywords: [k], markets: [settings.market], minSubscribers: 1000, strictCountry: true });
+      units += runUsed() - before;
+      searched.push(k);
+      dropped += res.dropped_outside_market;
+      errors.push(...res.errors);
+      for (const c of res.channels) {
+        const prev = fixed.get(c.youtube_id);
+        if (prev) prev.hits.push(...c.hits);
+        else fixed.set(c.youtube_id, c);
+      }
+      if (res.stopped === 'quota') { stop = 'quota_exhausted'; break; }
+    }
+    const agent = new Map(ab.agent.results.map(c => [c.youtube_id, c]));
+    const arms = { fixed: [], agent: [] };
+    let shared = 0;
+    for (const id of new Set([...fixed.keys(), ...agent.keys()])) {
+      const f = fixed.get(id);
+      const a = agent.get(id);
+      if (f && a) {
+        shared++;
+        const arm = sharedArm(id, runId);
+        const [win, other] = arm === 'agent' ? [a, f] : [f, a];
+        arms[arm].push({ ...win, hits: [...win.hits, ...other.hits] });
+      } else if (f) arms.fixed.push(f);
+      else arms.agent.push(a);
+    }
+    const agentWords = ab.agent.searched.map(x => x.keyword);
+    const armOfRun = new Map([...searched.map(k => [k, 'fixed']), ...agentWords.map(k => [k, 'agent'])]);
+    const save = (arm) => ch.upsertChannels(db, {
+      searchId, runId, channels: arms[arm].sort(byFit), maxNew: ab.budget[arm].max_new, armOf: (k) => armOfRun.get(k) || arm,
+    });
+    const savedAgent = await save('agent');
+    const savedFixed = await save('fixed');
+    const agentUnits = ab.agent.searched.reduce((x, y) => x + y.units, 0);
+    return {
+      found: arms.fixed.length + arms.agent.length,
+      saved: {
+        inserted: [...savedFixed.inserted, ...savedAgent.inserted],
+        seen: [...savedFixed.seen, ...savedAgent.seen],
+        over_limit: savedFixed.over_limit + savedAgent.over_limit,
+      },
+      dropped,
+      errors,
+      stopped: stop === 'quota_exhausted' ? 'quota' : null,
+      keywords: [...searched, ...agentWords],
+      units: units + agentUnits,
+      arms: {
+        fixed: {
+          keywords: searched, start: fixedList.length ? prior % fixedList.length : 0, units, budget: ab.budget.fixed.units, stop,
+          channels: arms.fixed.length, new: savedFixed.inserted.length, over_limit: savedFixed.over_limit, max_new: ab.budget.fixed.max_new,
+        },
+        agent: {
+          keywords: agentWords, units: agentUnits, budget: ab.budget.agent.units,
+          channels: arms.agent.length, new: savedAgent.inserted.length, over_limit: savedAgent.over_limit, max_new: ab.budget.agent.max_new,
+        },
+        shared,
+      },
+    };
+  }
+
   return {
-    async search() {
+    async plan() {
+      const all = await getAgentSettings(db);
+      if (!all.keyword_agent_enabled) return { status: 'skipped', detail: { enabled: false } };
+      if (!youtube.isConfigured()) throw new Error('YOUTUBE_API_KEY not configured');
+      if (!llm.isConfigured()) throw new Error('No LLM configured (OPENAI_API_KEY)');
+      const budget = kwAgent.splitBudget({ runBudget: all.run_quota_budget, remaining: quota.status().remaining, maxNew: settings.max_new });
+      const r = await kwAgent.runKeywordAgent(deps, {
+        runId, market: settings.market, budget: budget.agent,
+        getSettings: () => getAgentSettings(db),
+        saveSettings: (patch, opts) => saveAgentSettings(db, patch, opts),
+      });
+      const { results, ...rest } = r;
+      return {
+        count: r.searched.length,
+        detail: { enabled: true, budget, ...rest },
+        pass: { ab: { budget, agent: { searched: r.searched, results } } },
+      };
+    },
+
+    async search(ctx) {
       if (!youtube.isConfigured()) throw new Error('YOUTUBE_API_KEY not configured');
       const before = quota.status().used;
       const searchId = await ch.createSearch(db, { source: 'agent', runId, markets: [settings.market], keywords: words });
-      const res = await searchChannels(youtube, { keywords: words, markets: [settings.market], minSubscribers: 1000, strictCountry: true });
-      const saved = await ch.upsertChannels(db, {
-        searchId, runId, channels: res.channels, maxNew: settings.max_new, armOf: (k) => armOf.get(k) || 'fixed',
-      });
-      const used = quota.status().used - before;
+      const res = ctx.ab ? await searchArms(searchId, ctx.ab) : await searchAll(searchId);
+      const saved = res.saved;
+      const used = ctx.ab ? res.units : quota.status().used - before;
       await ch.finishSearch(db, searchId, {
-        status: res.stopped === 'quota' ? 'partial' : 'complete', found: res.channels.length, newChannels: saved.inserted.length,
-        dropped: res.dropped_outside_market, quotaUsed: used, error: res.errors.join('; ').slice(0, 500) || null,
+        status: res.stopped === 'quota' ? 'partial' : 'complete', found: res.found, newChannels: saved.inserted.length,
+        dropped: res.dropped, quotaUsed: used, error: res.errors.join('; ').slice(0, 500) || null,
       });
+      if (ctx.ab) {
+        await db.exec('UPDATE searches SET keywords = ? WHERE id = ?', [JSON.stringify(res.keywords), searchId]);
+        await db.exec('UPDATE agent_runs SET keywords = ? WHERE id = ?', [JSON.stringify(res.keywords), runId]);
+      }
       await db.exec('UPDATE agent_runs SET search_id = ? WHERE id = ?', [searchId, runId]);
       const detail = {
-        found: res.channels.length,
+        found: res.found,
         duplicates: saved.seen.length,
         over_limit: saved.over_limit,
         quota_used: used,
+        ...(res.arms ? { arms: res.arms } : {}),
         ...(res.stopped === 'quota' ? { quota_exhausted: true } : {}),
       };
       // The day's quota is used up: stop here, as a finished run with its
@@ -121,7 +251,7 @@ function agentSteps(deps, settings, runId) {
       if (res.stopped === 'quota' && !saved.inserted.length) {
         return { count: 0, detail, stop: true, status: 'stopped', runStatus: 'quota_exhausted' };
       }
-      if (!res.channels.length && res.errors.length) throw new Error(res.errors[0]);
+      if (!res.found && res.errors.length) throw new Error(res.errors[0]);
       if (!saved.inserted.length) return { count: 0, detail, stop: true };
       return { count: saved.inserted.length, detail, pass: { channelIds: saved.inserted } };
     },
@@ -274,6 +404,6 @@ function startScheduler(deps, { everyMs = 10 * 60 * 1000, log = console } = {}) 
 }
 
 module.exports = {
-  getAgentSettings, saveAgentSettings, rollbackKeywordChange, agentQuotaCap, agentSteps, runRow, startRun,
+  sharedArm, getAgentSettings, saveAgentSettings, rollbackKeywordChange, agentQuotaCap, agentSteps, runRow, startRun,
   requestStop, markInterrupted, scheduleTick, startScheduler,
 };

@@ -73,9 +73,10 @@ test('agent run: when the quota is used up the run stops cleanly with its own st
     const r = agent.runRow(await t.deps.db.queryOne('SELECT * FROM agent_runs WHERE id = ?', [run.id]));
     assert.equal(r.status, 'quota_exhausted');
     assert.equal(r.error, null);
-    assert.equal(r.steps[0].status, 'stopped');
-    assert.equal(r.steps[0].detail.quota_exhausted, true);
-    assert.deepEqual(r.steps.slice(1).map(x => x.status), ['skipped', 'skipped', 'skipped', 'skipped']);
+    assert.equal(r.steps[0].status, 'skipped');
+    assert.equal(r.steps[1].status, 'stopped');
+    assert.equal(r.steps[1].detail.quota_exhausted, true);
+    assert.deepEqual(r.steps.slice(2).map(x => x.status), ['skipped', 'skipped', 'skipped', 'skipped']);
   } finally {
     await t.close();
   }

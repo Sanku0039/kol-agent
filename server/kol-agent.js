@@ -2,6 +2,7 @@
  * KOL Agent: one run takes a market and a set of keywords and goes all the
  * way to queued emails, on its own:
  *
+ *   plan     → the keyword agent picks and tunes keywords (when turned on)
  *   search   → new YouTube channels in the market (already-seen ones skipped)
  *   contacts → About text + recent video descriptions → email / WhatsApp
  *   score    → LLM fit score → P1 / P2 / P3
@@ -14,7 +15,8 @@
  * without YouTube, the LLM or a database. index.js supplies the real steps.
  */
 
-const STEPS = ['search', 'contacts', 'score', 'draft', 'send'];
+// plan: the keyword agent (keyword-agent.js), skipped when it is off.
+const STEPS = ['plan', 'search', 'contacts', 'score', 'draft', 'send'];
 
 // Half in the local script, half in Roman script / English: creators title
 // their videos both ways, so either half alone misses channels. Each keyword
@@ -102,6 +104,8 @@ function cleanAgentSettings(raw = {}) {
     // LLM spend and the number of emails one run can create.
     max_new: Math.max(5, Math.min(100, parseInt(raw.max_new, 10) || 30)),
     schedule_enabled: !!raw.schedule_enabled,
+    // The keyword agent (plan step) and its A/B split of the search budget.
+    keyword_agent_enabled: !!raw.keyword_agent_enabled,
     // 04:00 UTC = 09:00 Pakistan
     schedule_hour_utc: Math.max(0, Math.min(23, Number.isInteger(raw.schedule_hour_utc) ? raw.schedule_hour_utc : 4)),
     daily_quota_cap: dailyCap,

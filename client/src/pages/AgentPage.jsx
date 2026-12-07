@@ -22,13 +22,25 @@ const usd = (v) => `$${Number(v || 0).toFixed(3)}`;
 function stepText(step, t) {
   const d = step.detail || {};
   if (step.status === 'error') return step.error;
+  if (step.key === 'plan' && d.enabled === false) return t('agent.plan_off');
   if (step.status === 'pending' || step.status === 'skipped' || !step.detail) return null;
   switch (step.key) {
-    case 'search':
-      return step.count === 0
+    case 'plan':
+      return t('agent.plan_text', {
+        searched: (d.searched || []).length, units: d.units, budget: d.budget?.agent?.units, adds: d.adds, retires: d.retires,
+        stop: t(`agent.plan_stop_${d.stop_reason}`),
+      });
+    case 'search': {
+      const arms = d.arms
+        ? t('agent.search_arms', {
+          fixed_new: d.arms.fixed.new, fixed_units: d.arms.fixed.units, agent_new: d.arms.agent.new, agent_units: d.arms.agent.units, shared: d.arms.shared,
+        })
+        : '';
+      return (step.count === 0
         ? t('agent.search_none', { found: d.found, duplicates: d.duplicates })
         : t('agent.search_text', { found: d.found, duplicates: d.duplicates, count: step.count, quota: d.quota_used })
-          + (d.over_limit ? t('agent.search_over', { n: d.over_limit }) : '');
+          + (d.over_limit ? t('agent.search_over', { n: d.over_limit }) : '')) + arms;
+    }
     case 'contacts':
       return t('agent.contacts_text', { checked: d.checked, email: d.with_email, other: d.other_only, none: d.none });
     case 'score':
@@ -45,8 +57,30 @@ function stepText(step, t) {
   }
 }
 
-// The five steps of a run as a vertical timeline; the dot's colour is the
-// step's status (done / running / waiting for you / error).
+// What the keyword agent did, turn by turn: the action, the model's reason,
+// and what the code made of it (refused actions say why).
+function PlanDecisions({ decisions, t }) {
+  if (!decisions?.length) return null;
+  const argText = (a = {}) => a.keyword || (a.k ? `k=${a.k}` : '') || a.summary || '';
+  return (
+    <details style={{ marginTop: 6, fontSize: 12 }}>
+      <summary style={{ cursor: 'pointer', color: 'var(--text-secondary)' }}>{t('agent.plan_decisions', { n: decisions.length })}</summary>
+      <ol style={{ margin: '6px 0 0', paddingLeft: 18, display: 'grid', gap: 4 }}>
+        {decisions.map(d => (
+          <li key={d.i}>
+            <code>{d.tool || '—'}</code>{argText(d.args) && <> <strong>{argText(d.args)}</strong></>}
+            {d.result?.new != null && <span className="num"> · +{d.result.new} / {d.result.units}</span>}
+            {d.reason && <span style={{ color: 'var(--text-secondary)' }}> — {d.reason}</span>}
+            {d.refused && <span className="badge badge-orange" style={{ marginLeft: 6 }}>{t('agent.plan_refused', { why: t(`agent.refused_${d.refused}`) })}</span>}
+          </li>
+        ))}
+      </ol>
+    </details>
+  );
+}
+
+// The steps of a run (as stored with it) as a vertical timeline; the dot's
+// colour is the step's status (done / running / waiting for you / error).
 function RunSteps({ run, t }) {
   return (
     <ol className="timeline">
@@ -61,6 +95,7 @@ function RunSteps({ run, t }) {
                 <span className={`badge ${STEP_BADGE[s.status] || 'badge-gray'}`}>{t(`agent.status_${s.status}`)}</span>
               </div>
               {text && <div className="timeline-text">{text}</div>}
+              {s.key === 'plan' && <PlanDecisions decisions={s.detail?.decisions} t={t} />}
             </div>
           </li>
         );
@@ -268,6 +303,13 @@ export default function AgentPage() {
               {t('agent.schedule')}
             </label>
             <p style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 4 }}>{t('agent.schedule_hint')}</p>
+          </div>
+          <div className="form-group">
+            <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
+              <input type="checkbox" checked={!!settings.keyword_agent_enabled} disabled={!!running} onChange={e => saveSettings({ keyword_agent_enabled: e.target.checked })} />
+              {t('agent.keyword_agent')}
+            </label>
+            <p style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 4 }}>{t('agent.keyword_agent_hint')}</p>
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
             {running ? (

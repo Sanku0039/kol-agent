@@ -19,6 +19,7 @@ const { createLlm } = require('./llm');
 const { buildDeps } = require('./container');
 const { createApp } = require('./app');
 const { newId } = require('./util');
+const { setSetting } = require('./settings');
 const agent = require('./agent');
 const out = require('./outreach');
 const deals = require('./deals');
@@ -72,6 +73,7 @@ async function backdate(db, runId, at, ledgerFrom) {
   await db.exec('UPDATE searches SET created_at = ?, finished_at = ? WHERE id = ?', [t, iso(at + 60000), run.search_id]);
   await db.exec('UPDATE llm_ledger SET at = ? WHERE id > ?', [iso(at + 2 * 60000), ledgerFrom]);
   await db.exec('UPDATE quota_ledger SET day = ?, at = ? WHERE run_id = ?', [pacificDay(new Date(at)), t, runId]);
+  await db.exec('UPDATE keyword_changes SET created_at = ? WHERE run_id = ?', [t, runId]);
   if (!ids.length) return ids;
   const inList = ids.map(() => '?').join(',');
   await db.exec(`UPDATE channels SET created_at = ?, found_at = ? WHERE id IN (${inList})`, [t, t, ...ids]);
@@ -211,6 +213,8 @@ async function seed(deps, now = Date.now()) {
   const { db, secrets } = deps;
   counters.clear();
   const r = rng('demo-seed');
+  // Every demo run is recorded with lineage, so the analysis counts them all.
+  await setSetting(db, 'lineage', { since: iso(now - 30 * DAY) });
 
   // Two saved Gmails (dry run: they never log in) plus the one in "env".
   const mailbox = {};
@@ -236,6 +240,7 @@ async function seed(deps, now = Date.now()) {
   });
 
   // Runs over the last three weeks; the newest one waits for a person.
+  // The keyword agent is on from the fourth run (an A/B split from then on).
   const plan = [
     { market: 'PK', daysAgo: 20, trigger: 'manual' },
     { market: 'IN', daysAgo: 17, trigger: 'manual' },
@@ -248,12 +253,14 @@ async function seed(deps, now = Date.now()) {
   for (const [i, p] of plan.entries()) {
     const last = i === plan.length - 1;
     if (last) await out.saveOutreachSettings(db, { auto_send: false });
-    await agent.saveAgentSettings(db, { market: p.market, keywords: null, max_new: 12 });
+    await agent.saveAgentSettings(db, { market: p.market, keywords: null, max_new: 12, keyword_agent_enabled: i >= 3 });
     const ledgerFrom = (await db.queryOne('SELECT COALESCE(MAX(id), 0) AS id FROM llm_ledger')).id;
+    const snapFrom = (await db.queryOne('SELECT COALESCE(MAX(id), 0) AS id FROM roi_snapshots')).id;
     const run = await agent.startRun(deps, p.trigger);
     await run.done;
     const at = now - p.daysAgo * DAY - between(r, 1, 5) * 3600000;
     const ids = await backdate(db, run.id, at, ledgerFrom);
+    await db.exec('UPDATE roi_snapshots SET created_at = ? WHERE id > ?', [iso(at), snapFrom]);
     if (!last) await playOutEmails(db, ids, at, p.market, senderKey[p.market], r);
   }
   await agent.saveAgentSettings(db, { market: 'PK', keywords: null, max_new: 30 });

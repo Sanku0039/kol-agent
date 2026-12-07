@@ -7,14 +7,14 @@ const okSteps = (calls) => Object.fromEntries(a.STEPS.map(k => [k, async (ctx) =
   return { count: calls.length, detail: { step: k }, pass: { [`${k}_done`]: true } };
 }]));
 
-test('executeRun runs the five steps in order, passes context along and logs each one', async () => {
+test('executeRun runs the six steps in order, passes context along and logs each one', async () => {
   const calls = [];
   const saves = [];
   const seen = [];
   const steps = okSteps(calls);
   steps.draft = async (ctx) => { seen.push(ctx.search_done && ctx.score_done); calls.push('draft'); return { count: 7 }; };
   const r = await a.executeRun({ steps, save: async (l) => saves.push(JSON.parse(JSON.stringify(l))), ctx: { workspaceId: 'w' } });
-  assert.deepEqual(calls, ['search', 'contacts', 'score', 'draft', 'send']);
+  assert.deepEqual(calls, ['plan', 'search', 'contacts', 'score', 'draft', 'send']);
   assert.deepEqual(seen, [true]);
   assert.equal(r.status, 'done');
   assert.ok(r.steps.every(s => s.status === 'done' && s.started_at && s.finished_at));
@@ -28,10 +28,10 @@ test('an error stops the run, records which step failed and skips the rest', asy
   const steps = okSteps(calls);
   steps.score = async () => { throw new Error('LLM quota exceeded'); };
   const r = await a.executeRun({ steps, save: async () => {} });
-  assert.deepEqual(calls, ['search', 'contacts']);
+  assert.deepEqual(calls, ['plan', 'search', 'contacts']);
   assert.equal(r.status, 'error');
   assert.equal(r.error, 'score: LLM quota exceeded');
-  assert.deepEqual(r.steps.map(s => s.status), ['done', 'done', 'error', 'skipped', 'skipped']);
+  assert.deepEqual(r.steps.map(s => s.status), ['done', 'done', 'done', 'error', 'skipped', 'skipped']);
 });
 
 test('a step can end the run cleanly (nothing new found) and the stop button is honoured between steps', async () => {
@@ -40,14 +40,14 @@ test('a step can end the run cleanly (nothing new found) and the stop button is 
   steps.search = async () => ({ count: 0, detail: { found: 12, duplicates: 12 }, stop: true });
   const r = await a.executeRun({ steps, save: async () => {} });
   assert.equal(r.status, 'done');
-  assert.deepEqual(r.steps.map(s => s.status), ['done', 'skipped', 'skipped', 'skipped', 'skipped']);
+  assert.deepEqual(r.steps.map(s => s.status), ['done', 'done', 'skipped', 'skipped', 'skipped', 'skipped']);
 
   let stop = false;
   const steps2 = okSteps([]);
   steps2.contacts = async () => { stop = true; return { count: 1 }; };
   const r2 = await a.executeRun({ steps: steps2, save: async () => {}, shouldStop: async () => stop });
   assert.equal(r2.status, 'stopped');
-  assert.deepEqual(r2.steps.map(s => s.status), ['done', 'done', 'skipped', 'skipped', 'skipped']);
+  assert.deepEqual(r2.steps.map(s => s.status), ['done', 'done', 'done', 'skipped', 'skipped', 'skipped']);
 });
 
 test('cleanAgentSettings defaults to Pakistan keywords and clamps the limits', () => {
