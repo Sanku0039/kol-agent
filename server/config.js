@@ -5,6 +5,7 @@
 const path = require('path');
 
 const ROOT = path.resolve(__dirname, '..');
+const DEFAULT_LLM_MONTHLY_CAP_USD = 20;
 
 function loadConfig(overrides = {}, env = process.env) {
   const str = (k, d = '') => (env[k] !== undefined && env[k] !== '' ? String(env[k]) : d);
@@ -24,6 +25,11 @@ function loadConfig(overrides = {}, env = process.env) {
       apiKey: str('OPENAI_API_KEY'),
       baseUrl: str('OPENAI_BASE_URL', 'https://api.deepseek.com/v1').replace(/\/+$/, ''),
       model: str('OPENAI_MODEL', 'deepseek-chat'),
+      // Hard monthly cap in USD (llm.js); always on, 20 when unset or invalid.
+      monthlyCapUsd: (() => {
+        const n = parseFloat(env.LLM_MONTHLY_CAP_USD);
+        return Number.isFinite(n) && n > 0 ? n : DEFAULT_LLM_MONTHLY_CAP_USD;
+      })(),
     },
     smtp: {
       host: str('SMTP_HOST', 'smtp.gmail.com'),

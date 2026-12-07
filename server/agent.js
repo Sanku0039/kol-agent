@@ -157,11 +157,13 @@ function agentSteps(deps, settings, runId) {
     const agent = new Map(ab.agent.results.map(c => [c.youtube_id, c]));
     const arms = { fixed: [], agent: [] };
     let shared = 0;
+    const sharedIds = [];
     for (const id of new Set([...fixed.keys(), ...agent.keys()])) {
       const f = fixed.get(id);
       const a = agent.get(id);
       if (f && a) {
         shared++;
+        sharedIds.push(id);
         const arm = sharedArm(id, runId);
         const [win, other] = arm === 'agent' ? [a, f] : [f, a];
         arms[arm].push({ ...win, hits: [...win.hits, ...other.hits] });
@@ -173,8 +175,23 @@ function agentSteps(deps, settings, runId) {
     const save = (arm) => ch.upsertChannels(db, {
       searchId, runId, channels: arms[arm].sort(byFit), maxNew: ab.budget[arm].max_new, armOf: (k) => armOfRun.get(k) || arm,
     });
+    // Channels both arms found: which were known already, and where the new
+    // ones went by the coin flip (or were left over the arm's max_new).
+    const knownBefore = new Set(sharedIds.filter(id => db.raw.prepare('SELECT 1 FROM channels WHERE youtube_id = ?').get(id)));
     const savedAgent = await save('agent');
     const savedFixed = await save('fixed');
+    const sharedNew = { fixed: 0, agent: 0 };
+    for (const id of sharedIds) {
+      if (knownBefore.has(id)) continue;
+      const row = db.raw.prepare('SELECT arm FROM channels WHERE youtube_id = ? AND found_run_id = ?').get(id, runId);
+      if (row) sharedNew[row.arm] = (sharedNew[row.arm] || 0) + 1;
+    }
+    const sharedDetail = {
+      seen_before: knownBefore.size,
+      new_fixed: sharedNew.fixed,
+      new_agent: sharedNew.agent,
+      over_limit: sharedIds.length - knownBefore.size - sharedNew.fixed - sharedNew.agent,
+    };
     const agentUnits = ab.agent.searched.reduce((x, y) => x + y.units, 0);
     return {
       found: arms.fixed.length + arms.agent.length,
@@ -198,6 +215,7 @@ function agentSteps(deps, settings, runId) {
           channels: arms.agent.length, new: savedAgent.inserted.length, over_limit: savedAgent.over_limit, max_new: ab.budget.agent.max_new,
         },
         shared,
+        shared_detail: sharedDetail,
       },
     };
   }
@@ -284,13 +302,21 @@ function agentSteps(deps, settings, runId) {
 
     async draft(ctx) {
       // Unknown country = not one of our markets: no email, no LLM spend.
-      const rows = (await ch.candidatesByIds(db, ctx.channelIds))
-        .filter(r => out.outreachEmailOf(r).email && !r.email_id && marketOf(r.country));
-      if (!rows.length) return { count: 0, detail: { drafted: 0, reason: 'no_email' }, stop: true };
+      const withEmail = (await ch.candidatesByIds(db, ctx.channelIds)).filter(r => out.outreachEmailOf(r).email);
+      const rows = withEmail.filter(r => !r.email_id && marketOf(r.country));
+      // Channels with an email that get no draft, and why.
+      const notDrafted = {
+        unknown_country: withEmail.filter(r => !r.email_id && !marketOf(r.country)).length,
+        already_has_email: withEmail.filter(r => r.email_id).length,
+      };
+      if (!rows.length) return { count: 0, detail: { drafted: 0, reason: 'no_email', with_email: withEmail.length, not_drafted: notDrafted }, stop: true };
       const d = await out.draftOutreach(deps, rows);
       return {
         count: d.drafted,
-        detail: { drafted: d.drafted, flagged: d.flagged, errors: d.errors, scheduled: d.scheduled, cost_usd: d.model ? llm.costUsd(d.model, d.input_tokens, d.output_tokens) : 0 },
+        detail: {
+          drafted: d.drafted, flagged: d.flagged, errors: d.errors, scheduled: d.scheduled, with_email: withEmail.length, not_drafted: notDrafted,
+          cost_usd: d.model ? llm.costUsd(d.model, d.input_tokens, d.output_tokens) : 0,
+        },
       };
     },
 

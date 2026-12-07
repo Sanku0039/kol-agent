@@ -71,7 +71,7 @@ function PlanDecisions({ decisions, t }) {
             <code>{d.tool || '—'}</code>{argText(d.args) && <> <strong>{argText(d.args)}</strong></>}
             {d.result?.new != null && <span className="num"> · +{d.result.new} / {d.result.units}</span>}
             {d.reason && <span style={{ color: 'var(--text-secondary)' }}> — {d.reason}</span>}
-            {d.refused && <span className="badge badge-orange" style={{ marginLeft: 6 }}>{t('agent.plan_refused', { why: t(`agent.refused_${d.refused}`) })}</span>}
+            {d.refused && <span className="badge badge-orange" style={{ marginLeft: 6 }}>{t('agent.plan_refused', { why: t(`agent.refused_${d.refused}`, { fixed: d.conflict || '' }) })}</span>}
           </li>
         ))}
       </ol>

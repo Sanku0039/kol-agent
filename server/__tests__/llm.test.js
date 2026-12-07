@@ -94,3 +94,41 @@ test('dailySpend groups the ledger by day', async () => {
   const rows = await llm.dailySpend(7, new Date('2026-12-03T00:00:00Z'));
   assert.deepEqual(rows.map(r => [r.day, Math.round(r.cost_usd * 100), r.calls]), [['2026-12-01', 3, 2], ['2026-12-02', 50, 1]]);
 });
+
+const withLlm = (llm) => { const c = testConfig(); c.llm = { ...c.llm, ...llm }; return c; };
+
+test('monthly cap: a call is refused once this month\'s ledger reaches LLM_MONTHLY_CAP_USD, before any request', async () => {
+  const db = openDb(':memory:');
+  const now = () => new Date('2026-12-15T10:00:00Z');
+  const cfg = withLlm({ monthlyCapUsd: 1 });
+  // Last month's spend does not count; this month's does.
+  await db.exec("INSERT INTO llm_ledger (at, purpose, model, input_tokens, output_tokens, cost_usd, cached) VALUES ('2026-11-30T23:00:00Z', 'score', 'deepseek-chat', 0, 0, 5, 0)");
+  const f = fakeFetch([ok('a')]);
+  const llm = createLlm({ config: cfg, db, fetchImpl: f, now });
+  await llm.complete({ messages: [{ role: 'user', content: 'x' }], cache: false });
+  assert.equal(f.calls.length, 1);
+  await db.exec("INSERT INTO llm_ledger (at, purpose, model, input_tokens, output_tokens, cost_usd, cached) VALUES ('2026-12-02T00:00:00Z', 'score', 'deepseek-chat', 0, 0, 1, 0)");
+  await assert.rejects(llm.complete({ messages: [{ role: 'user', content: 'y' }], cache: false }), (e) => e.code === 'LLM_BUDGET_EXHAUSTED');
+  assert.equal(f.calls.length, 1, 'no request was sent');
+  assert.ok((await llm.monthSpend()) >= 1);
+});
+
+test('monthly cap: fails closed for a model with no price; an unpriced answering model is booked at the asked model\'s price', async () => {
+  const db = openDb(':memory:');
+  const unknown = createLlm({ config: withLlm({ model: 'mystery-model', monthlyCapUsd: 5 }), db, fetchImpl: fakeFetch([ok('a')]) });
+  await assert.rejects(unknown.complete({ messages: [{ role: 'user', content: 'x' }] }), (e) => e.code === 'LLM_PRICE_UNKNOWN');
+  // DeepSeek may answer as another name: the cost still counts.
+  const f = fakeFetch([{ body: { model: 'deepseek-flash', choices: [{ message: { content: 'b' } }], usage: { prompt_tokens: 1000, completion_tokens: 100 } } }]);
+  const llm = createLlm({ config: withLlm({ monthlyCapUsd: 5 }), db, fetchImpl: f });
+  await llm.complete({ messages: [{ role: 'user', content: 'x' }], cache: false });
+  const row = await db.queryOne("SELECT model, cost_usd FROM llm_ledger WHERE model = 'deepseek-flash'");
+  assert.equal(row.cost_usd, costUsd('deepseek-chat', 1000, 100));
+});
+
+test('monthly cap: always on, 20 USD when unset, zero or invalid', () => {
+  const { loadConfig } = require('../config');
+  assert.equal(loadConfig({}, {}).llm.monthlyCapUsd, 20);
+  assert.equal(loadConfig({}, { LLM_MONTHLY_CAP_USD: '0' }).llm.monthlyCapUsd, 20);
+  assert.equal(loadConfig({}, { LLM_MONTHLY_CAP_USD: 'lots' }).llm.monthlyCapUsd, 20);
+  assert.equal(loadConfig({}, { LLM_MONTHLY_CAP_USD: '7.5' }).llm.monthlyCapUsd, 7.5);
+});

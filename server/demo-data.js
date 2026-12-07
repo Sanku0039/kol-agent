@@ -249,8 +249,8 @@ const EXPLORE = {
 const unescape = (s) => String(s).replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
 
 /**
- * A fixed script, decided only by the conversation so far: read the quota
- * and the stats, search the best keyword outside the fixed list, try one
+ * A fixed script, decided only by the conversation so far: from the stats
+ * in the first message, search the best keyword outside the fixed list, try one
  * new phrasing, keep the search that brought the most new channels, finish.
  */
 function keywordAgentAnswer(messages) {
@@ -259,21 +259,21 @@ function keywordAgentAnswer(messages) {
   const market = (/Market: (PK|IN|BD)/.exec(users[0]?.content || '') || [])[1] || 'PK';
   const results = users.slice(1).map(m => /^RESULT (\w+): <data>([\s\S]*)<\/data>$/.exec(m.content)).filter(Boolean)
     .map(r => ({ tool: r[1], out: JSON.parse(r[2]) }));
-  const rows = results.find(r => r.tool === 'get_keyword_stats')?.out.rows || [];
+  // The stats come with the first message (STATS get_keyword_stats: <data>…</data>).
+  const stats = /STATS get_keyword_stats: <data>(.*)<\/data>/.exec(users[0]?.content || '');
+  const rows = stats ? JSON.parse(stats[1]).rows : [];
   const searches = results.filter(r => r.tool === 'search' && !r.out.refused).map(r => r.out);
   const known = new Set(rows.map(r => unescape(r.keyword).toLowerCase()));
   const act = (tool, args, reason) => ({ tool, args, reason });
-  if (turn === 0) return act('get_quota_status', {}, 'Check the budget before searching.');
-  if (turn === 1) return act('get_keyword_stats', {}, 'See which keywords brought likely deals per 100 units.');
-  if (turn === 2) {
-    const best = rows.find(r => r.list !== 'fixed');
+  if (turn === 0) {
+    const best = rows.find(r => r.list !== 'fixed' && !r.near_fixed);
     if (best) return act('search', { keyword: unescape(best.keyword) }, `Best score outside the fixed list (UCB ${best.ucb ?? 'untested'}).`);
   }
-  if (turn <= 3) {
+  if (turn <= 1) {
     const idea = EXPLORE[market].find(k => !known.has(k.toLowerCase()) && !searches.some(s => unescape(s.keyword) === k));
     if (idea) return act('search', { keyword: idea }, 'Try one new phrasing creators use in titles.');
   }
-  if (turn <= 4) {
+  if (turn <= 2) {
     const onList = (k) => rows.some(r => r.list !== 'history' && unescape(r.keyword) === k);
     const good = searches.filter(s => s.new_per_100 >= 2 && !onList(unescape(s.keyword))).sort((a, b) => b.new_per_100 - a.new_per_100)[0];
     if (good) {

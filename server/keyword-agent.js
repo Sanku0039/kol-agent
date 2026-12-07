@@ -28,6 +28,9 @@
  *     the arm's budget;
  *   - keywords are checked: length, word count, letters only in Latin or the
  *     market's own script, no URLs, no duplicates, no fixed-list keywords;
+ *   - nor near-copies of a fixed keyword (nearFixed: same words once market
+ *     names, filler words and plurals are dropped, a subset or superset of
+ *     them, or Jaccard >= 0.6), so the agent arm finds its own ground;
  *   - three searches in a row with few new channels end the loop.
  *
  * Channel names, descriptions and video titles are untrusted text: < and >
@@ -59,6 +62,8 @@ const LIMITS = Object.freeze({
   // One search.list (100) plus the channels.list for its results (1).
   search_estimate: 101,
   max_invalid: 2,
+  // Word-set overlap at or above this with a fixed keyword = the same query.
+  near_jaccard: 0.6,
   min_len: 3,
   max_len: 60,
   max_words: 8,
@@ -98,6 +103,60 @@ function validateKeyword(raw, market, { taken = [] } = {}) {
   if (!letters.every(ch => /\p{Script=Latin}/u.test(ch) || (own && own.test(ch)))) return { ok: false, reason: 'wrong_script' };
   if (taken.some(t => same(t, k))) return { ok: false, reason: 'duplicate' };
   return { ok: true, keyword: k };
+}
+
+// Dropped before comparing keywords: market names (English and local) and
+// common filler words in English, Roman Urdu/Hindi, Urdu, Hindi and Bengali.
+const MARKET_WORDS = [
+  'pakistan', 'pakistani', 'pk', 'india', 'indian', 'bharat', 'hindustan', 'bangladesh', 'bangladeshi', 'bd',
+  'پاکستان', 'پاکستانی', 'पाकिस्तान', 'भारत', 'इंडिया', 'हिंदुस्तान', 'हिन्दुस्तान', 'বাংলাদেশ', 'বাংলাদেশি',
+];
+const STOPWORDS = [
+  'a', 'an', 'the', 'in', 'on', 'at', 'for', 'to', 'of', 'and', 'or', 'with', 'that', 'this', 'by', 'from',
+  'is', 'are', 'be', 'my', 'your', 'how', 'what', 'which', 'best', 'top', 'new', 'free', 'real', 'without',
+  'se', 'ka', 'ki', 'ke', 'ko', 'wala', 'wali', 'wale', 'kaise', 'kare', 'karen', 'karo', 'hai', 'hain', 'aur', 'mein', 'me', 'par',
+  'سے', 'کے', 'کی', 'کا', 'کو', 'والا', 'والی', 'والے', 'کیسے', 'میں', 'اور', 'ہے', 'پر',
+  'से', 'के', 'की', 'का', 'को', 'वाला', 'वाली', 'वाले', 'कैसे', 'में', 'और', 'है', 'पर',
+  'দিয়ে', 'থেকে', 'কিভাবে', 'কীভাবে', 'করে', 'এর', 'ও', 'আর', 'এবং', 'এ',
+];
+const DROP = new Set([...MARKET_WORDS, ...STOPWORDS].map(w => w.normalize('NFC').toLowerCase()));
+
+/**
+ * A keyword's content words: lower case, punctuation, market names and
+ * filler words dropped, Latin plurals folded (apps → app, earnings → earning).
+ */
+function keywordTokens(keyword) {
+  const words = norm(keyword).toLowerCase().replace(/[^\p{L}\p{M}\p{N}\s]/gu, ' ').split(/\s+/).filter(Boolean);
+  const out = new Set();
+  for (let w of words) {
+    if (DROP.has(w) || /^\p{N}+$/u.test(w)) continue;
+    if (/^[a-z]+$/.test(w) && w.length > 3 && w.endsWith('s') && !w.endsWith('ss')) w = w.slice(0, -1);
+    if (!DROP.has(w)) out.add(w);
+  }
+  return out;
+}
+
+/**
+ * Is `keyword` nearly a fixed-list keyword? After keywordTokens, its words
+ * are a subset or superset of a fixed keyword's, or their Jaccard overlap is
+ * at least 0.6. Such a keyword would compete with the fixed arm for the same
+ * results, and the A/B test could not tell new ground from taken ground.
+ * @returns null, or { fixed, rule: 'same' | 'subset' | 'superset' | 'jaccard', jaccard }
+ */
+function nearFixed(keyword, fixedList) {
+  const a = keywordTokens(keyword);
+  for (const f of fixedList) {
+    const b = keywordTokens(f);
+    if (!a.size || !b.size) continue;
+    const inter = [...a].filter(x => b.has(x)).length;
+    const jaccard = round(inter / (a.size + b.size - inter), 3);
+    const rule = inter === a.size && inter === b.size ? 'same'
+      : inter === a.size ? 'subset'
+        : inter === b.size ? 'superset'
+          : jaccard >= LIMITS.near_jaccard ? 'jaccard' : null;
+    if (rule) return { fixed: f, rule, jaccard };
+  }
+  return null;
 }
 
 /**
@@ -208,6 +267,10 @@ function keywordTable({ analysis, data, market, lists, rates, searchedThisRun = 
   const done = new Set(searchedThisRun.map(k => norm(k).toLowerCase()));
   for (const r of all) {
     r.ucb = ucb.get(r.keyword);
+    if (r.list !== 'fixed') {
+      const near = nearFixed(r.keyword, lists.fixed);
+      if (near) r.near_fixed = near.fixed;
+    }
     if (done.has(r.keyword.toLowerCase())) r.searched_this_run = true;
   }
   // Best first: by UCB, then the untested by their pre-lineage hint.
@@ -222,10 +285,11 @@ Each turn, answer with exactly one JSON object and nothing else:
 {"tool": "<name>", "args": {...}, "reason": "<one sentence: why>"}
 
 Tools:
-- get_keyword_stats {}: the market's keywords with searches, quota units, new channels, expected deals (R0 = expected deals per 100 quota units), reply rate (R1, when enough emails) and a UCB score. "list" is fixed (people's list, not yours), agent (your list) or history (searched before).
+The first message already holds the three read-only views; call them again only to refresh.
+- get_keyword_stats {}: the market's keywords with searches, quota units, new channels, expected deals (R0 = expected deals per 100 quota units), reply rate (R1, when enough emails) and a UCB score. "list" is fixed (people's list, not yours), agent (your list) or history (searched before); near_fixed names the fixed keyword a row nearly copies (you may not search or add it).
 - get_quota_status {}: your budget and what is left.
 - get_top_channels {"k": n}: the market's best channels so far (n ≤ 10), to see what good creators talk about.
-- search {"keyword": "..."}: one YouTube search in this market. Costs about 101 quota units. You may not search fixed-list keywords or the same keyword twice in a run.
+- search {"keyword": "..."}: one YouTube search in this market. Costs about 101 quota units. You may not search fixed-list keywords, near-copies of them (rows marked near_fixed; the same words give the same results) or the same keyword twice in a run. Look for new ground.
 - add_keyword {"keyword": "...", "reason": "..."}: add a keyword to your list (searched in later runs). Only keywords you searched this run or that have history.
 - retire_keyword {"keyword": "...", "reason": "..."}: drop a keyword from your list. Only your list, only with evidence.
 - finish {"summary": "..."}: stop.
@@ -328,7 +392,9 @@ async function runKeywordAgent(deps, { runId, market, budget, getSettings, saveS
       const v = validateKeyword(args.keyword, market);
       if (!v.ok) return { refused: v.reason };
       const k = v.keyword;
-      if (lists().fixed.some(x => same(x, k))) return { refused: 'fixed_list_keyword' };
+      if (lists().fixed.some(x => same(x, k))) return { refused: 'fixed_list_keyword', conflict: lists().fixed.find(x => same(x, k)) };
+      const near = nearFixed(k, lists().fixed);
+      if (near) return { refused: 'near_fixed', conflict: near.fixed, rule: near.rule, jaccard: near.jaccard };
       if (st.searched.some(s => same(s.keyword, k))) return { refused: 'already_searched' };
       if (st.units + LIMITS.search_estimate > budget.units) return { refused: 'arm_budget' };
       const explore = !history.has(k.toLowerCase()) && !lists().agent.some(x => same(x, k));
@@ -369,6 +435,8 @@ async function runKeywordAgent(deps, { runId, market, budget, getSettings, saveS
       const l = lists();
       const v = validateKeyword(args.keyword, market, { taken: [...l.fixed, ...l.agent] });
       if (!v.ok) return { refused: v.reason };
+      const near = nearFixed(v.keyword, l.fixed);
+      if (near) return { refused: 'near_fixed', conflict: near.fixed, rule: near.rule, jaccard: near.jaccard };
       if (l.fixed.length + l.agent.length >= kolAgent.MAX_KEYWORDS) return { refused: 'keyword_cap' };
       if (!st.searched.some(s => same(s.keyword, v.keyword)) && !history.has(v.keyword.toLowerCase())) return { refused: 'no_evidence' };
       settings = await saveSettings({ markets: { [market]: { agent: [...l.agent, v.keyword] } } }, { actor: 'agent', reason: reason.slice(0, 300), runId });
@@ -399,7 +467,11 @@ async function runKeywordAgent(deps, { runId, market, budget, getSettings, saveS
     `Your quota budget this run: ${budget.units} units (new keywords: at most ${budget.explore_units}). Up to ${budget.max_new} new channels are kept from your searches.`,
     `Your keyword list now: ${JSON.stringify(lists().agent.map(x => escapeUntrusted(x, 80)))}`,
     `Fixed list (not yours, do not search): ${JSON.stringify(lists().fixed.map(x => escapeUntrusted(x, 80)))}`,
-    `You have at most ${LIMITS.max_turns} turns. Start by reading the stats.`,
+    `You have at most ${LIMITS.max_turns} turns. The stats, your quota and the top channels are below already; the read tools only refresh them.`,
+    // Read in every run anyway: given up front, they cost no turn.
+    `STATS get_keyword_stats: <data>${JSON.stringify(await tools.get_keyword_stats({}))}</data>`,
+    `QUOTA get_quota_status: <data>${JSON.stringify(await tools.get_quota_status({}))}</data>`,
+    `TOP get_top_channels: <data>${JSON.stringify(await tools.get_top_channels({ k: LIMITS.top_channels }))}</data>`,
   ].join('\n');
   const messages = [{ role: 'user', content: intro }];
 
@@ -441,6 +513,7 @@ async function runKeywordAgent(deps, { runId, market, budget, getSettings, saveS
       reason: action.reason,
       ok: !out.refused,
       ...(out.refused ? { refused: out.refused } : {}),
+      ...(out.conflict ? { conflict: out.conflict, rule: out.rule || null, jaccard: out.jaccard ?? null } : {}),
       result: summarize(action.tool, out),
     });
     if (action.tool === 'finish') { st.stop = 'finished'; break; }
@@ -481,6 +554,6 @@ function summarize(tool, out) {
 }
 
 module.exports = {
-  LIMITS, SYSTEM, TOOLS, escapeUntrusted, validateKeyword, ucbScores, splitBudget, snapshotRates,
+  LIMITS, SYSTEM, TOOLS, escapeUntrusted, validateKeyword, keywordTokens, nearFixed, ucbScores, splitBudget, snapshotRates,
   keywordTable, parseAction, runKeywordAgent,
 };

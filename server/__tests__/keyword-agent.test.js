@@ -53,6 +53,64 @@ test('keywords: length, words, URLs, characters, the market\'s script and duplic
   assert.equal(ok('Online Earning App', 'PK', { taken: ['online earning app'] }).reason, 'duplicate');
 });
 
+test('near-copies of a fixed keyword: market names, filler words and plurals dropped; subset, superset or Jaccard >= 0.6', () => {
+  const kol = require('../kol-agent');
+  const near = (k, m) => kwa.nearFixed(k, kol.DEFAULT_KEYWORDS[m]);
+  assert.deepEqual([...kwa.keywordTokens('Task APPS that pay, in Pakistan!')], ['task', 'app', 'pay']);
+  // The two the first real run added: subsets of "jazzcash easypaisa earning app".
+  assert.deepEqual(near('jazzcash earning app', 'PK'), { fixed: 'jazzcash easypaisa earning app', rule: 'subset', jaccard: 0.75 });
+  assert.equal(near('easypaisa earning app', 'PK').rule, 'subset');
+  assert.equal(near('online earning apps', 'PK').rule, 'same', 'plural and market name');
+  assert.equal(near('paise kamane wala app', 'PK').rule, 'same', 'filler word');
+  assert.equal(near('گھر بیٹھے پیسے کمائیں پاکستان', 'PK').rule, 'same', 'Urdu market name');
+  assert.equal(near('रोज पैसे कमाने वाला ऐप', 'IN').rule, 'superset', 'Hindi: one more word');
+  assert.equal(near('বিকাশে টাকা ইনকাম অ্যাপ', 'BD').fixed, 'টাকা ইনকাম অ্যাপ', 'Bengali');
+  assert.equal(near('online income', 'BD').rule, 'subset');
+  // Overlap without containment: Jaccard decides.
+  assert.equal(kwa.nearFixed('alpha beta gamma delta', ['alpha beta gamma epsilon']).rule, 'jaccard');
+  assert.equal(kwa.nearFixed('alpha beta gamma delta', ['alpha beta zeta epsilon']), null, '2/6 is below 0.6');
+  // New ground passes, in every script.
+  for (const [k, m] of [['task apps that pay in Pakistan', 'PK'], ['mobile se paise kamao', 'PK'], ['task earning app india', 'IN'], ['mobile income bd', 'BD'], ['प्रतिदिन टास्क ऐप', 'IN'], ['প্রতিদিন টাকা ইনকাম', 'BD']]) {
+    assert.equal(near(k, m), null, k);
+    assert.equal(kwa.validateKeyword(k, m).ok, true, k);
+  }
+});
+
+test('near-copies are refused for search and add, with the fixed keyword they hit', async () => {
+  const s = await setup({
+    channels: chans('jazzcash', 3),
+    script: [
+      act('search', { keyword: 'jazzcash earning app' }),
+      act('add_keyword', { keyword: 'easypaisa earning apps', reason: 'history' }),
+      act('finish'),
+    ],
+  });
+  try {
+    const r = await s.run(BIG);
+    assert.deepEqual(r.decisions.slice(0, 2).map(d => [d.refused, d.conflict, d.rule]), [
+      ['near_fixed', 'jazzcash easypaisa earning app', 'subset'],
+      ['near_fixed', 'jazzcash easypaisa earning app', 'subset'],
+    ]);
+    assert.equal(r.units, 0, 'nothing searched');
+    // The model is told back which fixed keyword it hit.
+    const back = s.llm.calls[0].messages.find(m => m.content.startsWith('RESULT search'));
+    assert.match(back.content, /near_fixed.*jazzcash easypaisa earning app/);
+  } finally { await s.t.close(); }
+});
+
+test('first turn: stats, quota and top channels come with the first message and cost no turn', async () => {
+  const s = await setup({ channels: chans('alpha', 2), script: [act('finish', { summary: 'nothing to do' })] });
+  try {
+    const r = await s.run(BIG);
+    assert.equal(r.turns, 1);
+    const first = s.llm.calls[0].messages[0].content;
+    for (const tag of ['STATS get_keyword_stats: <data>', 'QUOTA get_quota_status: <data>', 'TOP get_top_channels: <data>']) assert.ok(first.includes(tag), tag);
+    const stats = JSON.parse(/STATS get_keyword_stats: <data>(.*)<\/data>/.exec(first)[1]);
+    assert.ok(stats.rows.length >= 6, 'the fixed list at least');
+    assert.ok(stats.rows.some(x => x.keyword === 'jazzcash easypaisa earning app' && x.list === 'fixed'));
+  } finally { await s.t.close(); }
+});
+
 test('untrusted text: < > & are escaped and the length is capped', () => {
   assert.equal(kwa.escapeUntrusted('<b>a & b</b>'), '&lt;b&gt;a &amp; b&lt;/b&gt;');
   assert.equal(kwa.escapeUntrusted('x'.repeat(500), 10).length, 10);
@@ -245,8 +303,10 @@ test('a run with the keyword agent on: two arms within their budgets, max_new sp
       ...fixed.flatMap(k => chans(k, 4)),
       ...chans('mobile se paise kamao', 6),
       ...Array.from({ length: 3 }, (_, i) => ({ id: `UCshared${i}`, title: `Shared ${i}`, country: 'PK', description: 'earning' })),
+      // No country set (kept by the search, like most real channels): an email but no market.
+      { id: 'UCnocountry', title: 'No country', keyword: 'earning one', description: 'mail nocountry@creators.test' },
     ], { quota });
-    await agent.saveAgentSettings(db, { market: 'PK', keywords: fixed, max_new: 20, keyword_agent_enabled: true, run_quota_budget: 1000 });
+    await agent.saveAgentSettings(db, { market: 'PK', keywords: fixed, max_new: 40, keyword_agent_enabled: true, run_quota_budget: 1000 });
     const run = await agent.startRun(t.deps, 'manual', 'PK');
     await run.done;
     const r = agent.runRow(await db.queryOne('SELECT * FROM agent_runs WHERE id = ?', [run.id]));
@@ -259,6 +319,9 @@ test('a run with the keyword agent on: two arms within their budgets, max_new sp
     assert.ok(arms.fixed.units <= b.fixed.units && arms.agent.units <= b.agent.units);
     assert.ok(arms.fixed.new <= b.fixed.max_new && arms.agent.new <= b.agent.max_new);
     assert.equal(arms.shared, 3);
+    const sd = arms.shared_detail;
+    assert.equal(sd.seen_before + sd.new_fixed + sd.new_agent + sd.over_limit, arms.shared, 'every shared channel accounted for');
+    assert.equal(sd.seen_before, 0);
     // The ledger agrees with the step log, arm by arm.
     const unitsOf = (words) => words.reduce((a, k) => a + db.raw.prepare('SELECT COALESCE(SUM(units), 0) AS u FROM quota_ledger WHERE run_id = ? AND keyword = ?').get(run.id, k).u, 0);
     assert.equal(unitsOf(arms.fixed.keywords), arms.fixed.units);
@@ -272,5 +335,8 @@ test('a run with the keyword agent on: two arms within their budgets, max_new sp
     }
     assert.deepEqual(r.keywords, [...arms.fixed.keywords, ...arms.agent.keywords]);
     assert.ok(plan.detail.decisions.every(d => d.tool && 'reason' in d));
+    // Channels with an email but no draft say why (no country = no market).
+    const draft = r.steps.find(x => x.key === 'draft').detail;
+    assert.equal(draft.not_drafted.unknown_country, 1);
   } finally { await t.close(); }
 });

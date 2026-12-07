@@ -6,7 +6,9 @@
  *     → { text, model, usage: { inputTokens, outputTokens }, cached }
  *
  * Every call is written to llm_ledger with its tokens and cost, so the
- * Analytics page can show what the agent spent. Identical prompts are served
+ * Analytics page can show what the agent spent, and a call is refused once
+ * this month's ledger reaches config.llm.monthlyCapUsd (a hard cap for the
+ * unattended schedule). Identical prompts are served
  * from llm_cache unless the caller passes cache: false (drafts want variety).
  */
 const crypto = require('crypto');
@@ -40,10 +42,44 @@ function costUsd(model, inputTokens, outputTokens, env = process.env) {
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
-function createLlm({ config, db, fetchImpl = fetch, retryDelayMs = 1500 }) {
+/** 'YYYY-MM' of a date in UTC: the month the spending cap counts. */
+const monthOf = (d) => d.toISOString().slice(0, 7);
+
+function createLlm({ config, db, fetchImpl = fetch, retryDelayMs = 1500, now = () => new Date() }) {
   const { apiKey, baseUrl, model: defaultModel } = config.llm;
+  const monthlyCap = Number(config.llm.monthlyCapUsd) || 0;
 
   const isConfigured = () => !!apiKey;
+
+  /** Spend booked in llm_ledger this UTC month (USD). */
+  async function monthSpend() {
+    if (!db) return 0;
+    const m = monthOf(now());
+    const row = await db.queryOne('SELECT COALESCE(SUM(cost_usd), 0) AS usd FROM llm_ledger WHERE substr(at, 1, 7) = ?', [m]);
+    return row.usd;
+  }
+
+  /**
+   * The hard monthly cap (LLM_MONTHLY_CAP_USD), checked before every paid
+   * call against the ledger. It fails closed: with a cap set, a model with
+   * no known price is refused, since its spend could not be counted.
+   * Calls already in flight when the cap is reached still finish.
+   */
+  async function checkBudget(model) {
+    if (!(monthlyCap > 0)) return;
+    const p = priceOf(model);
+    if (!p.in && !p.out) {
+      const e = new Error(`No price for model ${model}: set LLM_PRICE_INPUT / LLM_PRICE_OUTPUT so the monthly cap can count it`);
+      e.code = 'LLM_PRICE_UNKNOWN';
+      throw e;
+    }
+    const spent = await monthSpend();
+    if (spent >= monthlyCap) {
+      const e = new Error(`Monthly LLM spending cap reached: $${spent.toFixed(2)} of $${monthlyCap.toFixed(2)} (LLM_MONTHLY_CAP_USD)`);
+      e.code = 'LLM_BUDGET_EXHAUSTED';
+      throw e;
+    }
+  }
 
   async function ledger(row) {
     if (!db) return;
@@ -75,6 +111,7 @@ function createLlm({ config, db, fetchImpl = fetch, retryDelayMs = 1500 }) {
       }
     }
 
+    await checkBudget(model);
     let lastErr;
     for (let attempt = 0; attempt < 2; attempt++) {
       if (attempt) await sleep(retryDelayMs);
@@ -105,7 +142,11 @@ function createLlm({ config, db, fetchImpl = fetch, retryDelayMs = 1500 }) {
         outputTokens: data.usage?.completion_tokens || 0,
       };
       const usedModel = data.model || model;
-      await ledger({ purpose, model: usedModel, ...usage, cost: costUsd(usedModel, usage.inputTokens, usage.outputTokens), cached: false });
+      // An endpoint may answer under another name (DeepSeek: "deepseek-flash"):
+      // unpriced, it is booked at the price of the model asked for.
+      const p = priceOf(usedModel);
+      const cost = costUsd(p.in || p.out ? usedModel : model, usage.inputTokens, usage.outputTokens);
+      await ledger({ purpose, model: usedModel, ...usage, cost, cached: false });
       if (cache && db && out) {
         await db.exec(
           `INSERT OR REPLACE INTO llm_cache (key, text, model, input_tokens, output_tokens, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
@@ -129,7 +170,7 @@ function createLlm({ config, db, fetchImpl = fetch, retryDelayMs = 1500 }) {
     return rows;
   }
 
-  return { isConfigured, complete, costUsd, dailySpend, model: defaultModel };
+  return { isConfigured, complete, costUsd, dailySpend, monthSpend, monthlyCap, model: defaultModel };
 }
 
 module.exports = { createLlm, costUsd, priceOf, PRICES };
