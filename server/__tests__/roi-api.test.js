@@ -112,5 +112,6 @@ test('analytics: totals, daily series, quota and LLM spend', async () => {
   assert.equal(a.body.daily.length, 14);
   assert.equal(a.body.llm.total_calls, 1);
   assert.equal(a.body.llm.by_purpose[0].purpose, 'score');
-  assert.equal(a.body.quota_limit, 10000);
+  // The API allows 10,000 a day; the project's own cap (8,000 by default) is lower.
+  assert.equal(a.body.quota_limit, 8000);
 });

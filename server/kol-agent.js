@@ -48,21 +48,80 @@ const DEFAULT_KEYWORDS = {
 
 const MARKETS = ['PK', 'IN', 'BD'];
 
+const MAX_KEYWORDS = 20;
+// Whole-project YouTube units per Pacific day, and one run's share of it.
+const DEFAULT_DAILY_QUOTA_CAP = 8000;
+const DEFAULT_RUN_QUOTA_BUDGET = 1000;
+
+const intIn = (v, min, max, fallback) => {
+  const n = parseInt(v, 10);
+  return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
+};
+
+/** Trimmed, de-duplicated, at most `max`; null when not a list. */
+function cleanList(v, max = MAX_KEYWORDS) {
+  if (!Array.isArray(v)) return null;
+  const seen = new Set();
+  const out = [];
+  for (const k of v) {
+    const t = String(k ?? '').trim();
+    if (!t || seen.has(t.toLowerCase())) continue;
+    seen.add(t.toLowerCase());
+    out.push(t);
+  }
+  return out.slice(0, max);
+}
+
+/**
+ * Each market keeps two keyword lists: `fixed` (set by a person) and
+ * `agent` (managed by the keyword agent). Together at most 20 per market.
+ * A run searches the chosen market's two lists.
+ *
+ * Settings saved before the per-market lists had one `keywords` list for
+ * whichever market was chosen: it is read as that market's fixed list.
+ */
 function cleanAgentSettings(raw = {}) {
   const market = MARKETS.includes(raw.market) ? raw.market : 'PK';
-  const kw = Array.isArray(raw.keywords)
-    ? raw.keywords.map(k => String(k).trim()).filter(Boolean).slice(0, 20)
-    : [];
+  const markets = {};
+  for (const m of MARKETS) {
+    const src = (raw.markets && raw.markets[m]) || {};
+    let fixed = cleanList(src.fixed);
+    if (!raw.markets && m === market) fixed = cleanList(raw.keywords);
+    if (!fixed || !fixed.length) fixed = [...DEFAULT_KEYWORDS[m]];
+    const taken = new Set(fixed.map(k => k.toLowerCase()));
+    const agent = (cleanList(src.agent) || []).filter(k => !taken.has(k.toLowerCase())).slice(0, Math.max(0, MAX_KEYWORDS - fixed.length));
+    markets[m] = { fixed, agent };
+  }
+  const dailyCap = intIn(raw.daily_quota_cap, 100, 1000000, DEFAULT_DAILY_QUOTA_CAP);
   return {
     market,
-    keywords: kw.length ? kw : DEFAULT_KEYWORDS[market],
+    // The chosen market's fixed list, under the name the page always used.
+    keywords: markets[market].fixed,
+    markets,
     // Upper bound on new channels per run: the safety valve on quota,
     // LLM spend and the number of emails one run can create.
     max_new: Math.max(5, Math.min(100, parseInt(raw.max_new, 10) || 30)),
     schedule_enabled: !!raw.schedule_enabled,
     // 04:00 UTC = 09:00 Pakistan
     schedule_hour_utc: Math.max(0, Math.min(23, Number.isInteger(raw.schedule_hour_utc) ? raw.schedule_hour_utc : 4)),
+    daily_quota_cap: dailyCap,
+    run_quota_budget: intIn(raw.run_quota_budget, 100, dailyCap, Math.min(DEFAULT_RUN_QUOTA_BUDGET, dailyCap)),
   };
+}
+
+/** What is stored: the clean settings without the derived `keywords`. */
+function storedAgentSettings(clean) {
+  const { keywords, ...rest } = clean;
+  return rest;
+}
+
+/** A market's search list in order, fixed first: [{ keyword, arm }]. */
+function runKeywords(settings, market = settings.market) {
+  const lists = settings.markets[market] || { fixed: [], agent: [] };
+  return [
+    ...lists.fixed.map(keyword => ({ keyword, arm: 'fixed' })),
+    ...lists.agent.map(keyword => ({ keyword, arm: 'agent' })),
+  ];
 }
 
 /** YouTube search.list costs 100 units per keyword. */
@@ -142,4 +201,7 @@ function scheduleDue({ settings, lastScheduledAt, running, now = new Date() }) {
   return new Date(lastScheduledAt).toISOString().slice(0, 10) !== now.toISOString().slice(0, 10);
 }
 
-module.exports = { STEPS, MARKETS, DEFAULT_KEYWORDS, cleanAgentSettings, estimateQuota, newStepLog, executeRun, scheduleDue };
+module.exports = {
+  STEPS, MARKETS, DEFAULT_KEYWORDS, MAX_KEYWORDS, DEFAULT_DAILY_QUOTA_CAP, DEFAULT_RUN_QUOTA_BUDGET,
+  cleanAgentSettings, storedAgentSettings, runKeywords, estimateQuota, newStepLog, executeRun, scheduleDue,
+};

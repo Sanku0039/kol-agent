@@ -71,8 +71,9 @@ function oldDb() {
 }
 
 test('migrate: channels deduped, emails / runs / deals / quota / settings carried over', async () => {
-  const db = openDb(':memory:');
+  const db = openDb(':memory:', { migrate: false });
   const report = migrate(oldDb(), db, () => {});
+  assert.deepEqual(report.schema, ['2 roi-feedback lineage and ledgers']);
   assert.equal(report.duplicate_results_merged, 1);
   assert.equal(report.channels, 2);
   assert.equal(report.channels_pasted, 1);
@@ -99,7 +100,11 @@ test('migrate: channels deduped, emails / runs / deals / quota / settings carrie
   assert.equal(deals[0].payments.length, 1);
   assert.equal(deals[0].users, 20);
 
-  assert.equal((await db.queryOne('SELECT used FROM quota_ledger')).used, 700);
+  assert.equal((await db.queryOne('SELECT SUM(units) AS used FROM quota_ledger')).used, 700);
+  // Version-2 steps ran over the copied rows.
+  assert.equal(one.arm, 'legacy');
+  assert.equal((await db.queryOne('SELECT COUNT(*) AS n FROM score_history WHERE backfilled = 1')).n, 2);
+  assert.equal((await db.queryOne("SELECT tier_at_signing FROM deals WHERE id = 'd1'")).tier_at_signing, 'P1');
   const ledger = (await db.query('SELECT purpose FROM llm_ledger ORDER BY purpose')).rows.map(r => r.purpose);
   assert.deepEqual(ledger, ['draft', 'score', 'score']);
 

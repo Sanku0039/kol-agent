@@ -1,0 +1,76 @@
+# 数据库迁移
+
+数据库版本记在 SQLite 的 `user_version` 里。`server/schema.js` 是第 1 版，之后每一版是 `server/migrations.js` 里的一步。服务启动时（`openDb`）自动按版本逐级执行：
+
+- 每一步和版本号的修改在同一个事务里，要么整步完成，要么什么都没变；
+- 每一步先检查再改（列或表已存在就跳过），重复执行不会出错；
+- 有数据的数据库文件在第一步之前用 `VACUUM INTO` 复制到同目录的 `backups/`，文件名带原版本号和时间；
+- 重建表时先把旧行全部复制过去，不删数据。
+
+数据库文件和备份都在 `data/` 下，不进 git。
+
+## 怎么迁移
+
+先在副本上跑，看前后对比，再迁真实库：
+
+```bash
+# 1. 副本：复制一份再迁移，原文件不动
+node scripts/migrate-db.js --db data/kol-agent.db --copy-to data/migration-test/kol-agent.db
+
+# 2. 确认无误后，停掉服务，迁移真实库（自动备份到 data/backups/）
+node scripts/migrate-db.js --db data/kol-agent.db
+```
+
+脚本打印每张表迁移前后的行数，并检查五件事：版本是最新的、每天的配额合计不变、ROI 用到的合作合计不变、没有表少了行、备份文件打开后和迁移前一模一样（恢复演练）。任何一项不通过，退出码为 2。
+
+服务启动时（`npm start`）也会迁移，效果相同，只是不打印对比。**备份写不出来时不迁移，服务直接启动失败**，数据库保持原来的版本。
+
+## 从备份恢复
+
+备份是 `backups/` 下的 `<库名>-v<迁移前版本>-<时间>-<随机>.db`，是一个完整的 SQLite 文件。
+
+1. 停掉服务。
+2. 把当前的库挪开（不要直接删，万一要对比），连同 `-wal`、`-shm` 两个文件：
+
+   ```powershell
+   cd data
+   mkdir replaced -Force
+   Move-Item kol-agent.db, kol-agent.db-wal, kol-agent.db-shm replaced\ -ErrorAction SilentlyContinue
+   ```
+
+3. 把备份复制成库文件：
+
+   ```powershell
+   Copy-Item backups\kol-agent-v1-<时间>-<随机>.db kol-agent.db
+   ```
+
+4. 检查版本和行数（不迁移，只读）：
+
+   ```powershell
+   cd ..
+   node scripts/migrate-db.js --db data/kol-agent.db --counts
+   ```
+
+   版本应为备份文件名里的版本，行数应和迁移脚本打印的「迁移前」一列一致。
+
+5. 用和这个版本对应的代码启动服务。如果用新代码启动，它会再迁移一次（并再备份一次）。
+
+## 第 2 版：ROI 反哺的数据血缘
+
+| 表 | 改动 | 历史数据怎么处理 |
+|---|---|---|
+| `channels` | 新增 `found_keyword`、`found_run_id`、`found_at`、`arm` | `arm` 全部填 `legacy`；`found_at` = 原 `created_at`；`found_run_id` 取自发现它的那次搜索；`found_keyword` 只在旧的 `found_by` 记了关键词（「词 [PK]」）时填，旧版只写了 `search` 的留空 |
+| `search_hits` | 主键加上 `keyword`、`market`：每个词每次命中一行 | 重建表，原有行全部保留；只有首次发现那次能知道关键词，其余为空字符串 |
+| `quota_ledger` | 从每天一行改为每次 API 调用一行：日期、时间、市场、关键词、接口、单位数、run_id | 每天按 `by_endpoint` 拆成每个接口一行（`legacy = 1`），对不上的部分记为 `unknown`，每天合计不变 |
+| `score_history` | 新表，只追加：每次打分的完整模型输入、输入哈希、原始输出、版本、分组 | 每个已有的评分补一行（`backfilled = 1`），输入为空 |
+| `fx_rates` | 新表：币种、生效日期、汇率；改汇率时新增一行 | 当前汇率作为 2000-01-01 起生效的一行，历史换算结果不变 |
+| `deals` | 新增 `excluded`、`excluded_reason`、`tier_at_signing` | `excluded` 全部为 0；`tier_at_signing` 用关联频道当前的档位代替 |
+| `keyword_changes` | 新表：每次增删关键词一行，可撤销 | 空表 |
+| `settings.agent` | 关键词改为每个市场一份固定词表和一份 Agent 词表 | 原来的关键词列表归到当时选中市场的固定词表，其他市场用默认词表 |
+
+另外：
+
+- `scores` 不变，仍然每个频道一行，存当前生效的分数，读取它的地方不用改。
+- 导入时被「每用户成本过高」规则剔除的合作，从现在起写进 `deals`，标为 `excluded = 1`。所有现有查询都过滤掉它们，所以 ROI 页面上的数字不变。
+- 新增设置项「每日 YouTube 配额上限」，默认 8,000，按太平洋时间零点重置。它比 API 配额低时，以它为准。
+- 新增设置项「每次运行的配额」，默认 1,000。目前只保存，从关键词 Agent 那一阶段开始执行。

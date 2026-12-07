@@ -1,0 +1,285 @@
+/**
+ * Schema changes after the first version, applied in order by user_version.
+ *
+ * schema.js is version 1, created as-is on a new database. Each step here
+ * takes a database from version N-1 to N:
+ *   - runs in one transaction together with the user_version bump, so a
+ *     step either lands whole or not at all;
+ *   - checks before it changes (column / table already there → skip), so
+ *     running it twice changes nothing;
+ *   - never drops data: a rebuilt table gets every old row copied first.
+ * A file database with data in it is copied to backups/ before the first
+ * pending step (VACUUM INTO: a consistent copy even in WAL mode).
+ */
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const hasTable = (raw, t) => !!raw.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(t);
+const hasColumn = (raw, t, c) => raw.prepare(`PRAGMA table_info(${t})`).all().some(x => x.name === c);
+/** ALTER TABLE … ADD COLUMN unless it is there. @returns true when added */
+function addColumn(raw, table, def) {
+  const col = def.trim().split(/\s+/)[0];
+  if (hasColumn(raw, table, col)) return false;
+  raw.exec(`ALTER TABLE ${table} ADD COLUMN ${def}`);
+  return true;
+}
+const parse = (s, fallback) => { try { return s == null ? fallback : JSON.parse(s); } catch { return fallback; } };
+
+// "earning app [PK]": the keyword and market a search stored in found_by.
+const FOUND_BY = /^(.+) \[([A-Z]{2})\]$/;
+
+/**
+ * Version 2: where each channel came from, and the ledgers the ROI
+ * feedback loop reads.
+ */
+function v2(raw, { now }) {
+  const nowIso = now.toISOString();
+
+  // ---- channels: first discovery (keyword, run, time) and the A/B arm ------
+  const freshChannels = !hasColumn(raw, 'channels', 'arm');
+  addColumn(raw, 'channels', 'found_keyword TEXT');
+  addColumn(raw, 'channels', 'found_run_id TEXT');
+  addColumn(raw, 'channels', 'found_at TEXT');
+  addColumn(raw, 'channels', 'arm TEXT');
+  const firstHit = new Map(); // channel id → { search_id, keyword, market }
+  if (freshChannels) {
+    raw.exec(`UPDATE channels SET arm = 'legacy', found_at = created_at,
+      found_run_id = (SELECT run_id FROM searches s WHERE s.id = channels.search_id)`);
+    const setKw = raw.prepare('UPDATE channels SET found_keyword = ? WHERE id = ?');
+    for (const c of raw.prepare("SELECT id, found_by, search_id FROM channels WHERE found_by IS NOT NULL AND source = 'youtube'").all()) {
+      const m = FOUND_BY.exec(c.found_by);
+      // The old app wrote 'search' here, not the keyword: unknown.
+      const keyword = m ? m[1] : c.found_by === 'search' ? null : c.found_by;
+      if (!keyword) continue;
+      setKw.run(keyword, c.id);
+      firstHit.set(c.id, { search_id: c.search_id, keyword, market: m ? m[2] : '' });
+    }
+  }
+
+  // ---- search_hits: one row per keyword hit --------------------------------
+  // The primary key gains keyword + market, which SQLite cannot alter: the
+  // table is rebuilt and every old row copied. An old row's keyword is known
+  // only for the search that first found the channel.
+  if (!hasColumn(raw, 'search_hits', 'keyword')) {
+    raw.exec(`CREATE TABLE search_hits_v2 (
+      search_id TEXT NOT NULL,
+      channel_id TEXT NOT NULL,
+      keyword TEXT NOT NULL DEFAULT '',
+      market TEXT NOT NULL DEFAULT '',
+      was_new INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (search_id, channel_id, keyword, market)
+    )`);
+    const ins = raw.prepare('INSERT INTO search_hits_v2 (search_id, channel_id, keyword, market, was_new) VALUES (?, ?, ?, ?, ?)');
+    for (const h of raw.prepare('SELECT search_id, channel_id, was_new FROM search_hits').all()) {
+      const f = firstHit.get(h.channel_id);
+      const known = f && f.search_id === h.search_id;
+      ins.run(h.search_id, h.channel_id, known ? f.keyword : '', known ? f.market : '', h.was_new);
+    }
+    raw.exec('DROP TABLE search_hits');
+    raw.exec('ALTER TABLE search_hits_v2 RENAME TO search_hits');
+  }
+  raw.exec('CREATE INDEX IF NOT EXISTS idx_search_hits_channel ON search_hits(channel_id)');
+  raw.exec('CREATE INDEX IF NOT EXISTS idx_search_hits_keyword ON search_hits(market, keyword)');
+
+  // ---- quota_ledger: one row per YouTube call -------------------------------
+  // Was one row per day ({used, by_endpoint}). Each day becomes one row per
+  // endpoint (legacy = 1), and any part of `used` not in by_endpoint one
+  // 'unknown' row, so every day keeps its total.
+  if (!hasColumn(raw, 'quota_ledger', 'units')) {
+    // units: a positive whole number, checked by the table itself.
+    raw.exec(`CREATE TABLE quota_ledger_v2 (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      day TEXT NOT NULL,
+      at TEXT NOT NULL,
+      market TEXT,
+      keyword TEXT,
+      endpoint TEXT NOT NULL,
+      units INTEGER NOT NULL CHECK (typeof(units) = 'integer' AND units > 0),
+      run_id TEXT,
+      legacy INTEGER NOT NULL DEFAULT 0
+    )`);
+    const ins = raw.prepare('INSERT INTO quota_ledger_v2 (day, at, endpoint, units, legacy) VALUES (?, ?, ?, ?, 1)');
+    for (const d of raw.prepare('SELECT day, used, by_endpoint, updated_at FROM quota_ledger ORDER BY day').all()) {
+      const at = d.updated_at || `${d.day}T00:00:00Z`;
+      let counted = 0;
+      for (const [ep, units] of Object.entries(parse(d.by_endpoint, {}) || {})) {
+        // Only numbers are units; the old app also kept flags here ("filled": true).
+        if (typeof units !== "number" || !Number.isInteger(units) || units <= 0) continue;
+        const n = units;
+        ins.run(d.day, at, ep, n);
+        counted += n;
+      }
+      if ((d.used || 0) > counted) ins.run(d.day, at, 'unknown', d.used - counted);
+    }
+    raw.exec('DROP TABLE quota_ledger');
+    raw.exec('ALTER TABLE quota_ledger_v2 RENAME TO quota_ledger');
+  }
+  raw.exec('CREATE INDEX IF NOT EXISTS idx_quota_ledger_day ON quota_ledger(day)');
+  raw.exec('CREATE INDEX IF NOT EXISTS idx_quota_ledger_run ON quota_ledger(run_id)');
+
+  // ---- score_history: every scoring, append-only ----------------------------
+  // `scores` keeps one row per channel (the score in use). The history keeps
+  // what the model saw and said each time. Scores from before have no saved
+  // input: one row each with backfilled = 1.
+  if (!hasTable(raw, 'score_history')) {
+    raw.exec(`CREATE TABLE score_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      channel_id TEXT NOT NULL,
+      prompt_version TEXT,
+      model TEXT,
+      status TEXT NOT NULL,
+      score REAL,
+      arm TEXT,
+      input TEXT,
+      input_hash TEXT,
+      output TEXT,
+      error TEXT,
+      input_tokens INTEGER DEFAULT 0,
+      output_tokens INTEGER DEFAULT 0,
+      scored_at TEXT NOT NULL,
+      backfilled INTEGER NOT NULL DEFAULT 0
+    )`);
+    const ins = raw.prepare(`INSERT INTO score_history (channel_id, prompt_version, model, status, score, output, error,
+      input_tokens, output_tokens, scored_at, backfilled) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`);
+    for (const s of raw.prepare("SELECT * FROM scores WHERE status IN ('done', 'error') ORDER BY scored_at").all()) {
+      const output = s.status === 'done'
+        ? JSON.stringify({ score: s.score, verdict: s.verdict, reasons: parse(s.reasons, []), risks: parse(s.risks, []), audience_language: s.language, pitch_angle: s.pitch })
+        : null;
+      ins.run(s.channel_id, s.prompt_version, s.model, s.status, s.score, output, s.error, s.input_tokens || 0, s.output_tokens || 0, s.scored_at || nowIso);
+    }
+  }
+  raw.exec('CREATE INDEX IF NOT EXISTS idx_score_history_channel ON score_history(channel_id, scored_at)');
+
+  // ---- fx_rates: dated exchange rates ---------------------------------------
+  // Until now there was one rate per currency. It becomes the rate in force
+  // from 2000-01-01, so history converts exactly as it did.
+  if (!hasTable(raw, 'fx_rates')) {
+    raw.exec(`CREATE TABLE fx_rates (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      currency TEXT NOT NULL,
+      effective_date TEXT NOT NULL,
+      rate REAL NOT NULL,
+      note TEXT,
+      created_at TEXT NOT NULL
+    )`);
+    const { DEFAULT_RATES } = require('./deal-import');
+    const roi = parse(raw.prepare("SELECT value FROM settings WHERE key = 'roi'").get()?.value, {}) || {};
+    const ins = raw.prepare("INSERT INTO fx_rates (currency, effective_date, rate, note, created_at) VALUES (?, '2000-01-01', ?, 'rate in use at migration', ?)");
+    for (const [cur, def] of Object.entries(DEFAULT_RATES)) {
+      const set = Number(roi.rates?.[cur]);
+      ins.run(cur, set > 0 ? set : def, nowIso);
+    }
+  }
+  raw.exec('CREATE INDEX IF NOT EXISTS idx_fx_rates ON fx_rates(currency, effective_date)');
+
+  // ---- deals: excluded rows and the tier at signing --------------------------
+  addColumn(raw, 'deals', 'excluded INTEGER NOT NULL DEFAULT 0');
+  addColumn(raw, 'deals', 'excluded_reason TEXT');
+  const freshTier = addColumn(raw, 'deals', 'tier_at_signing TEXT');
+  // Whether that tier came from the AI score or only the rule score.
+  addColumn(raw, 'deals', 'priority_source_at_signing TEXT');
+  if (freshTier) {
+    // Not recorded before: the linked channel's tier now stands in for it.
+    const { priorityOf } = require('./priority');
+    const set = raw.prepare('UPDATE deals SET tier_at_signing = ?, priority_source_at_signing = ? WHERE id = ?');
+    const rows = raw.prepare(`SELECT d.id, s.status AS llm_status, s.score AS llm_score, c.rule_score AS relevance_score
+      FROM deals d JOIN channels c ON c.id = d.channel_id LEFT JOIN scores s ON s.channel_id = c.id`).all();
+    for (const r of rows) {
+      const p = priorityOf(r);
+      set.run(p.priority, p.priority_source, r.id);
+    }
+  }
+
+  // ---- keyword_changes: every edit to a keyword list -------------------------
+  raw.exec(`CREATE TABLE IF NOT EXISTS keyword_changes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    market TEXT NOT NULL,
+    arm TEXT NOT NULL,
+    keyword TEXT NOT NULL,
+    action TEXT NOT NULL,
+    reason TEXT,
+    actor TEXT NOT NULL,
+    run_id TEXT,
+    reverts_id INTEGER,
+    created_at TEXT NOT NULL
+  )`);
+  raw.exec('CREATE INDEX IF NOT EXISTS idx_keyword_changes ON keyword_changes(market, created_at)');
+
+  // ---- roi_snapshots: the weekly analysis, frozen --------------------------------
+  // What roi-analysis.js computed, kept as it was for backtests and audits.
+  raw.exec(`CREATE TABLE IF NOT EXISTS roi_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    trigger TEXT NOT NULL,
+    params TEXT NOT NULL,
+    data TEXT NOT NULL,
+    data_hash TEXT NOT NULL
+  )`);
+  raw.exec('CREATE INDEX IF NOT EXISTS idx_roi_snapshots_at ON roi_snapshots(created_at)');
+
+  // ---- lineage start --------------------------------------------------------------
+  // Keyword-level figures count from here: before this, the keyword behind
+  // a channel was mostly not recorded.
+  if (!raw.prepare("SELECT 1 FROM settings WHERE key = 'lineage'").get()) {
+    raw.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('lineage', ?, ?)").run(JSON.stringify({ since: nowIso }), nowIso);
+  }
+
+  // ---- agent settings: one keyword list per market -----------------------------
+  // Was { market, keywords }: the list belonged to whichever market was
+  // chosen. It becomes that market's fixed list; the others get defaults.
+  const row = raw.prepare("SELECT value FROM settings WHERE key = 'agent'").get();
+  const agent = parse(row?.value, null);
+  if (agent && !agent.markets) {
+    const { cleanAgentSettings, storedAgentSettings } = require('./kol-agent');
+    raw.prepare("UPDATE settings SET value = ?, updated_at = ? WHERE key = 'agent'")
+      .run(JSON.stringify(storedAgentSettings(cleanAgentSettings(agent))), nowIso);
+  }
+}
+
+const MIGRATIONS = [
+  { version: 2, name: 'roi-feedback lineage and ledgers', up: v2 },
+];
+const LATEST = MIGRATIONS[MIGRATIONS.length - 1].version;
+
+/** Copy the database next to it, under backups/, named by time and version. */
+function backupDb(raw, file, { now = new Date(), version } = {}) {
+  const dir = path.join(path.dirname(file), 'backups');
+  fs.mkdirSync(dir, { recursive: true });
+  const stamp = now.toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
+  const name = `${path.basename(file, path.extname(file))}-v${version}-${stamp}-${crypto.randomBytes(2).toString('hex')}.db`;
+  const out = path.join(dir, name);
+  raw.exec(`VACUUM INTO '${out.replace(/'/g, "''")}'`);
+  return out;
+}
+
+/**
+ * Bring a database up to the latest version.
+ * @param raw   better-sqlite3 Database at version >= 1
+ * @param opts  { file, backup: boolean, migrations, now, log }
+ * @returns {{ from, to, applied: string[], backup: string|null }}
+ */
+function runMigrations(raw, { file = ':memory:', backup = true, migrations = MIGRATIONS, now = new Date(), log = null } = {}) {
+  const from = raw.pragma('user_version', { simple: true });
+  const pending = migrations.filter(m => m.version > from).sort((a, b) => a.version - b.version);
+  const out = { from, to: from, applied: [], backup: null };
+  if (!pending.length) return out;
+  if (backup && file !== ':memory:') {
+    out.backup = backupDb(raw, file, { now, version: from });
+    log?.info?.(`[db] backup before migrating: ${out.backup}`);
+  }
+  // Views name the tables being rebuilt; db.js creates them again after.
+  raw.exec('DROP VIEW IF EXISTS candidates');
+  for (const m of pending) {
+    raw.transaction(() => {
+      m.up(raw, { now });
+      raw.pragma(`user_version = ${m.version}`);
+    })();
+    out.applied.push(`${m.version} ${m.name}`);
+    out.to = m.version;
+    log?.info?.(`[db] migrated to version ${m.version}: ${m.name}`);
+  }
+  return out;
+}
+
+module.exports = { MIGRATIONS, LATEST, runMigrations, backupDb, hasColumn, hasTable };

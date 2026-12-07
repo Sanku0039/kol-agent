@@ -16,15 +16,25 @@ const fs = require('fs');
 const path = require('path');
 const Database = require('better-sqlite3');
 const { SCHEMA, VIEWS, SCHEMA_VERSION } = require('./schema');
+const { runMigrations } = require('./migrations');
 
-function openDb(file = ':memory:') {
+/**
+ * @param file  path, or ':memory:'
+ * @param opts  { backup: copy a file database before migrating it (default true),
+ *               migrate: false leaves it at its version until db.migrate() (the
+ *               one-off import from the old app fills a version-1 file first), log }
+ */
+function openDb(file = ':memory:', { backup = true, migrate = true, log = null } = {}) {
   if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
   const raw = new Database(file);
   raw.pragma('journal_mode = WAL');
   raw.pragma('busy_timeout = 5000');
+  // A new database starts at version 1 (schema.js) and has nothing to back up.
+  const isNew = raw.pragma('user_version', { simple: true }) === 0;
   raw.exec(SCHEMA);
+  if (isNew) raw.pragma(`user_version = ${SCHEMA_VERSION}`);
+  let migrated = migrate ? runMigrations(raw, { file, backup: backup && !isNew, log }) : null;
   raw.exec(VIEWS);
-  if (raw.pragma('user_version', { simple: true }) < SCHEMA_VERSION) raw.pragma(`user_version = ${SCHEMA_VERSION}`);
 
   const cache = new Map();
   const prep = (sql) => {
@@ -41,6 +51,13 @@ function openDb(file = ':memory:') {
   const api = {
     raw,
     file,
+    get migrated() { return migrated; },
+    /** Apply pending migrations now (for a database opened with migrate: false). */
+    migrate(opts = {}) {
+      migrated = runMigrations(raw, { file, backup, log, ...opts });
+      raw.exec(VIEWS);
+      return migrated;
+    },
     async query(sql, params) {
       return { rows: prep(sql).all(norm(params)) };
     },

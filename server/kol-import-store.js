@@ -69,8 +69,8 @@ async function upsertChannel(tx, batchId, rec) {
   const url = k.profile_url || `https://www.youtube.com/@${k.username}`;
   await tx.exec(
     `INSERT INTO channels (id, youtube_id, url, name, country, subscribers, avg_views, manual_email, whatsapp,
-       extra_fields, import_batch_id, source, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'paste', ?)`,
+       extra_fields, import_batch_id, source, arm, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'paste', 'import', ?)`,
     [id, channelIdOf(url), url, k.display_name || k.username, k.country || null, k.followers ?? null, k.avg_views ?? null,
       k.email || null, k.whatsapp || null, JSON.stringify(extra), batchId, nowIso()]
   );

@@ -5,6 +5,7 @@ const kolAgent = require('../kol-agent');
 const agent = require('../agent');
 const out = require('../outreach');
 const { MARKETS } = require('../outreach-email');
+const kw = require('../keyword-changes');
 
 module.exports = function agentRoutes(deps) {
   const { db, youtube, llm, quota } = deps;
@@ -38,7 +39,7 @@ module.exports = function agentRoutes(deps) {
     return {
       settings,
       default_keywords: kolAgent.DEFAULT_KEYWORDS,
-      estimate_quota: kolAgent.estimateQuota(settings.keywords),
+      estimate_quota: kolAgent.estimateQuota(kolAgent.runKeywords(settings)),
       quota: quota.status(),
       ready: { youtube: youtube.isConfigured(), llm: llm.isConfigured(), sender: !!sender.configured },
       sender: { configured: !!sender.configured, from: sender.from || null },
@@ -57,13 +58,25 @@ module.exports = function agentRoutes(deps) {
   r.put('/settings', handle(async (req) => {
     const b = req.body || {};
     const patch = {};
-    for (const k of ['market', 'keywords', 'max_new', 'schedule_enabled', 'schedule_hour_utc']) if (b[k] !== undefined) patch[k] = b[k];
+    for (const k of ['market', 'keywords', 'markets', 'max_new', 'schedule_enabled', 'schedule_hour_utc', 'daily_quota_cap', 'run_quota_budget']) {
+      if (b[k] !== undefined) patch[k] = b[k];
+    }
     return agent.saveAgentSettings(db, patch);
   }));
 
-  r.post('/runs', handle(async () => {
-    const { id } = await agent.startRun(deps, 'manual');
+  r.post('/runs', handle(async (req) => {
+    const { id } = await agent.startRun(deps, 'manual', req.body?.market || null);
     return { id };
+  }));
+
+  // Every keyword added or retired, newest first; one can be undone.
+  r.get('/keyword-changes', handle(async (req) => ({
+    changes: await kw.listChanges(db, { market: MARKETS.includes(req.query.market) ? req.query.market : null }),
+  })));
+  r.post('/keyword-changes/:id/rollback', handle(async (req) => {
+    const id = parseInt(req.params.id, 10);
+    if (!Number.isInteger(id)) throw fail('CHANGE_NOT_FOUND', 'Keyword change not found', 404);
+    return agent.rollbackKeywordChange(db, id);
   }));
 
   r.get('/runs/:id', handle(async (req) => {

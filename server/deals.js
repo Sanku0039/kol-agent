@@ -11,6 +11,11 @@
  *
  * Amounts are in the deal's own currency (`currency`); the `_pkr` field names
  * come from the parser and are kept for every currency.
+ *
+ * Deals the history import left out (over the cost-per-user line) are
+ * stored with excluded = 1 and skipped by every read here, so the ROI page
+ * shows what it showed before they were kept. Each deal also stores the
+ * channel's tier when it was signed (tier_at_signing).
  */
 const crypto = require('crypto');
 const { readXlsx } = require('./xlsx-lite');
@@ -71,7 +76,13 @@ function matchChannel(deal, channels) {
   return null;
 }
 
-const allChannels = async (db) => (await db.query('SELECT id, name, url FROM channels')).rows;
+/** Channels with the tier each one has now (P1 / P2 / P3). */
+const allChannels = async (db) => (await db.query(
+  `SELECT c.id, c.name, c.url, c.rule_score AS relevance_score, s.status AS llm_status, s.score AS llm_score
+   FROM channels c LEFT JOIN scores s ON s.channel_id = c.id`
+)).rows.map(c => ({ ...c, tier: priorityOf(c).priority, tier_source: priorityOf(c).priority_source }));
+const tierOfChannel = (channels, id) => (id ? channels.find(c => c.id === id)?.tier || null : null);
+const tierSourceOf = (channels, id) => (id ? channels.find(c => c.id === id)?.tier_source || null : null);
 
 async function insertWeeks(tx, dealId, weeks) {
   for (const p of weeks) {
@@ -108,7 +119,8 @@ async function importDeals(db, opts) {
   // Removal rule first, so the averages used for estimates come only from
   // the deals that stay.
   let dropped = [];
-  if (opts.dropOverCny) ({ kept: deals, dropped } = di.dropOverCostPerUser(deals, { rate, maxCny: opts.dropOverCny }));
+  let droppedDeals = [];
+  if (opts.dropOverCny) ({ kept: deals, dropped, droppedDeals } = di.dropOverCostPerUser(deals, { rate, maxCny: opts.dropOverCny }));
   let basis = null;
   if (opts.estimate) ({ deals, basis } = di.estimateMissing(deals, { today: opts.today }));
 
@@ -141,20 +153,22 @@ async function importDeals(db, opts) {
       [importId, opts.fileName || null, sha, sheet.name, deals.length, deals.filter(d => d.estimated).length,
         JSON.stringify(options), basis ? JSON.stringify(basis) : null, nowIso()]
     );
-    for (const d of deals) {
+    const excludedReason = opts.dropOverCny ? `over_cost_per_user:${opts.dropOverCny}` : null;
+    const rows = [...deals.map(d => [d, null]), ...droppedDeals.map(d => [d, excludedReason])];
+    for (const [d, excluded] of rows) {
       const id = newId();
       const channelId = matchChannel(d, channels);
-      if (channelId) matched++;
+      if (channelId && !excluded) matched++;
       const o = di.dealOutcome(d, { rate, target: di.TARGET_CNY });
       await tx.exec(
         `INSERT INTO deals (id, import_id, source_row, market, name, handle_key, app_id, deal_date, deal_status, link,
            currency, prepay_pkr, prepay_note, exposure, paid_pkr, total_cost_pkr, users, share_earning, outcome, estimated,
-           estimate_note, channel_id, notes, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           estimate_note, channel_id, notes, excluded, excluded_reason, tier_at_signing, priority_source_at_signing, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [id, importId, d.source_row, d.market, d.name, d.handle_key, d.app_id, d.deal_date, d.deal_status, d.link,
           d.currency || currency, d.prepay_pkr, d.prepay_note, d.exposure, d.paid_pkr, o.total_cost_pkr, d.users, d.share_earning,
           d.dead && !d.payments.length ? 'dead' : null, d.estimated ? 1 : 0, d.estimate_note || null,
-          channelId, d.notes, nowIso()]
+          channelId, d.notes, excluded ? 1 : 0, excluded, tierOfChannel(channels, channelId), tierSourceOf(channels, channelId), nowIso()]
       );
       await insertWeeks(tx, id, d.payments);
     }
@@ -197,9 +211,10 @@ async function listDeals(db) {
      FROM deals d
      LEFT JOIN channels c ON c.id = d.channel_id
      LEFT JOIN scores s ON s.channel_id = d.channel_id
+     WHERE d.excluded = 0
      ORDER BY d.deal_date, d.source_row`
   )).rows;
-  const weeks = (await db.query('SELECT * FROM deal_weeks ORDER BY deal_id, seq')).rows;
+  const weeks = (await db.query('SELECT w.* FROM deal_weeks w JOIN deals d ON d.id = w.deal_id WHERE d.excluded = 0 ORDER BY w.deal_id, w.seq')).rows;
   const byDeal = new Map();
   for (const p of weeks) {
     const list = byDeal.get(p.deal_id) || [];
@@ -223,12 +238,17 @@ async function listDeals(db) {
 /** Link deals that have no channel yet to ones found since the import. */
 async function linkDeals(db) {
   const channels = await allChannels(db);
-  const open = (await db.query('SELECT id, handle_key FROM deals WHERE channel_id IS NULL')).rows;
+  const open = (await db.query('SELECT id, handle_key FROM deals WHERE channel_id IS NULL AND excluded = 0')).rows;
   let linked = 0;
   for (const d of open) {
     const id = matchChannel(d, channels);
     if (!id) continue;
-    await db.exec('UPDATE deals SET channel_id = ? WHERE id = ?', [id, d.id]);
+    // Linked after signing: the tier now is the closest record there is.
+    await db.exec(
+      `UPDATE deals SET channel_id = ?, tier_at_signing = COALESCE(tier_at_signing, ?),
+         priority_source_at_signing = COALESCE(priority_source_at_signing, ?) WHERE id = ?`,
+      [id, tierOfChannel(channels, id), tierSourceOf(channels, id), d.id]
+    );
     linked++;
   }
   return linked;
@@ -254,7 +274,7 @@ async function recompute(db, dealId) {
 }
 
 async function appIdTaken(db, appId, exceptId = null) {
-  const rows = (await db.query('SELECT id, name, app_id FROM deals WHERE app_id IS NOT NULL')).rows;
+  const rows = (await db.query('SELECT id, name, app_id FROM deals WHERE app_id IS NOT NULL AND excluded = 0')).rows;
   return rows.find(d => d.id !== exceptId && di.normAppId(d.app_id) === di.normAppId(appId)) || null;
 }
 
@@ -269,7 +289,9 @@ const DATE = /^\d{4}-\d{2}-\d{2}$/;
 
 /** A deal entered by hand when it is agreed. */
 async function createDeal(db, { channelId, appId, dealDate, prepay }) {
-  const c = await db.queryOne('SELECT id, name, url, country FROM channels WHERE id = ?', [channelId]);
+  const c = await db.queryOne(
+    `SELECT c.id, c.name, c.url, c.country, c.rule_score AS relevance_score, s.status AS llm_status, s.score AS llm_score
+     FROM channels c LEFT JOIN scores s ON s.channel_id = c.id WHERE c.id = ?`, [channelId]);
   if (!c) throw fail('CREATOR_NOT_FOUND', 'Creator not found', 404);
   const app = String(appId || '').trim();
   if (!app) throw fail('APP_ID_REQUIRED', 'Enter the cooperation APP ID');
@@ -281,10 +303,10 @@ async function createDeal(db, { channelId, appId, dealDate, prepay }) {
   const id = newId();
   await db.exec(
     `INSERT INTO deals (id, import_id, market, name, handle_key, app_id, deal_date, link, currency,
-       prepay_pkr, paid_pkr, total_cost_pkr, users, estimated, channel_id, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, 0, ?, ?)`,
+       prepay_pkr, paid_pkr, total_cost_pkr, users, estimated, channel_id, tier_at_signing, priority_source_at_signing, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, 0, ?, ?, ?, ?)`,
     [id, MANUAL, market, c.name, di.handleKey(c.name), app, date, c.url, di.MARKET_CURRENCY[market],
-      amount, amount, c.id, nowIso()]
+      amount, amount, c.id, priorityOf(c).priority, priorityOf(c).priority_source, nowIso()]
   );
   return { id };
 }
@@ -346,7 +368,7 @@ async function importWeekly(db, { fileName, buffer, apply = false }) {
   if (!parsed.columns || parsed.columns.app_id < 0) throw fail('NO_APP_ID_COLUMN', 'No APP ID column found in the first row');
   if (parsed.columns.weeks < 0) throw fail('NO_WEEKS_COLUMN', 'No weekly settlement column found');
 
-  const deals = (await db.query('SELECT id, name, app_id, deal_date, currency FROM deals WHERE app_id IS NOT NULL')).rows;
+  const deals = (await db.query('SELECT id, name, app_id, deal_date, currency FROM deals WHERE app_id IS NOT NULL AND excluded = 0')).rows;
   const byApp = new Map(deals.map(d => [di.normAppId(d.app_id), d]));
   const unmatched = new Set();
   const plan = new Map(); // deal id -> { deal, list, added, updated }

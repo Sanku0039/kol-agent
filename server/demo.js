@@ -22,7 +22,6 @@ const { newId } = require('./util');
 const agent = require('./agent');
 const out = require('./outreach');
 const deals = require('./deals');
-const kolStats = require('./kol-stats');
 const priority = require('./priority');
 const { listCandidates } = require('./channels');
 const { xlsxFromRows } = require('./xlsx-write');
@@ -52,7 +51,7 @@ function demoConfig(env = process.env) {
 
 function demoDeps(config) {
   const db = openDb(':memory:');
-  const quota = createQuota({ db, dailyLimit: config.youtube.dailyQuota });
+  const quota = createQuota({ db, dailyLimit: config.youtube.dailyQuota, cap: () => agent.agentQuotaCap(db) });
   const pool = buildPool();
   return buildDeps(config, {
     db,
@@ -72,11 +71,13 @@ async function backdate(db, runId, at, ledgerFrom) {
   await db.exec('UPDATE agent_runs SET created_at = ?, finished_at = ? WHERE id = ?', [t, iso(at + 4 * 60000), runId]);
   await db.exec('UPDATE searches SET created_at = ?, finished_at = ? WHERE id = ?', [t, iso(at + 60000), run.search_id]);
   await db.exec('UPDATE llm_ledger SET at = ? WHERE id > ?', [iso(at + 2 * 60000), ledgerFrom]);
+  await db.exec('UPDATE quota_ledger SET day = ?, at = ? WHERE run_id = ?', [pacificDay(new Date(at)), t, runId]);
   if (!ids.length) return ids;
   const inList = ids.map(() => '?').join(',');
-  await db.exec(`UPDATE channels SET created_at = ? WHERE id IN (${inList})`, [t, ...ids]);
+  await db.exec(`UPDATE channels SET created_at = ?, found_at = ? WHERE id IN (${inList})`, [t, t, ...ids]);
   await db.exec(`UPDATE channel_contacts SET checked_at = ? WHERE channel_id IN (${inList})`, [t, ...ids]);
   await db.exec(`UPDATE scores SET scored_at = ? WHERE channel_id IN (${inList})`, [t, ...ids]);
+  await db.exec(`UPDATE score_history SET scored_at = ? WHERE channel_id IN (${inList})`, [t, ...ids]);
   await db.exec(`UPDATE emails SET created_at = ?, updated_at = ? WHERE channel_id IN (${inList})`, [t, t, ...ids]);
   return ids;
 }
@@ -206,20 +207,6 @@ async function seedDeals(db, now, r) {
   await deals.linkDeals(db);
 }
 
-/** Quota: what each run used, booked on the day it ran. */
-async function rebuildQuota(db) {
-  const runs = (await db.query('SELECT * FROM agent_runs')).rows.map(agent.runRow).map(kolStats.runSummary);
-  const byDay = new Map();
-  for (const run of runs) {
-    const day = pacificDay(new Date(run.created_at));
-    byDay.set(day, (byDay.get(day) || 0) + run.quota);
-  }
-  await db.exec('DELETE FROM quota_ledger');
-  for (const [day, used] of byDay) {
-    await db.exec('INSERT INTO quota_ledger (day, used, by_endpoint, updated_at) VALUES (?, ?, ?, ?)', [day, used, '{}', new Date().toISOString()]);
-  }
-}
-
 async function seed(deps, now = Date.now()) {
   const { db, secrets } = deps;
   counters.clear();
@@ -270,7 +257,6 @@ async function seed(deps, now = Date.now()) {
     if (!last) await playOutEmails(db, ids, at, p.market, senderKey[p.market], r);
   }
   await agent.saveAgentSettings(db, { market: 'PK', keywords: null, max_new: 30 });
-  await rebuildQuota(db);
   await seedDeals(db, now, r);
 }
 

@@ -3,6 +3,7 @@
  * the Agent: read each channel's public text, review it with the LLM, and
  * translate it for a Chinese-speaking operator.
  */
+const crypto = require('crypto');
 const { nowIso } = require('./util');
 const { inList } = require('./db');
 const { fetchChannelEvidence } = require('./youtube-discovery');
@@ -45,7 +46,27 @@ async function markScoring(db, ids) {
   }
 }
 
+/**
+ * Append one scoring to score_history: the full model input, its hash, the
+ * raw output. `scores` keeps only the latest; this keeps every one.
+ */
+async function appendHistory(db, channelId, { status, score = null, model = null, promptVersion = null, input = null, raw = null, error = null, inputTokens = 0, outputTokens = 0, arm = null, at }) {
+  const inputJson = input ? JSON.stringify(input) : null;
+  await db.exec(
+    `INSERT INTO score_history (channel_id, prompt_version, model, status, score, arm, input, input_hash, output, error,
+       input_tokens, output_tokens, scored_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [channelId, promptVersion, model, status, score, arm, inputJson,
+      inputJson ? crypto.createHash('sha256').update(inputJson).digest('hex') : null,
+      raw, error ? String(error).slice(0, 500) : null, inputTokens || 0, outputTokens || 0, at]
+  );
+}
+
 async function saveScore(db, channelId, r) {
+  const at = nowIso();
+  await appendHistory(db, channelId, {
+    status: 'done', score: r.score, model: r.model, promptVersion: r.prompt_version, input: r.input, raw: r.raw,
+    inputTokens: r.input_tokens, outputTokens: r.output_tokens, at,
+  });
   await db.exec(
     `INSERT INTO scores (channel_id, status, score, verdict, reasons, risks, pitch, language, model, prompt_version,
        input_tokens, output_tokens, error, scored_at)
@@ -55,15 +76,20 @@ async function saveScore(db, channelId, r) {
        model = excluded.model, prompt_version = excluded.prompt_version, input_tokens = excluded.input_tokens,
        output_tokens = excluded.output_tokens, error = NULL, scored_at = excluded.scored_at`,
     [channelId, r.score, r.verdict, JSON.stringify(r.reasons), JSON.stringify(r.risks), r.pitch_angle || null,
-      r.audience_language || null, r.model || null, r.prompt_version, r.input_tokens || 0, r.output_tokens || 0, nowIso()]
+      r.audience_language || null, r.model || null, r.prompt_version, r.input_tokens || 0, r.output_tokens || 0, at]
   );
 }
 
-async function saveScoreError(db, channelId, message) {
+async function saveScoreError(db, channelId, e) {
+  const message = e?.message || String(e);
+  const at = nowIso();
+  await appendHistory(db, channelId, {
+    status: 'error', model: e?.model || null, promptVersion: e?.prompt_version || null, input: e?.input || null, raw: e?.raw || null, error: message, at,
+  });
   await db.exec(
     `INSERT INTO scores (channel_id, status, error, scored_at) VALUES (?, 'error', ?, ?)
      ON CONFLICT(channel_id) DO UPDATE SET status = 'error', error = excluded.error`,
-    [channelId, String(message).slice(0, 500), nowIso()]
+    [channelId, String(message).slice(0, 500), at]
   );
 }
 
@@ -87,7 +113,7 @@ async function reviewChannels(deps, rows, { evidence = null } = {}) {
       out.model = r.model || out.model;
     } catch (e) {
       out.errors++;
-      await saveScoreError(db, row.id, e.message || e);
+      await saveScoreError(db, row.id, e);
     }
   });
   return out;
@@ -120,4 +146,4 @@ async function translateChannels({ db, llm }, rows) {
   return { translated: done };
 }
 
-module.exports = { CONCURRENCY, completeFor, enrichChannels, reviewChannels, translateChannels, markScoring };
+module.exports = { CONCURRENCY, completeFor, enrichChannels, reviewChannels, translateChannels, markScoring, appendHistory };

@@ -56,43 +56,60 @@ function channelRecord(item, { markets, foundBy }) {
  *                                    something outside the markets (blank is kept:
  *                                    most creators never fill it in)
  * @returns {{channels, searched, dropped_outside_market, below_min, errors, stopped}}
+ *          each channel has `hits`: [{ keyword, market }] in search order, the
+ *          first being the keyword that found it
  */
 async function searchChannels(youtube, { keywords, markets = [], minSubscribers = 1000, strictCountry = true }) {
   const queries = splitKeywords(keywords);
   const regions = markets.length ? markets : [null];
   const byId = new Map();
   const out = { channels: [], searched: 0, dropped_outside_market: 0, below_min: 0, errors: [], stopped: null };
+  // Quota calls are booked under the keyword and market they were made for.
+  const tagged = (t, fn) => (youtube.quota?.tagged ? youtube.quota.tagged(t, fn) : fn());
+
+  // One keyword in one market. Every channel it returns that we keep gets
+  // a hit, also when an earlier keyword found it first.
+  async function one(q, region) {
+    const hit = { keyword: q, market: region || '' };
+    let ids;
+    try {
+      ids = await youtube.search({ q, regionCode: region || undefined, relevanceLanguage: region ? REGION_LANGUAGE[region] : undefined });
+      out.searched++;
+    } catch (e) {
+      if (e.code === 'QUOTA_EXHAUSTED') return 'quota';
+      out.errors.push(`${q}: ${e.message}`);
+      return null;
+    }
+    for (const id of ids) if (byId.has(id)) byId.get(id).hits.push(hit);
+    const fresh = ids.filter(id => !byId.has(id));
+    if (!fresh.length) return null;
+    let items;
+    try {
+      items = await youtube.channels(fresh);
+    } catch (e) {
+      if (e.code === 'QUOTA_EXHAUSTED') return 'quota';
+      out.errors.push(`${q}: ${e.message}`);
+      return null;
+    }
+    for (const item of items) {
+      if (byId.has(item.id)) continue;
+      const rec = channelRecord(item, { markets, foundBy: region ? `${q} [${region}]` : q });
+      if (rec.subscribers < minSubscribers) { out.below_min++; continue; }
+      if (strictCountry && markets.length && rec.country && !markets.includes(rec.country)) {
+        out.dropped_outside_market++;
+        continue;
+      }
+      rec.hits = [hit];
+      byId.set(item.id, rec);
+    }
+    return null;
+  }
 
   for (const q of queries) {
     for (const region of regions) {
-      let ids;
-      try {
-        ids = await youtube.search({ q, regionCode: region || undefined, relevanceLanguage: region ? REGION_LANGUAGE[region] : undefined });
-        out.searched++;
-      } catch (e) {
-        if (e.code === 'QUOTA_EXHAUSTED') { out.stopped = 'quota'; break; }
-        out.errors.push(`${q}: ${e.message}`);
-        continue;
-      }
-      const fresh = ids.filter(id => !byId.has(id));
-      if (!fresh.length) continue;
-      let items;
-      try {
-        items = await youtube.channels(fresh);
-      } catch (e) {
-        if (e.code === 'QUOTA_EXHAUSTED') { out.stopped = 'quota'; break; }
-        out.errors.push(`${q}: ${e.message}`);
-        continue;
-      }
-      for (const item of items) {
-        if (byId.has(item.id)) continue;
-        const rec = channelRecord(item, { markets, foundBy: region ? `${q} [${region}]` : q });
-        if (rec.subscribers < minSubscribers) { out.below_min++; continue; }
-        if (strictCountry && markets.length && rec.country && !markets.includes(rec.country)) {
-          out.dropped_outside_market++;
-          continue;
-        }
-        byId.set(item.id, rec);
+      if ((await tagged({ keyword: q, market: region || null }, () => one(q, region))) === 'quota') {
+        out.stopped = 'quota';
+        break;
       }
     }
     if (out.stopped) break;

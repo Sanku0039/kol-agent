@@ -77,6 +77,17 @@ test('import: the drop rule removes expensive deals before estimating and is rec
   const after = await deals.listDeals(DB);
   assert.deepEqual(after.imports[0].options.drop.deals.map(d => d.name), ['@demoearner']);
   assert.equal(after.imports[0].estimate_basis.settled, 1); // the average comes from the kept deal only
+  // The dropped deal is stored, marked excluded, and every read skips it.
+  const ex = await queryOne("SELECT excluded, excluded_reason, tier_at_signing FROM deals WHERE name = '@demoearner'");
+  assert.deepEqual({ ...ex }, { excluded: 1, excluded_reason: 'over_cost_per_user:10', tier_at_signing: 'P3' });
+  assert.ok(!after.deals.some(d => d.name === '@demoearner'));
+  assert.equal(after.deals.length, 2);
+  const created = await deals.createDeal(DB, { channelId: 'res-1', appId: '100001', dealDate: '2026-12-01', prepay: 0 });
+  assert.ok(created.id, 'an excluded deal does not hold its APP ID');
+  await deals.deleteDeal(DB, created.id);
+  // Undoing the batch removes the excluded deal too.
+  await deals.undoImport(DB, after.imports[0].id);
+  assert.equal((await queryOne('SELECT COUNT(*) AS n FROM deals')).n, 0);
 });
 
 test('import: currency by market, and a real log replaces the generated batch of the same market only', async () => {
@@ -110,4 +121,43 @@ test('linkDeals: links deals to creators found after the import', async () => {
   assert.equal(await deals.linkDeals(DB), 1);
   const list = await deals.listDeals(DB);
   assert.equal(list.deals.find(d => d.name === '@priya').channel_id, 'res-2');
+});
+
+test('excluded deals: stored with excluded = 1, yet every figure equals the old rule that dropped them', async () => {
+  const { summarize, byPriority } = await import('../../client/src/utils/dealStats.js');
+  const settings = { rates: { PKR: 41, INR: 12, BDT: 17 }, cny_rate: 41, target_cny: 20 };
+  const opts = { fileName: 'x.xlsx', monthFix: { 6: 10, 7: 11 }, rate: 41, estimate: true, today: '2026-12-03' };
+  const seed = async (db) => db.exec("INSERT INTO channels (id, url, name, created_at) VALUES ('res-1', 'https://www.youtube.com/@demoearner', 'Demo Earner', '2026-12-01T00:00:00Z')");
+
+  // Now: the rule keeps the expensive deal, marked excluded.
+  const now = openDb(':memory:');
+  await seed(now);
+  await deals.importDeals(now, { ...opts, buffer: FILE, dropOverCny: 10 });
+  const ex = await now.queryOne('SELECT name, excluded, excluded_reason FROM deals WHERE excluded = 1');
+  assert.deepEqual({ ...ex }, { name: '@demoearner', excluded: 1, excluded_reason: 'over_cost_per_user:10' });
+
+  // Before: the same deal never reached the database (here: the row is not in the file).
+  const before = openDb(':memory:');
+  await seed(before);
+  const rowsWithout = [
+    ['make deal date', 'name', 'APP ID', 'Whether to make the payment for the cooperation fee', 'Video link or TG channel link', 'pre pay-money(pkr)', 'Exposure/7days and first time', 'Effective payment date and amount'],
+    [46318, '@demoguide42', '1', 'done', 'https://youtu.be/y', '2600', null, '6.30——360（3people+30.5share earning）\n7.6——3700（26people+260.5share earning）'],
+    [46328, '@newguy', '2', 'Done', null, null, null, null],
+  ];
+  await deals.importDeals(before, { ...opts, buffer: xlsxFromRows(rowsWithout, 'KOC') });
+
+  // source_row is left out: removing the row from the file renumbers the rows after it.
+  const strip = ({ id, import_id, created_at, source_row, excluded, excluded_reason, tier_at_signing, priority_source_at_signing, payments, ...d }) =>
+    ({ ...d, payments: payments.map(({ id: _i, deal_id: _d, ...p }) => p) });
+  const a = (await deals.listDeals(now)).deals.map(strip);
+  const b = (await deals.listDeals(before)).deals.map(strip);
+  assert.deepEqual(a, b, 'listDeals: the same deals, field for field');
+
+  // The ROI page's own totals (client code), all deals and settled only.
+  const settled = (list) => list.filter(d => !d.estimated && d.payments.length);
+  assert.deepEqual(summarize(a, settings), summarize(b, settings));
+  assert.deepEqual(summarize(settled(a), settings), summarize(settled(b), settings));
+  assert.deepEqual(byPriority(a, settings), byPriority(b, settings));
+  now.close();
+  before.close();
 });

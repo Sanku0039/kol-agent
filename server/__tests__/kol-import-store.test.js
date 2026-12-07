@@ -37,6 +37,7 @@ test('first import creates channels and an audit batch; deal and unmapped column
 
   const ali = await db.queryOne("SELECT * FROM channels WHERE url = 'https://www.youtube.com/@demotech'");
   assert.equal(ali.source, 'paste');
+  assert.equal(ali.arm, 'import', 'imported channels have an arm, never NULL');
   assert.equal(ali.subscribers, 120000);
   assert.equal(ali.country, 'PK');
   assert.equal(ali.whatsapp, '+923001234567');

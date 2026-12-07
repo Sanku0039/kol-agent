@@ -98,13 +98,18 @@ test('stop: a stop request ends the run before the next step', async () => {
   assert.equal((await db.queryOne('SELECT status FROM agent_runs WHERE id = ?', [id])).status, 'error');
 });
 
-test('schedule: once a day after the hour, never twice', async () => {
+test('schedule: each market once a day after the hour, in order, never twice', async () => {
   await t.call('PUT', '/agent/settings', { schedule_enabled: true, schedule_hour_utc: 4 });
   assert.equal(await agent.scheduleTick(t.deps, new Date('2026-12-03T03:00:00Z')), null, 'before the hour');
-  const first = await agent.scheduleTick(t.deps, new Date('2026-12-03T05:00:00Z'));
-  assert.ok(first?.id);
-  await first.done;
-  await t.deps.db.exec("UPDATE agent_runs SET created_at = '2026-12-03T05:00:00Z' WHERE id = ?", [first.id]);
+  const markets = [];
+  for (let i = 0; i < 3; i++) {
+    const run = await agent.scheduleTick(t.deps, new Date('2026-12-03T05:00:00Z'));
+    assert.ok(run?.id);
+    await run.done;
+    await t.deps.db.exec("UPDATE agent_runs SET created_at = '2026-12-03T05:00:00Z' WHERE id = ?", [run.id]);
+    markets.push((await t.deps.db.queryOne('SELECT market FROM agent_runs WHERE id = ?', [run.id])).market);
+  }
+  assert.deepEqual(markets, ['PK', 'IN', 'BD']);
   assert.equal(await agent.scheduleTick(t.deps, new Date('2026-12-03T09:00:00Z')), null, 'already ran today');
   const ov = await t.call('GET', '/agent/overview');
   assert.ok(ov.body.runs.some(x => x.trigger === 'scheduled'));

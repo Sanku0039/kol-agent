@@ -9,7 +9,7 @@ const STEP_BADGE = {
   pending: 'badge-gray', running: 'badge-purple', done: 'badge-green',
   waiting: 'badge-orange', error: 'badge-red', skipped: 'badge-gray',
 };
-const RUN_BADGE = { running: 'badge-purple', done: 'badge-green', error: 'badge-red', stopped: 'badge-gray' };
+const RUN_BADGE = { running: 'badge-purple', done: 'badge-green', error: 'badge-red', stopped: 'badge-gray', quota_exhausted: 'badge-orange' };
 
 function fmtTime(v) {
   if (!v) return '-';
@@ -94,6 +94,15 @@ function AgentKpis({ items, t }) {
 
 // Home of KOL Agent: one button runs search → contacts → score → draft →
 // send; the log shows what each step did, and the funnel what came of it.
+/** The settings form: the chosen market's own fixed list, and the limits. */
+const formOf = (s) => ({
+  market: s.market,
+  keywords: (s.markets?.[s.market]?.fixed || s.keywords).join('\n'),
+  max_new: s.max_new,
+  daily_quota_cap: s.daily_quota_cap,
+  run_quota_budget: s.run_quota_budget,
+});
+
 export default function AgentPage() {
   const { t } = useI18n();
   const toast = useToast();
@@ -109,7 +118,7 @@ export default function AgentPage() {
       const [d, o] = await Promise.all([api.getAgentOverview(), api.getOutreachOverview().catch(() => null)]);
       setData(d);
       setOutreach(o);
-      setForm(f => f || { market: d.settings.market, keywords: d.settings.keywords.join('\n'), max_new: d.settings.max_new });
+      setForm(f => f || formOf(d.settings));
       setLoadError(null);
       return d;
     } catch (e) {
@@ -136,8 +145,16 @@ export default function AgentPage() {
 
   const { settings, quota, ready, running, runs } = data;
   const keywords = form.keywords.split('\n').map(k => k.trim()).filter(Boolean);
-  const estimate = keywords.length * 100 + 60;
-  const dirty = form.market !== settings.market || form.keywords.trim() !== settings.keywords.join('\n') || Number(form.max_new) !== settings.max_new;
+  // The keyword agent's own list for this market (read-only here).
+  const agentKeywords = settings.markets?.[form.market]?.agent || [];
+  const estimate = (keywords.length + agentKeywords.length) * 100 + 60;
+  const savedFixed = settings.markets?.[form.market]?.fixed || [];
+  const dirty = form.market !== settings.market || form.keywords.trim() !== savedFixed.join('\n') || Number(form.max_new) !== settings.max_new
+    || Number(form.daily_quota_cap) !== settings.daily_quota_cap || Number(form.run_quota_budget) !== settings.run_quota_budget;
+  const formPatch = () => ({
+    market: form.market, keywords, max_new: Number(form.max_new),
+    daily_quota_cap: Number(form.daily_quota_cap), run_quota_budget: Number(form.run_quota_budget),
+  });
   const latest = running || runs[0] || null;
   const notReady = !ready.youtube || !ready.llm;
 
@@ -145,7 +162,7 @@ export default function AgentPage() {
     try {
       const s = await api.saveAgentSettings(patch);
       setData(d => ({ ...d, settings: s }));
-      setForm({ market: s.market, keywords: s.keywords.join('\n'), max_new: s.max_new });
+      setForm(formOf(s));
       toast.success(t('agent.settings_saved'));
       return s;
     } catch (e) {
@@ -157,7 +174,7 @@ export default function AgentPage() {
   async function start() {
     setBusy(true);
     try {
-      if (dirty && !(await saveSettings({ market: form.market, keywords, max_new: Number(form.max_new) }))) { setBusy(false); return; }
+      if (dirty && !(await saveSettings(formPatch()))) { setBusy(false); return; }
       await api.startAgentRun();
       toast.info(t('agent.started'));
       await load();
@@ -208,7 +225,8 @@ export default function AgentPage() {
               disabled={!!running}
               onChange={e => {
                 const m = e.target.value;
-                setForm(f => ({ ...f, market: m, keywords: (data.default_keywords[m] || []).join('\n') }));
+                // Each market keeps its own saved list.
+                setForm(f => ({ ...f, market: m, keywords: (settings.markets?.[m]?.fixed || data.default_keywords[m] || []).join('\n') }));
               }}
             >
               <option value="PK">{t('outreach.country_PK')}</option>
@@ -220,13 +238,29 @@ export default function AgentPage() {
             <label className="form-label" htmlFor="agent-keywords">{t('agent.keywords')}</label>
             <textarea id="agent-keywords" className="form-input" rows={6} disabled={!!running} value={form.keywords} onChange={e => setForm(f => ({ ...f, keywords: e.target.value }))} style={{ fontFamily: 'inherit' }} />
             <p style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 4 }}>
-              {t('agent.keywords_hint', { count: keywords.length, quota: estimate, left: quota.remaining })}
+              {t('agent.keywords_hint', { count: keywords.length + agentKeywords.length, quota: estimate, left: quota.remaining })}
             </p>
+            {agentKeywords.length > 0 && (
+              <p style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 4 }}>
+                {t('agent.agent_keywords', { list: agentKeywords.join(' · ') })}
+              </p>
+            )}
           </div>
           <div className="form-group">
             <label className="form-label" htmlFor="agent-max">{t('agent.max_new')}</label>
             <input id="agent-max" className="form-input" type="number" min="5" max="100" disabled={!!running} value={form.max_new} onChange={e => setForm(f => ({ ...f, max_new: e.target.value }))} style={{ maxWidth: 120 }} />
             <p style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 4 }}>{t('agent.max_new_hint')}</p>
+          </div>
+          <div className="form-group" style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
+            <div>
+              <label className="form-label" htmlFor="agent-cap">{t('agent.daily_quota_cap')}</label>
+              <input id="agent-cap" className="form-input" type="number" min="100" step="100" disabled={!!running} value={form.daily_quota_cap} onChange={e => setForm(f => ({ ...f, daily_quota_cap: e.target.value }))} style={{ maxWidth: 140 }} />
+            </div>
+            <div>
+              <label className="form-label" htmlFor="agent-budget">{t('agent.run_quota_budget')}</label>
+              <input id="agent-budget" className="form-input" type="number" min="100" step="100" disabled={!!running} value={form.run_quota_budget} onChange={e => setForm(f => ({ ...f, run_quota_budget: e.target.value }))} style={{ maxWidth: 140 }} />
+            </div>
+            <p style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 4, flexBasis: '100%' }}>{t('agent.quota_cap_hint')}</p>
           </div>
           <div className="form-group">
             <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
@@ -247,7 +281,7 @@ export default function AgentPage() {
               </button>
             )}
             {!running && dirty && (
-              <button type="button" className="btn btn-secondary" onClick={() => saveSettings({ market: form.market, keywords, max_new: Number(form.max_new) })}>
+              <button type="button" className="btn btn-secondary" onClick={() => saveSettings(formPatch())}>
                 {t('common.save')}
               </button>
             )}

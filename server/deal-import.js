@@ -295,19 +295,24 @@ function estimateMissing(deals, { today = new Date().toISOString().slice(0, 10),
 
 /**
  * Drop settled deals whose cost per user is above maxCny (rate = PKR per
- * 1 CNY). The operator's call: such deals are removed from the data, not
- * just hidden. Deals with no users have no cost per user and are kept.
+ * 1 CNY). The operator's call: such deals are left out of every figure.
+ * They are still stored, marked excluded, so an analysis can show what
+ * leaving them out changed. Deals with no users have no cost per user and
+ * are kept.
+ * @returns {{ kept, dropped: summaries, droppedDeals: the full deals }}
  */
 function dropOverCostPerUser(deals, { rate, maxCny }) {
   const kept = [];
   const dropped = [];
+  const droppedDeals = [];
   for (const d of deals) {
     const cost = (d.prepay_pkr || 0) + (d.paid_pkr || 0);
     if (d.users > 0 && cost / d.users / rate > maxCny) {
       dropped.push({ name: d.name, source_row: d.source_row, cost_pkr: round2(cost), users: d.users, per_user_cny: round2(cost / d.users / rate) });
+      droppedDeals.push(d);
     } else kept.push(d);
   }
-  return { kept, dropped };
+  return { kept, dropped, droppedDeals };
 }
 
 // ---------------------------------------------------------------------------

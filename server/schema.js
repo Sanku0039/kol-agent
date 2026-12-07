@@ -18,10 +18,16 @@
  *   llm_cache         cached LLM answers for identical prompts
  *   settings          key → JSON value
  *
+ * This is version 1, created as-is on a new database. Every change after
+ * it is a step in migrations.js (channel lineage, per-call quota ledger,
+ * score history, dated exchange rates, keyword changes), applied in order
+ * on open, so new and old databases end up the same.
+ *
  * Money in deals is stored in the deal's own currency (PKR / INR / BDT). The
  * columns keep the `_pkr` suffix the import parser uses; `currency` says which.
  */
 
+// The version this file creates; migrations.js goes on from here.
 const SCHEMA_VERSION = 1;
 
 const SCHEMA = `

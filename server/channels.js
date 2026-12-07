@@ -34,11 +34,26 @@ async function searchCandidates(db, searchId) {
  * and rule score) but count as seen; new ones are inserted up to `maxNew`,
  * the rest are left for a later search to pick up.
  *
+ * Every keyword that returned a channel is one search_hits row; on a new
+ * channel only the first (the keyword that found it) has was_new = 1. A new
+ * channel also records that first discovery: keyword, run, time and arm.
+ *
+ * @param p.runId   the agent run behind the search, if any
+ * @param p.armOf   keyword → 'fixed' | 'agent' | 'manual' (default 'manual')
  * @returns {{ inserted: string[], seen: string[], over_limit: number }}
  */
-async function upsertChannels(db, { searchId, channels, maxNew = Infinity }) {
+async function upsertChannels(db, { searchId, channels, maxNew = Infinity, runId = null, armOf = () => 'manual' }) {
   const out = { inserted: [], seen: [], over_limit: 0 };
   const now = nowIso();
+  const hitsOf = (ch) => (ch.hits && ch.hits.length ? ch.hits : [{ keyword: '', market: '' }]);
+  const addHits = async (tx, channelId, ch, isNew) => {
+    for (const [i, h] of hitsOf(ch).entries()) {
+      await tx.exec(
+        'INSERT OR IGNORE INTO search_hits (search_id, channel_id, keyword, market, was_new) VALUES (?, ?, ?, ?, ?)',
+        [searchId, channelId, h.keyword || '', h.market || '', isNew && i === 0 ? 1 : 0]
+      );
+    }
+  };
   await db.transaction(async (tx) => {
     for (const ch of channels) {
       const existing = await tx.queryOne('SELECT id FROM channels WHERE youtube_id = ? OR url = ?', [ch.youtube_id, ch.url]);
@@ -49,20 +64,22 @@ async function upsertChannels(db, { searchId, channels, maxNew = Infinity }) {
           [ch.name, ch.country, ch.subscribers, ch.avg_views, ch.video_count, ch.description, ch.rule_score,
             JSON.stringify(ch.fit_reasons || []), JSON.stringify(ch.fit_flags || []), now, existing.id]
         );
-        await tx.exec('INSERT OR IGNORE INTO search_hits (search_id, channel_id, was_new) VALUES (?, ?, 0)', [searchId, existing.id]);
+        await addHits(tx, existing.id, ch, false);
         out.seen.push(existing.id);
         continue;
       }
       if (out.inserted.length >= maxNew) { out.over_limit++; continue; }
       const id = newId();
+      const first = ch.hits?.[0]?.keyword || null;
       await tx.exec(
         `INSERT INTO channels (id, youtube_id, url, name, country, subscribers, avg_views, video_count, description,
-           rule_score, fit_reasons, fit_flags, found_by, search_id, source, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'youtube', ?)`,
+           rule_score, fit_reasons, fit_flags, found_by, search_id, source, found_keyword, found_run_id, found_at, arm, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'youtube', ?, ?, ?, ?, ?)`,
         [id, ch.youtube_id, ch.url, ch.name, ch.country, ch.subscribers, ch.avg_views, ch.video_count, ch.description,
-          ch.rule_score, JSON.stringify(ch.fit_reasons || []), JSON.stringify(ch.fit_flags || []), ch.found_by || null, searchId, now]
+          ch.rule_score, JSON.stringify(ch.fit_reasons || []), JSON.stringify(ch.fit_flags || []), ch.found_by || null, searchId,
+          first, runId, now, armOf(first) || 'manual', now]
       );
-      await tx.exec('INSERT INTO search_hits (search_id, channel_id, was_new) VALUES (?, ?, 1)', [searchId, id]);
+      await addHits(tx, id, ch, true);
       out.inserted.push(id);
     }
   });

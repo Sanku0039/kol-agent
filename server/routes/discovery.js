@@ -97,7 +97,7 @@ module.exports = function discoveryRoutes(deps) {
 
   r.get('/searches/:id', handle(async (req) => {
     const search = await loadSearch(req.params.id);
-    const hits = new Map((await db.query('SELECT channel_id, was_new FROM search_hits WHERE search_id = ?', [search.id])).rows
+    const hits = new Map((await db.query('SELECT channel_id, MAX(was_new) AS was_new FROM search_hits WHERE search_id = ? GROUP BY channel_id', [search.id])).rows
       .map(h => [h.channel_id, !!h.was_new]));
     const results = priority.rankCandidates(await ch.searchCandidates(db, search.id))
       .map(row => ({ ...row, was_new: hits.get(row.id) || false }));

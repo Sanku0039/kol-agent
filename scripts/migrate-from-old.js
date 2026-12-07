@@ -60,7 +60,14 @@ const json = (v, d = null) => { try { return v == null ? d : JSON.parse(v); } ca
 const ytIdOf = (url) => (/youtube\.com\/channel\/(UC[\w-]{20,})/.exec(url || '') || [])[1] || null;
 const STATUS_RANK = { draft: 1, scheduled: 2, sending: 2, failed: 2, sent: 3, replied: 4 };
 
+/**
+ * @param db  a new database opened with migrate: false (version 1). The old
+ *            rows go in as version-1 rows; the version steps then run over
+ *            them like over any older database (lineage, quota ledger,
+ *            score history, exchange rates, keyword lists).
+ */
 function migrate(oldDb, db, log = console.log) {
+  if (db.raw.pragma('user_version', { simple: true }) !== 1) throw new Error('migrate() needs a new database at version 1 (openDb(file, { migrate: false }))');
   const raw = db.raw;
   const all = (sql, p = []) => oldDb.prepare(sql).all(...p);
   const report = {};
@@ -250,6 +257,8 @@ function migrate(oldDb, db, log = console.log) {
     }
   })();
 
+  // The version steps after 1, on the rows just copied (no backup: a new file).
+  report.schema = db.migrate({ backup: false }).applied;
   log(report);
   return report;
 }
@@ -264,7 +273,7 @@ if (require.main === module) {
     }
     fs.mkdirSync(path.dirname(out), { recursive: true });
     const oldDb = new Database(path.resolve(a.old), { readonly: true, fileMustExist: true });
-    const db = openDb(out);
+    const db = openDb(out, { migrate: false });
     migrate(oldDb, db);
     oldDb.close();
     db.close();

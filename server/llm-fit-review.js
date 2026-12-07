@@ -88,14 +88,31 @@ function parseReview(text) {
  */
 async function reviewCandidate(candidate, { complete }) {
   const { system, messages } = buildMessages(candidate);
-  const res = await complete({ system, messages, maxTokens: 500, temperature: 0 });
-  const review = parseReview(res.text);
+  // Exactly what goes to the model, kept with the score (score_history).
+  const input = { system, messages, maxTokens: 500, temperature: 0 };
+  let res;
+  try {
+    res = await complete(input);
+  } catch (e) {
+    e.input = input;
+    e.prompt_version = PROMPT_VERSION;
+    throw e;
+  }
+  let review;
+  try {
+    review = parseReview(res.text);
+  } catch (e) {
+    Object.assign(e, { input, raw: res.text, model: res.model || null, prompt_version: PROMPT_VERSION });
+    throw e;
+  }
   return {
     ...review,
     model: res.model || null,
     input_tokens: res.usage?.inputTokens || 0,
     output_tokens: res.usage?.outputTokens || 0,
     prompt_version: PROMPT_VERSION,
+    input,
+    raw: res.text,
   };
 }
 

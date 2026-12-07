@@ -9,6 +9,7 @@ const { fail } = require('../util');
 const deals = require('../deals');
 const di = require('../deal-import');
 const { getSetting, setSetting } = require('../settings');
+const fx = require('../fx');
 
 const RATE_CURRENCIES = ['PKR', 'INR', 'BDT'];
 
@@ -29,6 +30,7 @@ module.exports = function dealRoutes({ db }) {
     const b = req.body || {};
     if (b.target_cny !== undefined) throw fail('TARGET_FIXED', 'The pay-off line is fixed');
     const cur = (await getSetting(db, 'roi', {})) || {};
+    const before = (await getRoiSettings(db)).rates;
     const rates = { ...(cur.rates || {}) };
     const incoming = { ...(b.rates && typeof b.rates === 'object' ? b.rates : {}), ...(b.cny_rate !== undefined ? { PKR: b.cny_rate } : {}) };
     for (const [c, v] of Object.entries(incoming)) {
@@ -36,7 +38,11 @@ module.exports = function dealRoutes({ db }) {
       if (!RATE_CURRENCIES.includes(c) || !(n > 0 && n < 10000)) throw fail('BAD_RATE', `Bad rate for ${c}`);
       rates[c] = n;
     }
-    await setSetting(db, 'roi', { ...cur, rates });
+    await db.transaction(async (tx) => {
+      await setSetting(tx, 'roi', { ...cur, rates });
+      // A new rate applies from today on; earlier weeks keep theirs.
+      for (const [c, n] of Object.entries(rates)) if (before[c] !== n) await fx.recordRate(tx, c, n, { note: 'changed in settings' });
+    });
     return getRoiSettings(db);
   }));
 

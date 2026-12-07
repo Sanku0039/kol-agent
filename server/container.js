@@ -15,11 +15,11 @@ const work = require('./channel-work');
 const { saveContacts } = require('./outreach');
 const { startSendQueue } = require('./send-queue');
 const { startReplySync } = require('./reply-sync');
-const { startScheduler } = require('./agent');
+const { startScheduler, agentQuotaCap } = require('./agent');
 
 function buildDeps(config, overrides = {}) {
   const db = overrides.db || openDb(config.dbPath);
-  const quota = overrides.quota || createQuota({ db, dailyLimit: config.youtube.dailyQuota });
+  const quota = overrides.quota || createQuota({ db, dailyLimit: config.youtube.dailyQuota, cap: () => agentQuotaCap(db) });
   const secrets = overrides.secrets || createSecrets(config.mailboxKey);
   const deps = {
     config,
