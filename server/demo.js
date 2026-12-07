@@ -258,6 +258,8 @@ async function seed(deps, now = Date.now()) {
   }
   await agent.saveAgentSettings(db, { market: 'PK', keywords: null, max_new: 30 });
   await seedDeals(db, now, r);
+  // The weekly ROI analysis, frozen once so the API has a snapshot to show.
+  await require('./roi-snapshots').createSnapshot(db, { trigger: 'weekly', now: new Date(now) });
 }
 
 // ---- Start --------------------------------------------------------------------

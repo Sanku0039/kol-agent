@@ -7,6 +7,9 @@ const { handle } = require('./http');
 const { parseJson } = require('../util');
 const kolStats = require('../kol-stats');
 const { runRow } = require('../agent');
+const { roiFeedback } = require('../roi-analysis');
+const snapshots = require('../roi-snapshots');
+const { fail } = require('../util');
 
 module.exports = function analyticsRoutes({ db, llm, quota }) {
   const r = express.Router();
@@ -41,6 +44,20 @@ module.exports = function analyticsRoutes({ db, llm, quota }) {
         total_calls: total?.calls || 0,
       },
     };
+  }));
+
+  /**
+   * The ROI feedback analysis. Computed now by default; ?snapshot=latest or
+   * ?snapshot=<id> returns a frozen weekly snapshot as it was stored.
+   */
+  r.get('/roi-feedback', handle(async (req) => {
+    const list = await snapshots.listSnapshots(db);
+    if (req.query.snapshot) {
+      const snap = await snapshots.getSnapshot(db, String(req.query.snapshot));
+      if (!snap) throw fail('SNAPSHOT_NOT_FOUND', 'Snapshot not found', 404);
+      return { source: 'snapshot', snapshot: { id: snap.id, created_at: snap.created_at, trigger: snap.trigger, data_hash: snap.data_hash }, snapshots: list, ...snap.data };
+    }
+    return { source: 'live', snapshots: list, ...(await roiFeedback(db)) };
   }));
 
   return r;

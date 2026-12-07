@@ -14,10 +14,8 @@ const fx = require('../fx');
 const RATE_CURRENCIES = ['PKR', 'INR', 'BDT'];
 
 async function getRoiSettings(db) {
-  const r = (await getSetting(db, 'roi', {})) || {};
   // Units of each local currency per 1 CNY.
-  const rates = { ...di.DEFAULT_RATES };
-  for (const [c, v] of Object.entries(r.rates || {})) if (c in rates && Number(v) > 0) rates[c] = Number(v);
+  const rates = await fx.currentRates(db);
   return { rates, cny_rate: rates.PKR, target_cny: di.TARGET_CNY };
 }
 

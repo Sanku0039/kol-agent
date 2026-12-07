@@ -5,6 +5,7 @@
  */
 const { DEFAULT_RATES } = require('./deal-import');
 const { nowIso } = require('./util');
+const { getSetting } = require('./settings');
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -25,8 +26,41 @@ async function rateOn(db, currency, date) {
   return row ? row.rate : DEFAULT_RATES[currency] ?? null;
 }
 
+/** The rates in use now (what the ROI page converts with): settings over the defaults. */
+async function currentRates(db) {
+  const r = (await getSetting(db, 'roi', {})) || {};
+  const rates = { ...DEFAULT_RATES };
+  for (const [c, v] of Object.entries(r.rates || {})) if (c in rates && Number(v) > 0) rates[c] = Number(v);
+  return rates;
+}
+
+/**
+ * All rows, for converting many dates at once. With no row in force on
+ * that date, `fallback` (the rate in use), else the default.
+ */
+/** The row in force on `date`, or null when there is none. */
+function rateRowAt(rows, currency, date) {
+  const day = String(date || '').slice(0, 10);
+  let best = null;
+  for (const r of rows) {
+    if (r.currency !== currency || r.effective_date > day) continue;
+    if (!best || r.effective_date > best.effective_date || (r.effective_date === best.effective_date && r.id > best.id)) best = r;
+  }
+  return best;
+}
+
+function rateAt(rows, currency, date, fallback = null) {
+  const day = String(date || '').slice(0, 10);
+  let best = null;
+  for (const r of rows) {
+    if (r.currency !== currency || r.effective_date > day) continue;
+    if (!best || r.effective_date > best.effective_date || (r.effective_date === best.effective_date && r.id > best.id)) best = r;
+  }
+  return best ? best.rate : fallback ?? DEFAULT_RATES[currency] ?? null;
+}
+
 async function listRates(db) {
   return (await db.query('SELECT * FROM fx_rates ORDER BY currency, effective_date, id')).rows;
 }
 
-module.exports = { recordRate, rateOn, listRates };
+module.exports = { recordRate, rateOn, rateAt, rateRowAt, currentRates, listRates };

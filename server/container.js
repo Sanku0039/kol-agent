@@ -16,6 +16,7 @@ const { saveContacts } = require('./outreach');
 const { startSendQueue } = require('./send-queue');
 const { startReplySync } = require('./reply-sync');
 const { startScheduler, agentQuotaCap } = require('./agent');
+const { startSnapshotScheduler } = require('./roi-snapshots');
 
 function buildDeps(config, overrides = {}) {
   const db = overrides.db || openDb(config.dbPath);
@@ -38,7 +39,7 @@ function buildDeps(config, overrides = {}) {
   deps.enrich = (rows) => work.enrichChannels(deps, rows, { onEvidence: (row, ev) => saveContacts(db, row.id, ev) });
   deps.reviewChannels = (rows, opts) => work.reviewChannels(deps, rows, opts);
   deps.startBackground = () => {
-    const stops = [startSendQueue(deps), startReplySync(deps), startScheduler(deps)];
+    const stops = [startSendQueue(deps), startReplySync(deps), startScheduler(deps), startSnapshotScheduler(deps)];
     return () => stops.forEach(s => s());
   };
   deps.routes = buildRoutes(deps);
