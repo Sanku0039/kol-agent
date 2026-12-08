@@ -124,12 +124,17 @@ function youtubeFetch(pool) {
     const endpoint = u.pathname.split('/').pop();
     const p = Object.fromEntries(u.searchParams);
     if (endpoint === 'search') {
-      // Each keyword "finds" a stable slice of the region's channels.
+      // Each keyword "finds" a stable slice of the region's channels, over
+      // three pages (tokens p2, p3): each page starts further along.
       const list = pool.filter(c => !p.regionCode || c.country === p.regionCode);
-      const start = hashNum(p.q) % list.length;
+      const page = /^p[23]$/.test(p.pageToken || '') ? Number(p.pageToken.slice(1)) : 1;
+      const start = (hashNum(p.q) + (page - 1) * 7) % list.length;
       const n = Math.min(list.length, 18);
       const items = Array.from({ length: n }, (_, k) => list[(start + k * 3) % list.length]);
-      return json({ items: [...new Set(items)].map(c => ({ id: { kind: 'youtube#channel', channelId: c.id } })) });
+      return json({
+        items: [...new Set(items)].map(c => ({ id: { kind: 'youtube#channel', channelId: c.id } })),
+        ...(page < 3 ? { nextPageToken: `p${page + 1}` } : {}),
+      });
     }
     if (endpoint === 'channels') {
       const ids = String(p.id || '').split(',');
@@ -226,7 +231,7 @@ function llmFetch() {
     else if (system.includes('You are a translator')) out = translateAnswer(user);
     else if (system.includes('first outreach message')) out = draftAnswer(user);
     else if (system.includes('reply to a brand')) out = replyAnswer(user);
-    else if (system.includes('You manage YouTube search keywords')) out = keywordAgentAnswer(body.messages);
+    else if (system.includes('YouTube search keywords for an influencer-marketing agent')) out = keywordAgentAnswer(body.messages);
     else out = {};
     const text = JSON.stringify(out);
     const usage = { prompt_tokens: 700 + (user.length >> 1), completion_tokens: 60 + (text.length >> 2) };
@@ -265,10 +270,7 @@ function keywordAgentAnswer(messages) {
   const searches = results.filter(r => r.tool === 'search' && !r.out.refused).map(r => r.out);
   const known = new Set(rows.map(r => unescape(r.keyword).toLowerCase()));
   const act = (tool, args, reason) => ({ tool, args, reason });
-  if (turn === 0) {
-    const best = rows.find(r => r.list !== 'fixed' && !r.near_fixed);
-    if (best) return act('search', { keyword: unescape(best.keyword) }, `Best score outside the fixed list (UCB ${best.ucb ?? 'untested'}).`);
-  }
+  // The code has searched the keywords with history; the model proposes new ones.
   if (turn <= 1) {
     const idea = EXPLORE[market].find(k => !known.has(k.toLowerCase()) && !searches.some(s => unescape(s.keyword) === k));
     if (idea) return act('search', { keyword: idea }, 'Try one new phrasing creators use in titles.');

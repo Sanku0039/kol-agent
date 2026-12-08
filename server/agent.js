@@ -15,6 +15,10 @@
  *   draft    AI first email for every new channel with an email
  *   send     what got queued, or why it is waiting
  *
+ * Every search of a run goes through the keyword's result pages: it fetches
+ * the page its cursor points at (search-cursors.js), and the cursor moves on
+ * in the transaction that stores that page's hits.
+ *
  * Every step reuses what the Discovery and Outreach pages call one by one.
  */
 const kolAgent = require('./kol-agent');
@@ -27,6 +31,7 @@ const { fail, newId, nowIso, parseJson } = require('./util');
 const { marketOf } = require('./outreach-email');
 const kw = require('./keyword-changes');
 const kwAgent = require('./keyword-agent');
+const cursors = require('./search-cursors');
 const crypto = require('crypto');
 
 async function getAgentSettings(db) {
@@ -42,7 +47,7 @@ async function getAgentSettings(db) {
 async function saveAgentSettings(db, patch, { actor = 'human', reason = null, runId = null } = {}) {
   const cur = await getAgentSettings(db);
   const next = { ...cur, markets: JSON.parse(JSON.stringify(cur.markets)) };
-  for (const k of ['market', 'max_new', 'schedule_enabled', 'schedule_hour_utc', 'daily_quota_cap', 'run_quota_budget', 'keyword_agent_enabled']) {
+  for (const k of ['market', 'max_new', 'schedule_enabled', 'schedule_hour_utc', 'daily_quota_cap', 'run_quota_budget', 'keyword_agent_enabled', 'saturation_cooldown_days']) {
     if (patch[k] !== undefined && patch[k] !== null) next[k] = patch[k];
   }
   if (patch.markets && typeof patch.markets === 'object') {
@@ -159,9 +164,14 @@ function agentSteps(deps, settings, runId) {
 
   // Keyword agent off: every keyword of both lists, as one search.
   async function searchAll(searchId) {
-    const res = await searchChannels(youtube, { keywords: words, markets: [settings.market], minSubscribers: 1000, strictCountry: true });
-    const saved = await ch.upsertChannels(db, {
-      searchId, runId, channels: [...res.channels].sort(byFit), queue: true, armOf: (k) => armOf.get(k) || 'fixed',
+    const res = await searchChannels(youtube, { keywords: words, markets: [settings.market], minSubscribers: 1000, strictCountry: true, cursors: cursors.forSearch(db) });
+    // The hits and the cursors' moves: stored together or not at all.
+    const saved = await db.transaction(async (tx) => {
+      const r = await ch.upsertChannels(tx, {
+        searchId, runId, channels: [...res.channels].sort(byFit), queue: true, armOf: (k) => armOf.get(k) || 'fixed',
+      });
+      await cursors.advance(tx, res.pages, runId);
+      return r;
     });
     const picked = await pickForRun(db, { runId, market: settings.market, maxNew: settings.max_new, fresh: { all: saved.inserted } });
     return { found: res.channels.length, saved, picked, dropped: res.dropped_outside_market, errors: res.errors, stopped: res.stopped, keywords: words };
@@ -179,6 +189,7 @@ function agentSteps(deps, settings, runId) {
     const fixed = new Map();
     const searched = [];
     const errors = [];
+    const moves = [];
     let units = 0;
     let dropped = 0;
     let stop = null;
@@ -186,9 +197,10 @@ function agentSteps(deps, settings, runId) {
       if (units + kwAgent.LIMITS.search_estimate > ab.budget.fixed.units) { stop = 'arm_budget'; break; }
       if (!quota.canCall('search', 1).allowed) { stop = 'quota_exhausted'; break; }
       const before = runUsed();
-      const res = await searchChannels(youtube, { keywords: [k], markets: [settings.market], minSubscribers: 1000, strictCountry: true });
+      const res = await searchChannels(youtube, { keywords: [k], markets: [settings.market], minSubscribers: 1000, strictCountry: true, cursors: cursors.forSearch(db) });
       units += runUsed() - before;
       searched.push(k);
+      moves.push(...res.pages);
       dropped += res.dropped_outside_market;
       errors.push(...res.errors);
       for (const c of res.channels) {
@@ -222,8 +234,14 @@ function agentSteps(deps, settings, runId) {
     // Channels both arms found: which were known already, where the new ones
     // went by the coin flip, and how many of those wait in the queue.
     const knownBefore = new Set(sharedIds.filter(id => db.raw.prepare('SELECT 1 FROM channels WHERE youtube_id = ?').get(id)));
-    const savedAgent = await save('agent');
-    const savedFixed = await save('fixed');
+    // Both arms' hits and every searched keyword's cursor move: one
+    // transaction, so a page is never skipped because its hits were lost.
+    const { savedAgent, savedFixed } = await db.transaction(async (tx) => {
+      const a = await save('agent');
+      const f = await save('fixed');
+      await cursors.advance(tx, [...moves, ...(ab.agent.cursor_moves || [])], runId);
+      return { savedAgent: a, savedFixed: f };
+    });
     const picked = await pickForRun(db, {
       runId, market: settings.market, maxNew: ab.budget.fixed.max_new + ab.budget.agent.max_new,
       fresh: { fixed: savedFixed.inserted, agent: savedAgent.inserted },
@@ -258,6 +276,7 @@ function agentSteps(deps, settings, runId) {
       arms: {
         fixed: {
           keywords: searched, start: fixedList.length ? prior % fixedList.length : 0, units, budget: ab.budget.fixed.units, stop,
+          pages: Object.fromEntries(moves.map(m => [m.keyword, m.page])),
           channels: arms.fixed.length, new: savedFixed.inserted.length, processed: picked.processed_new.fixed, queued: picked.queued_now.fixed,
           max_new: ab.budget.fixed.max_new,
         },
@@ -284,11 +303,11 @@ function agentSteps(deps, settings, runId) {
         getSettings: () => getAgentSettings(db),
         saveSettings: (patch, opts) => saveAgentSettings(db, patch, opts),
       });
-      const { results, ...rest } = r;
+      const { results, cursor_moves, ...rest } = r;
       return {
         count: r.searched.length,
         detail: { enabled: true, budget, ...rest },
-        pass: { ab: { budget, agent: { searched: r.searched, results } } },
+        pass: { ab: { budget, agent: { searched: r.searched, results, cursor_moves } } },
       };
     },
 

@@ -72,7 +72,9 @@ function PlanDecisions({ decisions, t }) {
       <ol style={{ margin: '6px 0 0', paddingLeft: 18, display: 'grid', gap: 4 }}>
         {decisions.map(d => (
           <li key={d.i}>
+            {d.by === 'code' && <span className="badge badge-gray" style={{ marginRight: 6 }}>{t('agent.plan_by_code')}</span>}
             <code>{d.tool || '—'}</code>{argText(d.args) && <> <strong>{argText(d.args)}</strong></>}
+            {d.result?.page != null && <span style={{ color: 'var(--text-secondary)' }}> · {t('agent.plan_page', { page: d.result.page })}</span>}
             {d.result?.new != null && <span className="num"> · +{d.result.new} / {d.result.units}</span>}
             {d.reason && <span style={{ color: 'var(--text-secondary)' }}> — {d.reason}</span>}
             {d.refused && <span className="badge badge-orange" style={{ marginLeft: 6 }}>{t('agent.plan_refused', { why: t(`agent.refused_${d.refused}`, { fixed: d.conflict || '', pct: Math.round((d.overlap || 0) * 100), expected: d.expected || '' }) })}</span>}
@@ -80,6 +82,26 @@ function PlanDecisions({ decisions, t }) {
           </li>
         ))}
       </ol>
+    </details>
+  );
+}
+
+// What each page of each keyword brought (R0 per page), from the runs before
+// this one, and from which page on a keyword brings nothing.
+function KeywordPages({ rows, t }) {
+  if (!rows?.length) return null;
+  return (
+    <details style={{ marginTop: 6, fontSize: 12 }}>
+      <summary style={{ cursor: 'pointer', color: 'var(--text-secondary)' }}>{t('agent.plan_pages')}</summary>
+      <ul style={{ margin: '6px 0 0', paddingLeft: 18, display: 'grid', gap: 4 }}>
+        {rows.map(r => (
+          <li key={r.keyword}>
+            <strong>{r.keyword}</strong>
+            <span className="num"> · {r.pages.map(p => `p${p.page} ${p.r0}`).join(' · ')}</span>
+            {r.dry_from_page != null && <span className="badge badge-orange" style={{ marginLeft: 6 }}>{t('agent.plan_dry_from', { page: r.dry_from_page })}</span>}
+          </li>
+        ))}
+      </ul>
     </details>
   );
 }
@@ -106,7 +128,22 @@ function RunSteps({ run, t }) {
                   fixed: s.detail.saturated.fixed.map(x => x.keyword).join(', ') || '—',
                 })}</div>
               )}
+              {s.key === 'plan' && s.detail?.saturated?.back?.length > 0 && (
+                <div className="timeline-text">{t('agent.plan_saturated_back', { keywords: s.detail.saturated.back.map(x => x.keyword).join(', ') })}</div>
+              )}
+              {s.key === 'plan' && s.detail?.searched?.some(x => x.by) && (
+                <div className="timeline-text">{t('agent.plan_split', {
+                  history: s.detail.searched.filter(x => x.by === 'code').length,
+                  fresh: s.detail.searched.filter(x => x.by === 'model').length,
+                })}</div>
+              )}
+              {s.key === 'plan' && s.detail?.history_skipped?.length > 0 && (
+                <div className="timeline-text">{t('agent.plan_skipped', {
+                  list: s.detail.history_skipped.map(x => `${x.keyword} (${t(`agent.refused_${x.why === 'invalid' ? 'bad_char' : x.why}`, { fixed: x.fixed || '', pct: Math.round((x.overlap || 0) * 100) })})`).join('; '),
+                })}</div>
+              )}
               {s.key === 'plan' && <PlanDecisions decisions={s.detail?.decisions} t={t} />}
+              {s.key === 'plan' && <KeywordPages rows={s.detail?.keyword_pages} t={t} />}
             </div>
           </li>
         );

@@ -55,34 +55,51 @@ function channelRecord(item, { markets, foundBy }) {
  * @param {boolean} [p.strictCountry] drop channels whose country is set to
  *                                    something outside the markets (blank is kept:
  *                                    most creators never fill it in)
- * @returns {{channels, searched, dropped_outside_market, below_min, errors, stopped}}
+ * @param {object} [p.cursors]        agent runs (search-cursors.js forSearch): each
+ *                                    keyword fetches the page its cursor points at.
+ *                                    Without it (Discovery page): the first page
+ * @returns {{channels, searched, dropped_outside_market, below_min, errors, stopped, pages}}
  *          each channel has `hits`: [{ keyword, market }] in search order, the
- *          first being the keyword that found it
+ *          first being the keyword that found it. `pages`: with cursors, one
+ *          { keyword, market, page, next_token } per keyword whose page was
+ *          fetched and looked up in full: the cursor moves to apply when its
+ *          hits are stored (search-cursors.js advance)
  */
-async function searchChannels(youtube, { keywords, markets = [], minSubscribers = 1000, strictCountry = true }) {
+async function searchChannels(youtube, { keywords, markets = [], minSubscribers = 1000, strictCountry = true, cursors = null }) {
   const queries = splitKeywords(keywords);
   const regions = markets.length ? markets : [null];
   const byId = new Map();
-  const out = { channels: [], searched: 0, dropped_outside_market: 0, below_min: 0, errors: [], stopped: null };
+  const out = { channels: [], searched: 0, dropped_outside_market: 0, below_min: 0, errors: [], stopped: null, pages: [] };
   // Quota calls are booked under the keyword and market they were made for.
   const tagged = (t, fn) => (youtube.quota?.tagged ? youtube.quota.tagged(t, fn) : fn());
 
   // One keyword in one market. Every channel it returns that we keep gets
   // a hit, also when an earlier keyword found it first.
-  async function one(q, region) {
+  async function one(q, region, cursor) {
     const hit = { keyword: q, market: region || '' };
     let ids;
+    let next = null;
     try {
-      ids = await youtube.search({ q, regionCode: region || undefined, relevanceLanguage: region ? REGION_LANGUAGE[region] : undefined });
+      const p = { q, regionCode: region || undefined, relevanceLanguage: region ? REGION_LANGUAGE[region] : undefined };
+      if (cursor) {
+        const r = await youtube.searchPage({ ...p, pageToken: cursor.token || undefined });
+        ids = r.ids;
+        next = r.nextPageToken || null;
+      } else {
+        ids = await youtube.search(p);
+      }
       out.searched++;
     } catch (e) {
       if (e.code === 'QUOTA_EXHAUSTED') return 'quota';
+      // The stored token is no good: the next search starts from the first page.
+      if (e.code === 'INVALID_PAGE_TOKEN' && cursors) await cursors.reset(q, region);
       out.errors.push(`${q}: ${e.message}`);
       return null;
     }
+    const done = () => { if (cursor) out.pages.push({ keyword: q, market: region || '', page: cursor.page, next_token: next }); };
     for (const id of ids) if (byId.has(id)) byId.get(id).hits.push(hit);
     const fresh = ids.filter(id => !byId.has(id));
-    if (!fresh.length) return null;
+    if (!fresh.length) { done(); return null; }
     let items;
     try {
       items = await youtube.channels(fresh);
@@ -102,12 +119,15 @@ async function searchChannels(youtube, { keywords, markets = [], minSubscribers 
       rec.hits = [hit];
       byId.set(item.id, rec);
     }
+    done();
     return null;
   }
 
   for (const q of queries) {
     for (const region of regions) {
-      if ((await tagged({ keyword: q, market: region || null }, () => one(q, region))) === 'quota') {
+      const cursor = cursors ? await cursors.get(q, region) : null;
+      const t = { keyword: q, market: region || null, ...(cursor ? { page: cursor.page } : {}) };
+      if ((await tagged(t, () => one(q, region, cursor))) === 'quota') {
         out.stopped = 'quota';
         break;
       }

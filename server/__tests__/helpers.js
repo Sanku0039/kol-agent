@@ -60,16 +60,36 @@ async function startTestApp({ config, overrides } = {}) {
  * A YouTube client that serves canned channels. `channels` is a list of
  * { id, title, description, country, subs, views, videos, keyword, uploads }.
  */
-function fakeYouTube(channels, { quota } = {}) {
-  const calls = { search: 0, channels: 0, playlistItems: 0 };
+/**
+ * A YouTube client over a list of channels: a search returns those whose
+ * `keyword` is in the query. With `pageSize`, searchPage splits them into
+ * pages (tokens 't2', 't3', ...); `badTokens` are refused like an expired token.
+ */
+function fakeYouTube(channels, { quota, pageSize = 0, badTokens = [] } = {}) {
+  const calls = { search: 0, channels: 0, playlistItems: 0, pages: [] };
   const book = (ep) => { calls[ep]++; if (quota) quota.record(ep, 1); };
+  const matching = (q) => channels.filter(c => !c.keyword || q.includes(c.keyword)).map(c => c.id);
   return {
     calls,
     quota,
     isConfigured: () => true,
     async search({ q }) {
       book('search');
-      return channels.filter(c => !c.keyword || q.includes(c.keyword)).map(c => c.id);
+      return matching(q);
+    },
+    async searchPage({ q, pageToken }) {
+      book('search');
+      calls.pages.push([q, pageToken || null]);
+      if (pageToken && badTokens.includes(pageToken)) {
+        const e = new Error('YouTube search: The request specifies an invalid page token.');
+        e.code = 'INVALID_PAGE_TOKEN';
+        throw e;
+      }
+      const all = matching(q);
+      if (!pageSize) return { ids: all, nextPageToken: null };
+      const page = pageToken ? Number(pageToken.slice(1)) : 1;
+      const ids = all.slice((page - 1) * pageSize, page * pageSize);
+      return { ids, nextPageToken: page * pageSize < all.length ? `t${page + 1}` : null };
     },
     async channels(ids, parts = ['snippet', 'statistics']) {
       book('channels');

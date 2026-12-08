@@ -17,6 +17,10 @@
  * Cloud project when keys change. The daily check still counts every row of
  * the day, whatever the key: the stricter reading.
  *
+ * A search made from a stored page cursor also records its page (tag
+ * `page`, 1 = the first page), so what each page of a keyword brought can be
+ * told apart.
+ *
  * Costs: search.list 100, channels.list 1, playlistItems.list 1, videos.list 1.
  */
 const { AsyncLocalStorage } = require('async_hooks');
@@ -46,7 +50,7 @@ function createQuota({ db, dailyLimit = 10000, cap = () => null, now = () => new
   const byKeyOn = raw.prepare('SELECT key_id, SUM(units) AS units FROM quota_ledger WHERE day = ? GROUP BY key_id');
   const usedByRun = raw.prepare('SELECT COALESCE(SUM(units), 0) AS used FROM quota_ledger WHERE run_id = ?');
   const insert = raw.prepare(
-    'INSERT INTO quota_ledger (day, at, market, keyword, endpoint, units, run_id, key_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+    'INSERT INTO quota_ledger (day, at, market, keyword, endpoint, units, run_id, key_id, page) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
   );
 
   function limit() {
@@ -80,7 +84,7 @@ function createQuota({ db, dailyLimit = 10000, cap = () => null, now = () => new
     const cost = costOf(endpoint, count);
     const at = now();
     const t = tags.getStore() || {};
-    insert.run(pacificDay(at), at.toISOString(), t.market || null, t.keyword || null, endpoint, cost, t.runId || null, keyId);
+    insert.run(pacificDay(at), at.toISOString(), t.market || null, t.keyword || null, endpoint, cost, t.runId || null, keyId, t.page || null);
     return usedOn.get(pacificDay(at)).used;
   }
 

@@ -3,6 +3,7 @@
  * the daily quota before it goes out:
  *
  *   search        search.list (type=channel)          100 units
+ *                 (searchPage: one page of it, with the token for the next)
  *   channels      channels.list, up to 50 ids          1 unit
  *   playlistItems playlistItems.list (recent uploads)  1 unit
  *
@@ -37,17 +38,34 @@ function createYouTube({ apiKey, quota, fetchImpl = fetch }) {
     const data = await res.json().catch(() => ({}));
     if (!res.ok || data.error) {
       const msg = data.error?.message || `HTTP ${res.status}`;
-      throw ytError(res.status === 403 && /quota/i.test(msg) ? 'QUOTA_EXHAUSTED' : 'YOUTUBE_ERROR', `YouTube ${endpoint}: ${msg}`);
+      const reason = data.error?.errors?.[0]?.reason || '';
+      const code = res.status === 403 && /quota/i.test(msg) ? 'QUOTA_EXHAUSTED'
+        // A stored page token YouTube no longer takes (expired, or the results changed).
+        : params.pageToken && (res.status === 400 || /pagetoken/i.test(reason + msg)) ? 'INVALID_PAGE_TOKEN'
+          : 'YOUTUBE_ERROR';
+      throw ytError(code, `YouTube ${endpoint}: ${msg}`);
     }
     return data;
   }
 
-  /** Channel ids for a keyword, optionally biased to a region and language. */
-  async function search({ q, regionCode, relevanceLanguage, maxResults = 50 }) {
+  /**
+   * One page of channel results for a keyword, optionally biased to a region
+   * and language. `pageToken` continues an earlier search where it stopped.
+   * @returns {{ ids: string[], nextPageToken: string|null }}
+   */
+  async function searchPage({ q, regionCode, relevanceLanguage, maxResults = 50, pageToken }) {
     const data = await call('search', {
-      part: 'snippet', type: 'channel', q, regionCode, relevanceLanguage, maxResults: Math.min(50, maxResults),
+      part: 'snippet', type: 'channel', q, regionCode, relevanceLanguage, maxResults: Math.min(50, maxResults), pageToken,
     });
-    return (data.items || []).map(it => it.id?.channelId || it.snippet?.channelId).filter(Boolean);
+    return {
+      ids: (data.items || []).map(it => it.id?.channelId || it.snippet?.channelId).filter(Boolean),
+      nextPageToken: data.nextPageToken || null,
+    };
+  }
+
+  /** Channel ids of a keyword's first page. */
+  async function search(p) {
+    return (await searchPage(p)).ids;
   }
 
   /** Channel details for up to 50 ids per call. */
@@ -80,7 +98,7 @@ function createYouTube({ apiKey, quota, fetchImpl = fetch }) {
     return out;
   }
 
-  return { isConfigured, search, channels, playlistItems, videoChannels, quota };
+  return { isConfigured, search, searchPage, channels, playlistItems, videoChannels, quota };
 }
 
 module.exports = { createYouTube };

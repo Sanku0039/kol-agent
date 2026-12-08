@@ -257,9 +257,32 @@ function v3(raw) {
   addColumn(raw, 'quota_ledger', 'key_id TEXT');
 }
 
+/**
+ * Version 4: agent searches go through a keyword's result pages.
+ *
+ *   search_cursors     per (market, keyword): the page the next search of it
+ *                      fetches and YouTube's token for that page. Moved on in
+ *                      the same transaction that stores the page's hits
+ *   quota_ledger.page  the page a search fetched (1 = first); null for calls
+ *                      made before, which were all first pages
+ */
+function v4(raw) {
+  raw.exec(`CREATE TABLE IF NOT EXISTS search_cursors (
+    market TEXT NOT NULL,
+    keyword TEXT NOT NULL,          -- lower-cased, spaces collapsed
+    page INTEGER NOT NULL DEFAULT 1,
+    page_token TEXT,
+    run_id TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (market, keyword)
+  )`);
+  addColumn(raw, 'quota_ledger', 'page INTEGER');
+}
+
 const MIGRATIONS = [
   { version: 2, name: 'roi-feedback lineage and ledgers', up: v2 },
   { version: 3, name: 'channel queue and quota key', up: v3 },
+  { version: 4, name: 'search page cursors', up: v4 },
 ];
 const LATEST = MIGRATIONS[MIGRATIONS.length - 1].version;
 

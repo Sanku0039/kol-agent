@@ -54,6 +54,8 @@ const MAX_KEYWORDS = 20;
 // Whole-project YouTube units per Pacific day, and one run's share of it.
 const DEFAULT_DAILY_QUOTA_CAP = 8000;
 const DEFAULT_RUN_QUOTA_BUDGET = 1000;
+// A keyword retired as saturated is a candidate again after this many days.
+const DEFAULT_SATURATION_COOLDOWN_DAYS = 30;
 
 const intIn = (v, min, max, fallback) => {
   const n = parseInt(v, 10);
@@ -110,6 +112,7 @@ function cleanAgentSettings(raw = {}) {
     schedule_hour_utc: Math.max(0, Math.min(23, Number.isInteger(raw.schedule_hour_utc) ? raw.schedule_hour_utc : 4)),
     daily_quota_cap: dailyCap,
     run_quota_budget: intIn(raw.run_quota_budget, 100, dailyCap, Math.min(DEFAULT_RUN_QUOTA_BUDGET, dailyCap)),
+    saturation_cooldown_days: intIn(raw.saturation_cooldown_days, 1, 365, DEFAULT_SATURATION_COOLDOWN_DAYS),
   };
 }
 
@@ -206,6 +209,6 @@ function scheduleDue({ settings, lastScheduledAt, running, now = new Date() }) {
 }
 
 module.exports = {
-  STEPS, MARKETS, DEFAULT_KEYWORDS, MAX_KEYWORDS, DEFAULT_DAILY_QUOTA_CAP, DEFAULT_RUN_QUOTA_BUDGET,
+  STEPS, MARKETS, DEFAULT_KEYWORDS, MAX_KEYWORDS, DEFAULT_DAILY_QUOTA_CAP, DEFAULT_RUN_QUOTA_BUDGET, DEFAULT_SATURATION_COOLDOWN_DAYS,
   cleanAgentSettings, storedAgentSettings, runKeywords, estimateQuota, newStepLog, executeRun, scheduleDue,
 };

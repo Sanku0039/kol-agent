@@ -63,11 +63,13 @@ test('agent run: when the quota is used up the run stops cleanly with its own st
     t.deps.quota.record('search');
     // fakeYouTube books without checking; check first, like the real client.
     const yt = t.deps.youtube;
-    const search = yt.search;
-    yt.search = async (args) => {
-      if (!t.deps.quota.canCall('search').allowed) { const e = new Error('quota'); e.code = 'QUOTA_EXHAUSTED'; throw e; }
-      return search(args);
-    };
+    for (const name of ['search', 'searchPage']) {
+      const fn = yt[name];
+      yt[name] = async (args) => {
+        if (!t.deps.quota.canCall('search').allowed) { const e = new Error('quota'); e.code = 'QUOTA_EXHAUSTED'; throw e; }
+        return fn(args);
+      };
+    }
     const run = await agent.startRun(t.deps, 'manual', 'PK');
     await run.done;
     const r = agent.runRow(await t.deps.db.queryOne('SELECT * FROM agent_runs WHERE id = ?', [run.id]));

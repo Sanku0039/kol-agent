@@ -46,7 +46,7 @@ test('migration 2: a version-1 file is backed up and migrated without losing row
   const db = openDb(file);
   assert.equal(db.raw.pragma('user_version', { simple: true }), LATEST);
   assert.equal(db.migrated.from, 1);
-  assert.deepEqual(db.migrated.applied, ['2 roi-feedback lineage and ledgers', '3 channel queue and quota key']);
+  assert.deepEqual(db.migrated.applied, ['2 roi-feedback lineage and ledgers', '3 channel queue and quota key', '4 search page cursors']);
 
   // The backup is the file as it was.
   assert.ok(fs.existsSync(db.migrated.backup));
@@ -133,7 +133,7 @@ test('migration 3: a version-2 file gains the channel queue and the quota key, r
 
   const db = openDb(file);
   assert.equal(db.migrated.from, 2);
-  assert.deepEqual(db.migrated.applied, ['3 channel queue and quota key']);
+  assert.deepEqual(db.migrated.applied, ['3 channel queue and quota key', '4 search page cursors']);
   assert.ok(db.migrated.backup, 'backed up first');
   const c = db.raw.prepare('SELECT id, queued_at, processed_run_id FROM channels ORDER BY id').all().map(r => ({ ...r }));
   assert.deepEqual(c, [
@@ -144,6 +144,31 @@ test('migration 3: a version-2 file gains the channel queue and the quota key, r
   assert.equal(db.raw.prepare('SELECT COUNT(*) AS n FROM quota_ledger WHERE key_id IS NOT NULL').get().n, 0, 'old calls: key unknown');
   assert.deepEqual({ channels: db.raw.prepare('SELECT COUNT(*) AS n FROM channels').get().n, quota: db.raw.prepare('SELECT SUM(units) AS n FROM quota_ledger').get().n }, before);
   db.close();
+});
+
+test('migration 4: a version-3 file gains the page cursors and the ledger page, rows kept', () => {
+  const { file } = v1File();
+  const raw = new Database(file);
+  runMigrations(raw, { file, backup: false, migrations: MIGRATIONS.filter(m => m.version <= 3) });
+  assert.equal(raw.pragma('user_version', { simple: true }), 3);
+  const count = (r, t) => r.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get().n;
+  const before = Object.fromEntries(['channels', 'quota_ledger', 'search_hits', 'searches', 'keyword_changes'].map(t => [t, count(raw, t)]));
+  const units = raw.prepare('SELECT SUM(units) AS n FROM quota_ledger').get().n;
+  raw.close();
+
+  const db = openDb(file);
+  assert.equal(db.migrated.from, 3);
+  assert.deepEqual(db.migrated.applied, ['4 search page cursors']);
+  assert.ok(db.migrated.backup, 'backed up first');
+  assert.equal(count(db.raw, 'search_cursors'), 0, 'no cursor: every keyword starts at page 1');
+  assert.equal(db.raw.prepare('SELECT COUNT(*) AS n FROM quota_ledger WHERE page IS NOT NULL').get().n, 0, 'old calls: page unknown (all were first pages)');
+  assert.deepEqual(Object.fromEntries(Object.keys(before).map(t => [t, count(db.raw, t)])), before);
+  assert.equal(db.raw.prepare('SELECT SUM(units) AS n FROM quota_ledger').get().n, units);
+  db.close();
+  // Running it again changes nothing.
+  const again = openDb(file);
+  assert.deepEqual(again.migrated.applied, []);
+  again.close();
 });
 
 test('migrations: if the backup cannot be written, nothing is migrated and the database does not open', () => {
