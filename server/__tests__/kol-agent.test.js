@@ -72,6 +72,20 @@ test('scheduleDue: once per UTC day, after the hour, never while running', () =>
   assert.equal(a.scheduleDue({ settings: { ...settings, schedule_enabled: false }, lastScheduledAt: null, running: false, now }), false);
 });
 
+test('scheduleDue after missed days (asleep, server off): one catch-up run, not one per missed day', () => {
+  const settings = { schedule_enabled: true, schedule_hour_utc: 4 };
+  // Last run on Dec 1; the server comes back on Dec 5 at 09:00 UTC.
+  const back = new Date('2026-12-05T09:00:00Z');
+  assert.equal(a.scheduleDue({ settings, lastScheduledAt: '2026-12-01T04:05:00Z', running: false, now: back }), true, 'one run now');
+  // That run is today's: nothing more today, however many days were missed.
+  assert.equal(a.scheduleDue({ settings, lastScheduledAt: '2026-12-05T09:00:30Z', running: false, now: new Date('2026-12-05T09:10:00Z') }), false);
+  assert.equal(a.scheduleDue({ settings, lastScheduledAt: '2026-12-05T09:00:30Z', running: false, now: new Date('2026-12-05T23:50:00Z') }), false);
+  // Back before the hour: it waits for today's time, it does not run for yesterday.
+  assert.equal(a.scheduleDue({ settings, lastScheduledAt: '2026-12-01T04:05:00Z', running: false, now: new Date('2026-12-05T02:00:00Z') }), false);
+  // The next day: its own run, after the hour.
+  assert.equal(a.scheduleDue({ settings, lastScheduledAt: '2026-12-05T09:00:30Z', running: false, now: new Date('2026-12-06T04:00:00Z') }), true);
+});
+
 test('Bangladesh is a market with its own starter keywords', () => {
   const a = require('../kol-agent');
   const s = a.cleanAgentSettings({ market: 'BD' });

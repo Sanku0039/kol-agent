@@ -75,7 +75,7 @@ function PlanDecisions({ decisions, t }) {
             <code>{d.tool || '—'}</code>{argText(d.args) && <> <strong>{argText(d.args)}</strong></>}
             {d.result?.new != null && <span className="num"> · +{d.result.new} / {d.result.units}</span>}
             {d.reason && <span style={{ color: 'var(--text-secondary)' }}> — {d.reason}</span>}
-            {d.refused && <span className="badge badge-orange" style={{ marginLeft: 6 }}>{t('agent.plan_refused', { why: t(`agent.refused_${d.refused}`, { fixed: d.conflict || '', pct: Math.round((d.overlap || 0) * 100) }) })}</span>}
+            {d.refused && <span className="badge badge-orange" style={{ marginLeft: 6 }}>{t('agent.plan_refused', { why: t(`agent.refused_${d.refused}`, { fixed: d.conflict || '', pct: Math.round((d.overlap || 0) * 100), expected: d.expected || '' }) })}</span>}
             {d.auto_retired && <span className="badge badge-orange" style={{ marginLeft: 6 }}>{t('agent.plan_auto_retired', { fixed: d.conflict || '', pct: Math.round((d.overlap || 0) * 100) })}</span>}
           </li>
         ))}
@@ -100,6 +100,12 @@ function RunSteps({ run, t }) {
                 <span className={`badge ${STEP_BADGE[s.status] || 'badge-gray'}`}>{t(`agent.status_${s.status}`)}</span>
               </div>
               {text && <div className="timeline-text">{text}</div>}
+              {s.key === 'plan' && (s.detail?.saturated?.retired?.length > 0 || s.detail?.saturated?.fixed?.length > 0) && (
+                <div className="timeline-text">{t('agent.plan_saturated', {
+                  retired: s.detail.saturated.retired.map(x => x.keyword).join(', ') || '—',
+                  fixed: s.detail.saturated.fixed.map(x => x.keyword).join(', ') || '—',
+                })}</div>
+              )}
               {s.key === 'plan' && <PlanDecisions decisions={s.detail?.decisions} t={t} />}
             </div>
           </li>

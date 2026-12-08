@@ -53,17 +53,18 @@ test('keywords: length, words, URLs, characters, the market\'s script and duplic
   assert.equal(ok('Online Earning App', 'PK', { taken: ['online earning app'] }).reason, 'duplicate');
 });
 
-test('layer 1, by the words: market names, filler words, plurals and app spellings folded; the same words or a subset', () => {
+test('layer 1, by the words: market names, filler words, plurals and app spellings folded; only the same words', () => {
   const kol = require('../kol-agent');
   const near = (k, m) => kwa.nearFixed(k, kol.DEFAULT_KEYWORDS[m]);
   assert.deepEqual([...kwa.keywordTokens('Task APPS that pay, in Pakistan!')], ['task', 'app', 'pay']);
-  // The two the first real run added: subsets of "jazzcash easypaisa earning app".
-  assert.deepEqual(near('jazzcash earning app', 'PK'), { fixed: 'jazzcash easypaisa earning app', rule: 'subset', jaccard: 0.75 });
-  assert.equal(near('easypaisa earning app', 'PK').rule, 'subset');
-  assert.equal(near('online earning apps', 'PK').rule, 'same', 'plural and market name');
+  // Subsets of a fixed keyword pass now: the results decide (the replay
+  // found these two at 32% overlap, short of a duplicate).
+  assert.equal(near('jazzcash earning app', 'PK'), null);
+  assert.equal(near('easypaisa earning app', 'PK'), null);
+  assert.equal(near('online income', 'BD'), null);
+  assert.deepEqual(near('online earning apps', 'PK'), { fixed: 'online earning app pakistan', rule: 'same', jaccard: 1 }, 'plural and market name');
   assert.equal(near('paise kamane wala app', 'PK').rule, 'same', 'filler word');
   assert.equal(near('گھر بیٹھے پیسے کمائیں پاکستان', 'PK').rule, 'same', 'Urdu market name');
-  assert.equal(near('online income', 'BD').rule, 'subset');
   // "app" in the markets' scripts is app.
   assert.deepEqual(near('টাকা ইনকাম app', 'BD'), { fixed: 'টাকা ইনকাম অ্যাপ', rule: 'same', jaccard: 1 });
   assert.equal(near('पैसे कमाने वाला app', 'IN').rule, 'same');
@@ -85,21 +86,23 @@ test('near-copies are refused for search and add, with the fixed keyword they hi
   const s = await setup({
     channels: chans('jazzcash', 3),
     script: [
+      act('search', { keyword: 'online earning apps' }),
+      act('add_keyword', { keyword: 'Online earning app in Pakistan', reason: 'history' }),
       act('search', { keyword: 'jazzcash earning app' }),
-      act('add_keyword', { keyword: 'easypaisa earning apps', reason: 'history' }),
       act('finish'),
     ],
   });
   try {
     const r = await s.run(BIG);
     assert.deepEqual(r.decisions.slice(0, 2).map(d => [d.refused, d.conflict, d.rule]), [
-      ['near_fixed', 'jazzcash easypaisa earning app', 'subset'],
-      ['near_fixed', 'jazzcash easypaisa earning app', 'subset'],
+      ['near_fixed', 'online earning app pakistan', 'same'],
+      ['near_fixed', 'online earning app pakistan', 'same'],
     ]);
-    assert.equal(r.units, 0, 'nothing searched');
+    assert.equal(r.decisions[2].refused, undefined, 'a subset of a fixed keyword is searched');
+    assert.equal(r.units, 101);
     // The model is told back which fixed keyword it hit.
     const back = s.llm.calls[0].messages.find(m => m.content.startsWith('RESULT search'));
-    assert.match(back.content, /near_fixed.*jazzcash easypaisa earning app/);
+    assert.match(back.content, /near_fixed.*online earning app pakistan/);
   } finally { await s.t.close(); }
 });
 
@@ -192,10 +195,11 @@ test('retires: at most 3 per run, only from the agent list and only with evidenc
   const words = ['alpha kw', 'beta kw', 'gamma kw', 'delta kw'];
   const s = await setup({
     channels: ['alpha', 'beta', 'gamma', 'delta'].flatMap(k => chans(k, 3)),
-    settings: { markets: { PK: { agent: [...words, 'epsilon kw'] } } },
+    settings: { markets: { PK: { agent: [...words, 'zeta kw'] } } },
     script: [
-      ...words.map(k => act('search', { keyword: k })),
-      act('retire_keyword', { keyword: 'epsilon kw', reason: 'never brings anything' }),
+      // in ranking order: none searched before, so by name
+      ...[...words].sort().map(k => act('search', { keyword: k })),
+      act('retire_keyword', { keyword: 'zeta kw', reason: 'never brings anything' }),
       act('retire_keyword', { keyword: 'not a keyword', reason: 'weak' }),
       ...words.map(k => act('retire_keyword', { keyword: k, reason: 'weak' })),
     ],
@@ -204,7 +208,7 @@ test('retires: at most 3 per run, only from the agent list and only with evidenc
     const r = await s.run(BIG);
     assert.deepEqual(r.decisions.map(d => d.refused || null), [null, null, null, null, 'no_evidence', 'not_on_agent_list', null, null, null, 'retire_limit', null]);
     assert.ok(r.searched.every(x => x.explore === false), 'keywords on the agent list are not exploration');
-    assert.deepEqual((await agent.getAgentSettings(s.db)).markets.PK.agent, ['delta kw', 'epsilon kw']);
+    assert.deepEqual((await agent.getAgentSettings(s.db)).markets.PK.agent, ['delta kw', 'zeta kw']);
   } finally { await s.t.close(); }
 });
 
@@ -232,25 +236,84 @@ test('quota: new keywords get at most 25% of the arm; the arm\'s budget is the l
   } finally { await s.t.close(); }
 });
 
-test('quota: keywords with history first; once none is left, the rest of the arm is open to new keywords', async () => {
+test('explore floor: one search is kept for a new keyword whenever the arm can pay for one', async () => {
   const s = await setup({
-    channels: ['alpha', 'beta', 'gamma'].flatMap(k => chans(k, 3)),
-    settings: { markets: { PK: { agent: ['gamma kw'] } } },
+    channels: ['alpha', 'gamma', 'delta'].flatMap(k => chans(k, 3)),
+    settings: { markets: { PK: { agent: ['gamma kw', 'delta kw'] } } },
     script: [
-      act('search', { keyword: 'alpha new' }),
-      act('search', { keyword: 'beta new' }),
       act('search', { keyword: 'gamma kw' }),
-      act('search', { keyword: 'beta new' }),
-      act('search', { keyword: 'beta new' }),
+      act('search', { keyword: 'delta kw' }),
+      act('search', { keyword: 'gamma kw' }),
+      act('search', { keyword: 'alpha new' }),
+      act('finish'),
     ],
   });
   try {
-    const r = await s.run({ units: 400, explore_units: 120, max_new: 10 });
-    assert.deepEqual(r.decisions.map(d => d.refused || null), [null, 'explore_budget', null, null, 'already_searched', null]);
-    const refusal = s.llm.calls[0].messages.find(m => m.content.startsWith('RESULT search') && m.content.includes('explore_budget'));
-    assert.match(refusal.content, /history_first.*gamma kw/, 'the model is told which keyword to search first');
-    assert.equal(r.explore_units, 202, 'the second new keyword went through once gamma kw was searched');
-    assert.match(s.llm.calls[0].messages[0].content, /Keywords with history come first \(\["gamma kw"\]\)/);
+    // 250 units: two searches; the second is kept for a new keyword.
+    const r = await s.run({ units: 250, explore_units: 30, max_new: 10 });
+    assert.deepEqual(r.decisions.map(d => d.refused || null), ['ranking_order', null, 'explore_reserved', null, null]);
+    assert.equal(r.decisions[0].result, null);
+    const back = s.llm.calls[0].messages.find(m => m.content.includes('ranking_order'));
+    assert.match(back.content, /"expected":"delta kw"/, 'the model is told which keyword is next');
+    assert.equal(r.explore_units, 101, 'a new keyword gets one search even when 25% of the arm is less');
+    assert.match(s.llm.calls[0].messages[0].content, /One search \(101 units\) is kept for a new keyword/);
+  } finally { await s.t.close(); }
+});
+
+test('recent R0 and saturation: last 3 searches weighted 3/2/1; two zero searches in a row = saturated', () => {
+  const ev = (r0, pending = false) => ({ r0: pending ? null : r0, pending, at: 'x', run_id: 'r' });
+  assert.deepEqual(kwa.recentR0([ev(1), ev(0), ev(0), ev(5)]), { r0: 0.5, n: 3 }, '(3·1 + 2·0 + 1·0) / 6; the 4th is out');
+  assert.deepEqual(kwa.recentR0([ev(null, true), ev(0.6)]), { r0: 0.6, n: 1 }, 'pending searches are skipped');
+  assert.deepEqual(kwa.recentR0([]), { r0: null, n: 0 });
+  assert.ok(kwa.saturation([ev(0), ev(0), ev(2)]));
+  assert.equal(kwa.saturation([ev(0), ev(0.1)]), null);
+  assert.equal(kwa.saturation([ev(0)]), null, 'one search is not enough');
+  assert.equal(kwa.saturation([ev(null, true), ev(0), ev(0)]), null, 'a search still in the queue: not known yet');
+  const at = (d) => ({ ...ev(0), at: d });
+  assert.equal(kwa.saturation([at('2026-12-05'), at('2026-12-04')], '2026-12-04T12:00'), null, 'only searches after the last list change count');
+});
+
+test('saturation: retired before the first turn, logged and undoable; fixed keywords only marked; ranking puts untried keywords first', async () => {
+  const s = await setup({
+    channels: chans('tried', 3),
+    settings: { markets: { PK: { agent: ['stale kw', 'tried kw', 'untried kw'] } } },
+    script: [
+      act('search', { keyword: 'stale kw' }),
+      act('search', { keyword: 'tried kw' }),
+      act('finish'),
+    ],
+  });
+  try {
+    // Two earlier runs searched these and found nothing; "tried kw" once.
+    const book = (run, keyword, at) => {
+      s.db.raw.prepare("INSERT INTO quota_ledger (day, at, market, keyword, endpoint, units, run_id) VALUES ('2026-12-01', ?, 'PK', ?, 'search', 100, ?)").run(at, keyword, run);
+      s.db.raw.prepare("INSERT INTO quota_ledger (day, at, market, keyword, endpoint, units, run_id) VALUES ('2026-12-01', ?, 'PK', ?, 'channels', 1, ?)").run(at, keyword, run);
+    };
+    // The list was set an hour ago; the searches came after it.
+    const ago = (min) => new Date(Date.now() - min * 60000).toISOString();
+    await s.db.exec('UPDATE keyword_changes SET created_at = ?', [ago(60)]);
+    for (const [run, at] of [['old1', ago(30)], ['old2', ago(20)]]) {
+      book(run, 'stale kw', at);
+      book(run, 'online earning app pakistan', at);
+    }
+    book('old2', 'tried kw', ago(20));
+    const r = await s.run(BIG);
+    assert.deepEqual(r.saturated.retired.map(x => [x.keyword, x.from]), [['stale kw', 'agent_list']]);
+    assert.deepEqual(r.saturated.fixed.map(x => x.keyword), ['online earning app pakistan']);
+    assert.deepEqual((await agent.getAgentSettings(s.db)).markets.PK.fixed.includes('online earning app pakistan'), true, 'fixed stays');
+    const change = await s.db.queryOne("SELECT id, action, actor, reason FROM keyword_changes WHERE keyword = 'stale kw' ORDER BY id DESC");
+    assert.equal(change.action, 'retire');
+    assert.match(change.reason, /^auto: saturated, R0 = 0 in its last 2 searches \(runs old2, old1\)/);
+    assert.equal(r.decisions[0].refused, 'saturated', 'not searched again');
+    // untried kw comes before tried kw (UCB tries each once).
+    assert.deepEqual([r.decisions[1].refused, r.decisions[1].result], ['ranking_order', null]);
+    assert.match(s.llm.calls[0].messages[0].content, /Retired before this run as saturated[^\n]*stale kw/);
+
+    // Undone by a person: the count starts again, so the next run keeps it.
+    await agent.rollbackKeywordChange(s.db, change.id);
+    const r2 = await s.run(BIG);
+    assert.deepEqual(r2.saturated.retired, []);
+    assert.ok((await agent.getAgentSettings(s.db)).markets.PK.agent.includes('stale kw'));
   } finally { await s.t.close(); }
 });
 
@@ -330,7 +393,7 @@ test('early stop: three searches in a row with few new channels end the loop', a
   const s = await setup({
     channels: [],
     settings: { markets: { PK: { agent: ['omega one', 'omega two', 'omega three', 'omega four'] } } },
-    script: ['omega one', 'omega two', 'omega three', 'omega four'].map(k => act('search', { keyword: k })),
+    script: ['omega four', 'omega one', 'omega three', 'omega two'].map(k => act('search', { keyword: k })),
   });
   try {
     const r = await s.run(BIG);
