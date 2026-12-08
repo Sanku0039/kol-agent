@@ -11,6 +11,12 @@
  *
  * Pure helpers (buildMessages / parseReview) are exported for tests; the
  * network call is injected (`complete`) so tests never hit a provider.
+ *
+ * A prompt is { version, system, builder }: the system text is data (a new
+ * version comes as a scoring proposal, scoring-proposals.js); the builder,
+ * which turns a channel into the user message, is code and picked by name
+ * from BUILDERS. offerwall-fit-v3 is built in; later versions are read from
+ * the proposal that brought them.
  */
 
 const PROMPT_VERSION = 'offerwall-fit-v3'; // v3: Bangladesh is a target market
@@ -37,24 +43,47 @@ function trim(s, n) {
   return t.length > n ? t.slice(0, n) + '…' : t;
 }
 
-/**
- * @param {object} c  discovery_results row (+ recent_titles array)
- */
-function buildMessages(c) {
-  const titles = (c.recent_titles || []).slice(0, 8).map((t, i) => `${i + 1}. ${trim(t, 120)}`).join('\n') || '(none fetched)';
+/** < > & as entities, so text copied from YouTube cannot open or close a tag. */
+const escapeText = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+/** The user message for a channel; `esc` is applied to every field that comes from YouTube. */
+function channelMessage(c, esc) {
+  const titles = (c.recent_titles || []).slice(0, 8).map((t, i) => `${i + 1}. ${esc(trim(t, 120))}`).join('\n') || '(none fetched)';
   const ruleReasons = Array.isArray(c.fit_reasons) ? c.fit_reasons.join('; ') : '';
-  const user = `<channel>
-name: ${trim(c.channel_name, 120)}
-url: ${c.channel_url}
-registered_country: ${c.country || 'not set'}
+  return `<channel>
+name: ${esc(trim(c.channel_name, 120))}
+url: ${esc(c.channel_url)}
+registered_country: ${esc(c.country || 'not set')}
 subscribers: ${c.subscribers || 0}
 lifetime_avg_views_per_video: ${c.avg_views ?? 'unknown'}
-description: ${trim(c.description, 600) || '(empty)'}
+description: ${esc(trim(c.description, 600)) || '(empty)'}
 recent_video_titles:
 ${titles}
 </channel>
-<rule_based_prescore>${Math.round(c.relevance_score || 0)}/100 — ${ruleReasons || 'n/a'}</rule_based_prescore>`;
-  return { system: SYSTEM, messages: [{ role: 'user', content: user }] };
+<rule_based_prescore>${Math.round(c.relevance_score || 0)}/100 — ${esc(ruleReasons) || 'n/a'}</rule_based_prescore>`;
+}
+
+/**
+ * How a channel becomes the user message, by name:
+ *   plain-v3    the text as YouTube gave it (offerwall-fit-v3)
+ *   escaped-v4  < > & in every YouTube field escaped (proposal v4)
+ */
+const BUILDERS = {
+  'plain-v3': (c) => channelMessage(c, (x) => String(x ?? '')),
+  'escaped-v4': (c) => channelMessage(c, escapeText),
+};
+
+/** The built-in prompt; later ones come from scoring proposals. */
+const BUILTIN = { version: PROMPT_VERSION, system: null, builder: 'plain-v3' };
+
+/**
+ * @param {object} c       discovery_results row (+ recent_titles array)
+ * @param {object} prompt  { system, builder } (default: offerwall-fit-v3)
+ */
+function buildMessages(c, prompt = BUILTIN) {
+  const build = BUILDERS[prompt.builder];
+  if (!build) throw new Error(`Unknown prompt builder: ${prompt.builder}`);
+  return { system: prompt.system || SYSTEM, messages: [{ role: 'user', content: build(c) }] };
 }
 
 
@@ -84,10 +113,12 @@ function parseReview(text) {
 
 /**
  * @param {object} candidate  discovery_results row with recent_titles
- * @param {{ complete: Function }} deps  llm module (or a fake in tests)
+ * @param {{ complete: Function, prompt? }} deps  llm module (or a fake in tests);
+ *        prompt { version, system, builder }, default offerwall-fit-v3
  */
-async function reviewCandidate(candidate, { complete }) {
-  const { system, messages } = buildMessages(candidate);
+async function reviewCandidate(candidate, { complete, prompt = BUILTIN }) {
+  const version = prompt.version || PROMPT_VERSION;
+  const { system, messages } = buildMessages(candidate, prompt);
   // Exactly what goes to the model, kept with the score (score_history).
   const input = { system, messages, maxTokens: 500, temperature: 0 };
   let res;
@@ -95,14 +126,14 @@ async function reviewCandidate(candidate, { complete }) {
     res = await complete(input);
   } catch (e) {
     e.input = input;
-    e.prompt_version = PROMPT_VERSION;
+    e.prompt_version = version;
     throw e;
   }
   let review;
   try {
     review = parseReview(res.text);
   } catch (e) {
-    Object.assign(e, { input, raw: res.text, model: res.model || null, prompt_version: PROMPT_VERSION });
+    Object.assign(e, { input, raw: res.text, model: res.model || null, prompt_version: version });
     throw e;
   }
   return {
@@ -110,7 +141,7 @@ async function reviewCandidate(candidate, { complete }) {
     model: res.model || null,
     input_tokens: res.usage?.inputTokens || 0,
     output_tokens: res.usage?.outputTokens || 0,
-    prompt_version: PROMPT_VERSION,
+    prompt_version: version,
     input,
     raw: res.text,
   };
@@ -131,4 +162,4 @@ async function mapLimit(items, limit, fn) {
   return out;
 }
 
-module.exports = { PROMPT_VERSION, SYSTEM, buildMessages, parseReview, reviewCandidate, mapLimit };
+module.exports = { PROMPT_VERSION, SYSTEM, BUILDERS, BUILTIN, escapeText, buildMessages, parseReview, reviewCandidate, mapLimit };

@@ -9,6 +9,7 @@ const { inList } = require('./db');
 const { fetchChannelEvidence } = require('./youtube-discovery');
 const llmFitReview = require('./llm-fit-review');
 const evidenceTranslate = require('./evidence-translate');
+const scoring = require('./scoring-proposals');
 
 const CONCURRENCY = 4;
 
@@ -50,22 +51,22 @@ async function markScoring(db, ids) {
  * Append one scoring to score_history: the full model input, its hash, the
  * raw output. `scores` keeps only the latest; this keeps every one.
  */
-async function appendHistory(db, channelId, { status, score = null, model = null, promptVersion = null, input = null, raw = null, error = null, inputTokens = 0, outputTokens = 0, arm = null, at }) {
+async function appendHistory(db, channelId, { status, score = null, model = null, promptVersion = null, input = null, raw = null, error = null, inputTokens = 0, outputTokens = 0, arm = null, experimentId = null, at }) {
   const inputJson = input ? JSON.stringify(input) : null;
   await db.exec(
-    `INSERT INTO score_history (channel_id, prompt_version, model, status, score, arm, input, input_hash, output, error,
-       input_tokens, output_tokens, scored_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [channelId, promptVersion, model, status, score, arm, inputJson,
+    `INSERT INTO score_history (channel_id, prompt_version, model, status, score, arm, experiment_id, input, input_hash, output, error,
+       input_tokens, output_tokens, scored_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [channelId, promptVersion, model, status, score, arm, experimentId, inputJson,
       inputJson ? crypto.createHash('sha256').update(inputJson).digest('hex') : null,
       raw, error ? String(error).slice(0, 500) : null, inputTokens || 0, outputTokens || 0, at]
   );
 }
 
-async function saveScore(db, channelId, r) {
+async function saveScore(db, channelId, r, { arm = null, experimentId = null } = {}) {
   const at = nowIso();
   await appendHistory(db, channelId, {
     status: 'done', score: r.score, model: r.model, promptVersion: r.prompt_version, input: r.input, raw: r.raw,
-    inputTokens: r.input_tokens, outputTokens: r.output_tokens, at,
+    inputTokens: r.input_tokens, outputTokens: r.output_tokens, arm, experimentId, at,
   });
   await db.exec(
     `INSERT INTO scores (channel_id, status, score, verdict, reasons, risks, pitch, language, model, prompt_version,
@@ -80,11 +81,11 @@ async function saveScore(db, channelId, r) {
   );
 }
 
-async function saveScoreError(db, channelId, e) {
+async function saveScoreError(db, channelId, e, { arm = null, experimentId = null } = {}) {
   const message = e?.message || String(e);
   const at = nowIso();
   await appendHistory(db, channelId, {
-    status: 'error', model: e?.model || null, promptVersion: e?.prompt_version || null, input: e?.input || null, raw: e?.raw || null, error: message, at,
+    status: 'error', model: e?.model || null, promptVersion: e?.prompt_version || null, input: e?.input || null, raw: e?.raw || null, error: message, arm, experimentId, at,
   });
   await db.exec(
     `INSERT INTO scores (channel_id, status, error, scored_at) VALUES (?, 'error', ?, ?)
@@ -95,25 +96,30 @@ async function saveScoreError(db, channelId, e) {
 
 /**
  * LLM review of each channel. Uses evidence already fetched in this run,
- * else fetches it. @returns {{ reviewed, errors, input_tokens, output_tokens, model }}
+ * else fetches it. Each channel is scored with the prompt in force, or,
+ * while a scoring experiment runs, with its arm's (scoring-proposals.js).
+ * @returns {{ reviewed, errors, input_tokens, output_tokens, model, arms }}
  */
 async function reviewChannels(deps, rows, { evidence = null } = {}) {
   const { db, llm } = deps;
   await markScoring(db, rows.map(r => r.id));
   const ev = evidence || (await (deps.enrich ? deps.enrich(rows) : enrichChannels(deps, rows))).evidence;
-  const out = { reviewed: 0, errors: 0, input_tokens: 0, output_tokens: 0, model: null };
+  const out = { reviewed: 0, errors: 0, input_tokens: 0, output_tokens: 0, model: null, arms: {} };
+  const state = await scoring.getState(db);
   await llmFitReview.mapLimit(rows, CONCURRENCY, async (row) => {
     const recent = ev[row.id]?.titles || row.recent_titles || [];
+    const { prompt, arm, experiment_id: experimentId } = await scoring.promptForChannel(db, row.id, state);
+    if (arm) out.arms[arm] = (out.arms[arm] || 0) + 1;
     try {
-      const r = await llmFitReview.reviewCandidate({ ...row, recent_titles: recent }, { complete: completeFor(llm, 'score') });
-      await saveScore(db, row.id, r);
+      const r = await llmFitReview.reviewCandidate({ ...row, recent_titles: recent }, { complete: completeFor(llm, 'score'), prompt });
+      await saveScore(db, row.id, r, { arm, experimentId });
       out.reviewed++;
       out.input_tokens += r.input_tokens || 0;
       out.output_tokens += r.output_tokens || 0;
       out.model = r.model || out.model;
     } catch (e) {
       out.errors++;
-      await saveScoreError(db, row.id, e);
+      await saveScoreError(db, row.id, e, { arm, experimentId });
     }
   });
   return out;

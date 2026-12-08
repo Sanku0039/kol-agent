@@ -267,6 +267,11 @@ async function seed(deps, now = Date.now()) {
   await seedDeals(db, now, r);
   // The weekly ROI analysis, frozen once so the API has a snapshot to show.
   await require('./roi-snapshots').createSnapshot(db, { trigger: 'weekly', now: new Date(now) });
+  // The first scoring proposal (escape untrusted input), backtested on the
+  // demo's stored text: it waits on the Scoring page for a person to approve.
+  const sp = require('./scoring-proposals');
+  const v4 = await sp.createProposal(db, sp.v4Proposal(), { author: 'human' });
+  await sp.runBacktest(deps, v4.id, { now: new Date(now) });
 }
 
 // ---- Start --------------------------------------------------------------------

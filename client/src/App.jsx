@@ -15,6 +15,7 @@ const OutreachPage = lazy(() => import('./pages/OutreachPage'));
 const CreatorsPage = lazy(() => import('./pages/CreatorsPage'));
 const RoiPage = lazy(() => import('./pages/RoiPage'));
 const AnalyticsPage = lazy(() => import('./pages/AnalyticsPage'));
+const ScoringPage = lazy(() => import('./pages/ScoringPage'));
 const SettingsPage = lazy(() => import('./pages/SettingsPage'));
 
 // 24px stroke icons, one per page.
@@ -25,6 +26,7 @@ const ICONS = {
   creators: 'M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8Zm-6 9a6 6 0 0 1 12 0M17 11a3 3 0 1 0 0-6m2 15a5 5 0 0 0-3-4.6',
   roi: 'M4 19h16M7 16V9m5 7V5m5 11v-4',
   analytics: 'M4 18l5-6 4 3 7-9M4 4v16h16',
+  scoring: 'M9 11l3 3 8-8M20 12v7a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h11',
   settings: 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm7.4-3a7.4 7.4 0 0 0-.1-1.2l2-1.6-2-3.4-2.4 1a7.5 7.5 0 0 0-2-1.2L14.5 3h-5l-.4 2.6a7.5 7.5 0 0 0-2 1.2l-2.4-1-2 3.4 2 1.6a7.4 7.4 0 0 0 0 2.4l-2 1.6 2 3.4 2.4-1a7.5 7.5 0 0 0 2 1.2l.4 2.6h5l.4-2.6a7.5 7.5 0 0 0 2-1.2l2.4 1 2-3.4-2-1.6c.1-.4.1-.8.1-1.2Z',
 };
 
@@ -51,6 +53,7 @@ const NAV = [
     items: [
       { to: '/roi', icon: 'roi', label: 'nav.roi' },
       { to: '/analytics', icon: 'analytics', label: 'nav.analytics' },
+      { to: '/scoring', icon: 'scoring', label: 'nav.scoring' },
     ],
   },
 ];
@@ -133,6 +136,7 @@ function Layout({ user, demo, onLogout }) {
                 <Route path="/creators" element={<CreatorsPage />} />
                 <Route path="/roi" element={<RoiPage />} />
                 <Route path="/analytics" element={<AnalyticsPage />} />
+                <Route path="/scoring" element={<ScoringPage />} />
                 <Route path="/settings" element={<SettingsPage />} />
                 <Route path="*" element={<Navigate to="/agent" replace />} />
               </Routes>

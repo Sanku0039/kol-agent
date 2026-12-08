@@ -221,6 +221,17 @@ function replyAnswer(user) {
   return { intent, summary_zh: intent === 'willing' ? '愿意合作，让我们加 WhatsApp 细聊' : intent === 'question' ? '想先了解细节' : '暂时不合作' };
 }
 
+// The scoring-proposal author: one added line of guidance, the rest of the prompt as it was.
+function proposerAnswer(user) {
+  const base = /<prompt>\n([\s\S]*)\n<\/prompt>/.exec(user)?.[1] || '';
+  const add = '7. Recent titles with live withdrawal proofs are a strong sign of an audience that installs earning apps.';
+  return {
+    title: 'Weigh withdrawal proofs higher',
+    rationale: 'In the analysis half, P1 channels that show withdrawal proofs replied more often (demo).',
+    system_prompt: base.replace('\n\nScore bands', `\n${add}\n\nScore bands`),
+  };
+}
+
 function llmFetch() {
   return async (url, init) => {
     const body = JSON.parse(init.body);
@@ -232,6 +243,7 @@ function llmFetch() {
     else if (system.includes('first outreach message')) out = draftAnswer(user);
     else if (system.includes('reply to a brand')) out = replyAnswer(user);
     else if (system.includes('YouTube search keywords for an influencer-marketing agent')) out = keywordAgentAnswer(body.messages);
+    else if (system.includes('You propose a new version of the scoring prompt')) out = proposerAnswer(user);
     else out = {};
     const text = JSON.stringify(out);
     const usage = { prompt_tokens: 700 + (user.length >> 1), completion_tokens: 60 + (text.length >> 2) };

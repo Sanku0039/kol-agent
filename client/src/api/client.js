@@ -104,4 +104,10 @@ export const api = {
 
   // Analytics
   getAnalytics: (days) => request(`/analytics${qs({ days })}`),
+
+  // Scoring proposals
+  getScoring: () => request('/scoring'),
+  getScoringProposal: (id) => request(`/scoring/proposals/${encodeURIComponent(id)}`),
+  createScoringProposal: (body) => request('/scoring/proposals', { method: 'POST', body }),
+  scoringAction: (id, action, body) => request(`/scoring/proposals/${encodeURIComponent(id)}/${action}`, { method: 'POST', body }),
 };

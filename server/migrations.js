@@ -279,10 +279,58 @@ function v4(raw) {
   addColumn(raw, 'quota_ledger', 'page INTEGER');
 }
 
+/**
+ * Version 5: scoring proposals (scoring-proposals.js).
+ *
+ *   scoring_proposals         a new scoring prompt: its text, the builder it
+ *                             uses, why, its backtest, and where it is in
+ *                             draft → backtested → approved | rejected →
+ *                             active → rolled_back
+ *   scoring_proposal_events   every change of state: from, to, who, when, note
+ *   score_history.experiment_id  the experiment a scoring belonged to (its arm
+ *                             is score_history.arm: control | treatment)
+ */
+function v5(raw) {
+  raw.exec(`CREATE TABLE IF NOT EXISTS scoring_proposals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    version TEXT NOT NULL UNIQUE,
+    base_version TEXT NOT NULL,
+    title TEXT NOT NULL,
+    rationale TEXT,
+    system_prompt TEXT NOT NULL,
+    builder TEXT NOT NULL,
+    author TEXT NOT NULL,           -- agent | human
+    model TEXT,
+    calibration TEXT,               -- JSON: what the author read (analysis half only)
+    status TEXT NOT NULL DEFAULT 'draft',
+    backtest TEXT,                  -- JSON report
+    backtested_at TEXT,
+    control_share REAL,
+    experiment_id TEXT,
+    decided_by TEXT,
+    decided_at TEXT,
+    activated_at TEXT,
+    rolled_back_at TEXT,
+    created_at TEXT NOT NULL
+  )`);
+  raw.exec(`CREATE TABLE IF NOT EXISTS scoring_proposal_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    proposal_id INTEGER NOT NULL,
+    from_status TEXT,
+    to_status TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    note TEXT,
+    created_at TEXT NOT NULL
+  )`);
+  raw.exec('CREATE INDEX IF NOT EXISTS idx_scoring_events_proposal ON scoring_proposal_events(proposal_id)');
+  addColumn(raw, 'score_history', 'experiment_id TEXT');
+}
+
 const MIGRATIONS = [
   { version: 2, name: 'roi-feedback lineage and ledgers', up: v2 },
   { version: 3, name: 'channel queue and quota key', up: v3 },
   { version: 4, name: 'search page cursors', up: v4 },
+  { version: 5, name: 'scoring proposals', up: v5 },
 ];
 const LATEST = MIGRATIONS[MIGRATIONS.length - 1].version;
 
