@@ -64,6 +64,9 @@ const LIMITS = Object.freeze({
   seed: 20261208,
   reply_days: 7,
   concurrency: 4,
+  // A backtest with more failed scoring calls than this, on either side, is
+  // incomplete: it is kept for reading, but cannot be approved.
+  max_error_share: 0.05,
 });
 
 // Passages every prompt keeps word for word: the bands the verdict and the
@@ -235,6 +238,13 @@ async function createProposal(db, f, { author = 'human' } = {}) {
   });
 }
 
+/** A backtest whose scoring calls mostly went through, on both sides. */
+function backtestComplete(b) {
+  if (!b || !b.population) return false;
+  const n = b.population.scored_inputs || 0;
+  return ['candidate', 'current'].every(k => (b.errors?.[k] || 0) <= LIMITS.max_error_share * n);
+}
+
 /**
  * Approve: a person puts a backtested proposal live, with a control group
  * on the version it replaces. One experiment at a time; the proposal must
@@ -247,6 +257,7 @@ async function approve(db, id, { actor, note = null, control_share = LIMITS.cont
     if (!p) throw fail('PROPOSAL_NOT_FOUND', 'Scoring proposal not found', 404);
     if (actor !== 'human') throw fail('HUMAN_ONLY', 'Only a person can approve a proposal', 403);
     if (p.status !== 'backtested') throw fail('BAD_TRANSITION', `A ${p.status} proposal cannot be approved`, 409);
+    if (!backtestComplete(p.backtest)) throw fail('BACKTEST_INCOMPLETE', 'Its backtest is incomplete (too many failed scoring calls): run it again first', 409);
     const state = await getState(tx);
     if (state.experiment) throw fail('EXPERIMENT_RUNNING', `${state.experiment.treatment} is live with a control group: roll it back first`, 409);
     if (p.base_version !== state.version) throw fail('BASE_CHANGED', `It was written against ${p.base_version}; ${state.version} is in force now`, 409);
@@ -554,6 +565,7 @@ async function runBacktest(deps, id, { splitAt = null, maxUsd = null, now = new 
     },
     stored_versions: Object.entries([...stored.values()].reduce((a, r) => ({ ...a, [r.prompt_version || 'none']: (a[r.prompt_version || 'none'] || 0) + 1 }), {})).map(([v, n]) => ({ version: v, n })),
     errors,
+    complete: ['candidate', 'current'].every(k => errors[k] <= LIMITS.max_error_share * inputs.size),
     cost_usd: Math.round(cost * 10000) / 10000,
     estimate_usd: Math.round(estimate * 10000) / 10000,
     model,
@@ -565,7 +577,8 @@ async function runBacktest(deps, id, { splitAt = null, maxUsd = null, now = new 
       ...(flags.some(f => f.refreshed) ? ['history_inputs_may_have_been_refreshed: channels.updated_at is later than the outcome for some; channels keeps no separate time for the description'] : []),
     ],
   };
-  return transition(db, id, 'backtested', { actor: 'system', note: `test half: ${halves.test.deals} deals, ${halves.test.sent} emails`, patch: { backtest: report, backtested_at: now.toISOString() } });
+  const incomplete = report.complete ? '' : `INCOMPLETE: ${errors.candidate} + ${errors.current} failed calls; `;
+  return transition(db, id, 'backtested', { actor: 'system', note: `${incomplete}test half: ${halves.test.deals} deals, ${halves.test.sent} emails`, patch: { backtest: report, backtested_at: now.toISOString() } });
 }
 
 // ---- the agent's proposals ------------------------------------------------------------
@@ -624,7 +637,7 @@ async function generateProposal(deps, { splitAt = null, now = new Date() } = {})
 
 module.exports = {
   STATUSES, TRANSITIONS, LIMITS, BAND_RULE, OUTPUT_FORMAT, PROPOSER_SYSTEM,
-  validatePrompt, v4Proposal, getState, getProposal, listProposals, promptOf, assignArm, promptForChannel,
+  validatePrompt, v4Proposal, backtestComplete, getState, getProposal, listProposals, promptOf, assignArm, promptForChannel,
   transition, nextVersion, createProposal, approve, reject, rollback,
   spearman, spearmanCi, backtestData, fieldsFromInput, frozenInput, runBacktest, calibrationReport, generateProposal,
 };

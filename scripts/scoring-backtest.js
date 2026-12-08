@@ -5,6 +5,7 @@
  *
  *   node scripts/scoring-backtest.js --db data/kol-agent.db --propose v4
  *   node scripts/scoring-backtest.js --db data/kol-agent.db --id 3 [--split 2026-11-01]
+ *   node scripts/scoring-backtest.js --db data/kol-agent.db --id 3 --report-only   (rewrite the report, no model call)
  *
  * The database must be at the latest schema version already (run
  * scripts/migrate-db.js first). It is copied to data/backups/ before
@@ -25,7 +26,7 @@ const Database = require('better-sqlite3');
 const { LATEST } = require('../server/migrations');
 
 function args(argv) {
-  const a = { db: null, propose: null, id: null, split: null, report: null };
+  const a = { db: null, propose: null, id: null, split: null, report: null, reportOnly: false };
   for (let i = 2; i < argv.length; i++) {
     const k = argv[i];
     if (k === '--db') a.db = argv[++i];
@@ -33,6 +34,7 @@ function args(argv) {
     else if (k === '--id') a.id = Number(argv[++i]);
     else if (k === '--split') a.split = argv[++i];
     else if (k === '--report') a.report = argv[++i];
+    else if (k === '--report-only') a.reportOnly = true;
     else throw new Error(`Unknown option ${k}`);
   }
   if (!a.db || (!a.propose && !a.id)) throw new Error('Usage: node scripts/scoring-backtest.js --db <file> (--propose v4 | --id <proposal id>) [--split YYYY-MM-DD] [--report <file>]');
@@ -45,13 +47,14 @@ const n2 = (x) => (x == null ? '—' : Number(x).toFixed(2));
 const NAMES = { candidate: '提案（重新打分）', current: '当前版本（重新打分）', current_stored: '正在使用的分数（已存）', rule: '只用规则分' };
 
 /** The backtest as a Markdown report (totals only: no creator, no single deal). */
-function markdown(p) {
+function markdown(p, complete) {
   const b = p.backtest;
   const lines = [
     `# 评分提案回测：${p.version}`,
     '',
     `${b.generated_at.slice(0, 10)} 生成。提案：${p.title}（基于 ${p.base_version}，builder ${p.builder}）。只含汇总，不含博主。`,
     '',
+    ...(complete ? [] : [`> **回测不完整**：打分调用失败 提案 ${b.errors.candidate} 次、当前版本 ${b.errors.current} 次（上限是频道数的 5%）。下面的对比不能用来下结论，这个提案在重新回测前不能批准。`, '']),
     `- 切分日期 ${b.split_at}：之前的合作和首封邮件是分析集，之后的是检验集。结论看检验集。`,
     `- 收益指标：${b.value}；回复率：首封邮件发出后 ${b.reply_days} 天内的回复，只算发出满 ${b.reply_days} 天的邮件。`,
     `- 频道 ${b.population.channels} 个：打分时保存的输入 ${b.population.inputs_saved} 个，用频道表里存的文本 ${b.population.inputs_from_channel_row} 个；没有视频标题 ${b.population.inputs_without_titles} 个；结果之后可能被刷新 ${b.population.inputs_maybe_refreshed} 个。`,
@@ -114,11 +117,12 @@ function markdown(p) {
     p = await sp.getProposal(db, a.id);
     if (!p) throw new Error(`No proposal #${a.id}`);
   }
+  if (a.reportOnly && !p.backtest) throw new Error('No backtest stored yet');
   const t0 = Date.now();
-  const done = await sp.runBacktest(deps, p.id, { splitAt: a.split, log: (m) => console.log(`  ${m} (${Math.round((Date.now() - t0) / 1000)}s)`) });
+  const done = a.reportOnly ? p : await sp.runBacktest(deps, p.id, { splitAt: a.split, log: (m) => console.log(`  ${m} (${Math.round((Date.now() - t0) / 1000)}s)`) });
   const out = a.report || path.join(ROOT, 'migration', `scoring-backtest-${done.version}.md`);
   fs.mkdirSync(path.dirname(out), { recursive: true });
-  fs.writeFileSync(out, markdown(done));
+  fs.writeFileSync(out, markdown(done, sp.backtestComplete(done.backtest)));
   console.log(`status ${done.status}; report ${path.relative(ROOT, out)} (local only)`);
   db.close();
 })().catch(e => { console.error('FAILED', e.code || '', e.message); process.exit(1); });

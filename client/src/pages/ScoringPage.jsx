@@ -34,7 +34,7 @@ function PromptDiff({ base, next, baseBuilder, builder, t }) {
   );
 }
 
-function BacktestReport({ b, t }) {
+function BacktestReport({ b, complete, t }) {
   const [half, setHalf] = useState('test');
   if (!b) return null;
   const h = b.halves?.[half];
@@ -42,6 +42,7 @@ function BacktestReport({ b, t }) {
     <div style={{ display: 'grid', gap: 10, fontSize: 13 }}>
       <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
         <strong>{t('scoring.backtest')}</strong>
+        {complete === false && <span className="badge badge-red">{t('scoring.incomplete', { a: b.errors?.candidate || 0, b: b.errors?.current || 0 })}</span>}
         <span style={{ color: 'var(--text-secondary)' }}>{t('scoring.split', { date: b.split_at })}</span>
         <select className="form-input" style={{ width: 'auto' }} value={half} onChange={e => setHalf(e.target.value)} aria-label={t('scoring.half')}>
           <option value="test">{t('scoring.half_test')}</option>
@@ -117,7 +118,7 @@ function Proposal({ p, state, onAction, busy, t }) {
         <>
           {p.rationale && <p style={{ margin: 0 }}>{p.rationale}</p>}
           {detail && <PromptDiff base={detail.base_system_prompt} next={detail.system_prompt} baseBuilder={detail.base_builder} builder={detail.builder} t={t} />}
-          {p.backtest && <BacktestReport b={p.backtest} t={t} />}
+          {p.backtest && <BacktestReport b={p.backtest} complete={p.backtest_complete} t={t} />}
           <ol style={{ margin: 0, paddingLeft: 18, fontSize: 12, color: 'var(--text-secondary)' }}>
             {(p.events || []).map(e => (
               <li key={e.id}>{when(e.created_at)} · {e.from_status ? `${t(`scoring.status_${e.from_status}`)} → ` : ''}{t(`scoring.status_${e.to_status}`)} · {t(`scoring.actor_${e.actor}`)}{e.note ? ` · ${e.note}` : ''}</li>
@@ -130,8 +131,8 @@ function Proposal({ p, state, onAction, busy, t }) {
           <>
             <label className="form-label" style={{ margin: 0 }} htmlFor={`share-${p.id}`}>{t('scoring.control_share')}</label>
             <input id={`share-${p.id}`} className="form-input" style={{ width: 80 }} type="number" min={10} max={90} step={5} value={share} onChange={e => setShare(Number(e.target.value))} />
-            <button type="button" className="btn btn-primary btn-sm" disabled={busy || !!state.experiment}
-              title={state.experiment ? t('scoring.experiment_running') : undefined}
+            <button type="button" className="btn btn-primary btn-sm" disabled={busy || !!state.experiment || p.backtest_complete === false}
+              title={state.experiment ? t('scoring.experiment_running') : p.backtest_complete === false ? t('scoring.incomplete_hint') : undefined}
               onClick={() => window.confirm(t('scoring.confirm_approve', { version: p.version, share, base: p.base_version })) && onAction('approve', p.id, { control_share: share / 100 })}>
               {t('scoring.approve')}
             </button>

@@ -580,7 +580,9 @@ export const MESSAGES = {
       "rollback": "Roll back to {{base}}",
       "confirm_rollback": "Roll back {{version}}? Every channel is scored with {{base}} again.",
       "run_backtest": "Run backtest",
-      "rerun": "Run backtest again"
+      "rerun": "Run backtest again",
+      "incomplete": "incomplete: {{a}} + {{b}} failed scoring calls",
+      "incomplete_hint": "The backtest is incomplete: run it again before approving"
     },
     "nav": {
       "agent_home": "KOL Agent",
@@ -1368,7 +1370,9 @@ export const MESSAGES = {
       "rollback": "回滚到 {{base}}",
       "confirm_rollback": "回滚 {{version}}？所有频道重新用 {{base}} 打分。",
       "run_backtest": "运行回测",
-      "rerun": "重新回测"
+      "rerun": "重新回测",
+      "incomplete": "不完整：{{a}} + {{b}} 次打分调用失败",
+      "incomplete_hint": "回测不完整：重新回测后才能批准"
     },
     "nav": {
       "agent_home": "KOL Agent",

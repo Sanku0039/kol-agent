@@ -38,7 +38,7 @@ module.exports = function scoringRoutes(deps) {
     return {
       state,
       arms: Object.fromEntries(arms.map(a => [a.arm, a.n])),
-      proposals: proposals.map(p => ({ ...p, backtest_running: backtesting.has(p.id) })),
+      proposals: proposals.map(p => ({ ...p, backtest_running: backtesting.has(p.id), backtest_complete: p.backtest ? sp.backtestComplete(p.backtest) : null })),
       v4_available: !proposals.some(p => p.version === sp.v4Proposal().version),
       // The calibration the proposals are judged against: the newest frozen weekly analysis, per tier.
       calibration: snap ? {
