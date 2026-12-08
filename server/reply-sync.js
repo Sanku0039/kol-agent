@@ -10,6 +10,13 @@
  *   - a bounce → contact becomes 'failed' with "Bounced: …", so the address
  *                isn't retried and shows up for a manual fix.
  *
+ * Every pass reads each inbox from a day before its oldest email we sent, with
+ * no look-back cap, so a reply is matched whenever it arrives. Each account's
+ * first and last full pass are recorded (settings 'reply_sync'): reply rates
+ * trust an email's reply data only inside that span (reply-completeness.js),
+ * and the outreach page warns when an account has gone 24 hours without one.
+ * Off unless REPLY_SYNC_ENABLED=true.
+ *
  * Read-only on the mailbox: nothing is marked read, moved or deleted.
  * The IMAP client is injected (`openInbox`) so the matching logic is tested
  * without a network.
@@ -18,7 +25,7 @@
 const { newId } = require('./util');
 const { getSetting, setSetting } = require('./settings');
 
-const LOOKBACK_CAP_DAYS = 30;
+const STALE_HOURS = 24;
 const BOUNCE_FROM = /mailer-daemon@|postmaster@/i;
 const BOUNCE_SUBJECT = /delivery status notification|undeliverable|delivery has failed|mail delivery failed|returned mail/i;
 
@@ -129,19 +136,40 @@ async function openGmailInbox({ user, pass, host = 'imap.gmail.com', port = 993 
 }
 
 /**
- * Gmail accounts we send from: the .env one (key 'env') and every saved
- * mailbox (key = its id). Each inbox only answers for the emails it sent.
+ * The inboxes to read, each with the emails it answers for:
+ *   'env'        the .env Gmail (SMTP_USER): emails sent with sender key 'env';
+ *   <mailbox id> a saved Gmail: the emails it sent;
+ *   'inbox-PK' … a country's Gmail given for reply reading only
+ *                (REPLY_GMAIL_<PK|IN|BD>_USER / _PASS in .env): every email
+ *                to a creator of that country, whatever its sender key (each
+ *                country sends from its own Gmail; history migrated without
+ *                a sender has 'env').
+ * The same Gmail given twice is read once, answering for both.
+ * `markets` are the countries' mailboxes an account reads, for completeness.
  */
 async function senderAccounts({ db, config, secrets }) {
   const accounts = [];
-  const s = config.smtp;
-  if (s.user && s.pass && /gmail\.com$/i.test(s.host || '')) accounts.push({ key: 'env', user: s.user, pass: s.pass });
+  const add = (acct) => {
+    const same = accounts.find(a => lower(a.user) === lower(acct.user));
+    if (!same) { accounts.push(acct); return; }
+    same.senderKeys = [...new Set([...same.senderKeys, ...acct.senderKeys])];
+    same.markets = [...new Set([...same.markets, ...acct.markets])];
+    same.marketWide = [...new Set([...same.marketWide, ...acct.marketWide])];
+  };
+  let byMarket = {};
+  try { byMarket = JSON.parse((await db.queryOne("SELECT value FROM settings WHERE key = 'outreach'"))?.value || '{}')?.sender_by_market || {}; } catch { byMarket = {}; }
+  const marketsOf = (key) => Object.entries(byMarket).filter(([, k]) => k === key).map(([m]) => m);
+  const s = config.smtp || {};
+  if (s.user && s.pass && /gmail\.com$/i.test(s.host || '')) add({ key: 'env', user: s.user, pass: s.pass, senderKeys: ['env'], markets: marketsOf('env'), marketWide: [] });
   const rows = (await db.query('SELECT id, email, credentials FROM mailboxes')).rows;
   for (const r of rows) {
     let creds;
     try { creds = secrets.decrypt(r.credentials) || {}; } catch { continue; }
     if (!creds.user || !creds.pass) continue;
-    accounts.push({ key: r.id, user: creds.user, pass: creds.pass });
+    add({ key: r.id, user: creds.user, pass: creds.pass, senderKeys: [r.id], markets: marketsOf(r.id), marketWide: [] });
+  }
+  for (const [m, c] of Object.entries(config.replyInboxes || {})) {
+    if (c?.user && c?.pass) add({ key: `inbox-${m}`, user: c.user, pass: c.pass, senderKeys: [], markets: [m], marketWide: [m] });
   }
   return accounts;
 }
@@ -162,6 +190,22 @@ async function syncStatus(db) {
 }
 
 /**
+ * For the outreach page: is reply sync on, and which inbox has gone more
+ * than 24 hours without a full pass (or never had one).
+ */
+async function syncHealth({ db, config, secrets }, now = new Date()) {
+  const enabled = !!config.replySync?.enabled;
+  const status = await syncStatus(db);
+  const accounts = (await senderAccounts({ db, config, secrets })).map(a => {
+    const st = status[a.key] || {};
+    const okMs = st.ok_at ? Date.parse(st.ok_at) : NaN;
+    const stale = !Number.isFinite(okMs) || now.getTime() - okMs > STALE_HOURS * 3600 * 1000;
+    return { key: a.key, user: a.user, markets: a.markets, first_ok_at: st.first_ok_at || null, ok_at: st.ok_at || null, error_at: st.error_at || null, error: st.error || null, stale };
+  });
+  return { enabled, stale_hours: STALE_HOURS, accounts, stale: enabled ? accounts.filter(a => a.stale).map(a => a.key) : [] };
+}
+
+/**
  * One sync pass over every sender inbox.
  * @returns {{ checked:number, replies:number, bounces:number, errors:Array, analyzed:string[] }}
  */
@@ -170,17 +214,18 @@ async function syncReplies({ db, config, secrets, llm, openInbox = openGmailInbo
   const accounts = await senderAccounts({ db, config, secrets });
 
   for (const acct of accounts) {
-    const contacts = (await db.query(
-      `SELECT e.id, e.sent_at, e.status, e.to_email AS email, c.name AS channel_name, c.country,
+    const all = (await db.query(
+      `SELECT e.id, e.sent_at, e.status, e.sender_key, e.to_email AS email, c.name AS channel_name, c.country,
               s.score AS llm_score, s.status AS llm_status, c.rule_score AS relevance_score
        FROM emails e JOIN channels c ON c.id = e.channel_id LEFT JOIN scores s ON s.channel_id = c.id
-       WHERE e.sent_at IS NOT NULL AND e.sender_key = ?`,
-      [acct.key]
-    )).rows.filter(c => c.email);
+       WHERE e.sent_at IS NOT NULL`
+    )).rows;
+    const contacts = all.filter(c => c.email && (acct.senderKeys.includes(c.sender_key) || acct.marketWide.includes(c.country)));
     if (!contacts.length) continue;
 
     const oldest = Math.min(...contacts.map(c => toMs(c.sent_at)).filter(Number.isFinite));
-    const since = new Date(Math.max(oldest - 24 * 3600 * 1000, now.getTime() - LOOKBACK_CAP_DAYS * 24 * 3600 * 1000));
+    // No look-back cap: from a day before the oldest email this inbox answers for.
+    const since = new Date(oldest - 24 * 3600 * 1000);
     const emails = new Set(contacts.map(c => lower(c.email)));
 
     let inbox;
@@ -238,7 +283,11 @@ async function syncReplies({ db, config, secrets, llm, openInbox = openGmailInbo
         result.bounces++;
       }
       // The last pass that read this inbox to the end: replies after it can't be in the database yet.
-      await recordSync(db, acct.key, { ok_at: now.toISOString(), since: since.toISOString(), checked: messages.length, replies: replies.length, bounces: bounces.length });
+      const prev = (await syncStatus(db))[acct.key] || {};
+      await recordSync(db, acct.key, {
+        first_ok_at: prev.first_ok_at || now.toISOString(), ok_at: now.toISOString(), since: since.toISOString(),
+        markets: acct.markets, checked: messages.length, replies: replies.length, bounces: bounces.length,
+      });
     } catch (e) {
       result.errors.push({ account: acct.user, error: e.message });
       log.warn('[reply-sync]', acct.user, e.message);
@@ -252,6 +301,8 @@ async function syncReplies({ db, config, secrets, llm, openInbox = openGmailInbo
 
 /** Every few minutes in the background. Returns a stop function. */
 function startReplySync(deps, { everyMs = 5 * 60 * 1000, log = console } = {}) {
+  // Off until the operator turns it on (REPLY_SYNC_ENABLED=true), e.g. once the inboxes' credentials are in .env.
+  if (!deps.config?.replySync?.enabled) return () => {};
   let running = false;
   const tick = async () => {
     if (running) return;
@@ -272,4 +323,4 @@ function startReplySync(deps, { everyMs = 5 * 60 * 1000, log = console } = {}) {
   return () => { clearInterval(timer); clearTimeout(first); };
 }
 
-module.exports = { syncStatus, toMs, stripQuoted, isBounce, bouncedRecipients, classifyMessages, senderAccounts, syncReplies, openGmailInbox, startReplySync };
+module.exports = { STALE_HOURS, syncHealth, syncStatus, toMs, stripQuoted, isBounce, bouncedRecipients, classifyMessages, senderAccounts, syncReplies, openGmailInbox, startReplySync };

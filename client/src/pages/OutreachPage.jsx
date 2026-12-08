@@ -573,6 +573,8 @@ export default function OutreachPage() {
         <Link to="/settings" className="btn btn-secondary btn-sm" style={{ marginLeft: 'auto', textDecoration: 'none' }}>{t('outreach.open_settings')}</Link>
       </div>
 
+      <ReplySyncNotice sync={data.reply_sync} t={t} />
+
       {!job ? (
         <div className="card"><p style={{ margin: 0, color: 'var(--text-muted)' }}>{t('outreach.no_job')}</p></div>
       ) : (
@@ -748,6 +750,29 @@ export default function OutreachPage() {
         </>
       )}
 
+    </div>
+  );
+}
+
+// Reply reading: off, or an inbox more than 24 hours without a full pass.
+function ReplySyncNotice({ sync, t }) {
+  if (!sync) return null;
+  if (!sync.enabled) {
+    return <p style={{ fontSize: 13, color: 'var(--text-secondary)', margin: '0 0 12px' }}>{t('outreach.reply_sync_off')}</p>;
+  }
+  const stale = (sync.accounts || []).filter(a => a.stale);
+  if (!stale.length) return null;
+  return (
+    <div role="alert" className="card" style={{ borderColor: 'var(--warning)', marginBottom: 12, fontSize: 13 }}>
+      <strong style={{ color: 'var(--warning)' }}>{t('outreach.reply_sync_stale', { hours: sync.stale_hours })}</strong>
+      <ul style={{ margin: '6px 0 0', paddingLeft: 18 }}>
+        {stale.map(a => (
+          <li key={a.key}>
+            {a.user}{a.markets?.length ? ` (${a.markets.join(', ')})` : ''}: {a.ok_at ? t('outreach.reply_sync_last_ok', { at: a.ok_at.slice(0, 16).replace('T', ' ') }) : t('outreach.reply_sync_never')}
+            {a.error && <span style={{ color: 'var(--danger)' }}> · {a.error}</span>}
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }

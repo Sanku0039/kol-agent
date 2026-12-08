@@ -349,7 +349,7 @@ test('replies are only counted up to when they are known: the reply sync, or els
   } finally { await t.close(); }
 });
 
-test('backtest: the model unavailable (402) stops the calls; the report says so and cannot be approved', async () => {
+test('backtest: the model unavailable (402) stops the calls; a first backtest is incomplete, a later attempt keeps the earlier one', async () => {
   let n = 0;
   const llm = fakeLlm((args) => {
     if (promptKind(args) !== 'review') return '{}';
@@ -359,12 +359,24 @@ test('backtest: the model unavailable (402) stops the calls; the report says so 
   const deps = demoDeps(demoConfig({ PORT: '0' }));
   try {
     await seed(deps);
-    const [v4] = await sp.listProposals(deps.db);
-    const done = await sp.runBacktest({ ...deps, llm }, v4.id);
+    const { db } = deps;
+    // The seed backtested v4 completely: a failed attempt leaves that backtest in place.
+    const [v4] = await sp.listProposals(db);
+    const before = JSON.stringify(v4.backtest);
+    const kept = await sp.runBacktest({ ...deps, llm }, v4.id);
     assert.ok(n <= sp.LIMITS.concurrency, `${n} calls`);
+    assert.equal(kept.aborted.llm_unavailable.code, 'LLM_PAYMENT_REQUIRED');
+    assert.equal(JSON.stringify(kept.backtest), before);
+    assert.equal(sp.backtestComplete(kept.backtest), true);
+    assert.match((await db.queryOne('SELECT note FROM scoring_proposal_events ORDER BY id DESC LIMIT 1')).note, /^ABORTED [(]model unavailable/);
+    // A proposal with no backtest yet: stored as incomplete, cannot be approved.
+    const p = await sp.createProposal(db, { title: 'new', system_prompt: sp.v4Proposal().system_prompt.replace('Consider:', 'Consider carefully:'), builder: 'escaped-v4' });
+    n = 0;
+    const done = await sp.runBacktest({ ...deps, llm }, p.id);
+    assert.ok(n <= sp.LIMITS.concurrency);
     assert.equal(done.backtest.llm_unavailable.code, 'LLM_PAYMENT_REQUIRED');
     assert.equal(done.backtest.complete, false);
-    assert.match((await deps.db.queryOne('SELECT note FROM scoring_proposal_events ORDER BY id DESC LIMIT 1')).note, /^INCOMPLETE [(]model unavailable/);
-    await assert.rejects(sp.approve(deps.db, v4.id, { actor: 'human' }), e => e.code === 'BACKTEST_INCOMPLETE');
+    assert.match((await db.queryOne('SELECT note FROM scoring_proposal_events ORDER BY id DESC LIMIT 1')).note, /^INCOMPLETE [(]model unavailable/);
+    await assert.rejects(sp.approve(db, p.id, { actor: 'human' }), e => e.code === 'BACKTEST_INCOMPLETE');
   } finally { deps.db.close(); }
 });

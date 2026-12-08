@@ -10,7 +10,7 @@ const o = require('../outreach-email');
 const priority = require('../priority');
 const out = require('../outreach');
 const { listCandidates, candidatesByIds } = require('../channels');
-const { syncReplies } = require('../reply-sync');
+const { syncReplies, syncHealth } = require('../reply-sync');
 
 const SENT = ['sent'];
 const QUEUED = ['scheduled', 'sending'];
@@ -98,6 +98,8 @@ module.exports = function outreachRoutes(deps) {
       mailboxes,
       market_senders: senders.markets,
       today: await out.sendsTodayBySender(db),
+      // Reply reading: on or off, and inboxes over 24 hours without a full pass.
+      reply_sync: await syncHealth(deps),
       items,
       stats,
     };

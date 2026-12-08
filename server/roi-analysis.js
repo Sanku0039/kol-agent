@@ -17,7 +17,10 @@
  *     split into fee per deal and users per deal, so "chose better" (more
  *     users per deal) and "paid less" (lower fee) can be told apart;
  *   - reply rate: replies within `reply_days` of sending, over emails sent
- *     at least `reply_days` ago;
+ *     at least `reply_days` ago whose reply data is complete
+ *     (reply-completeness.js: declared periods, an assumption for history,
+ *     or a reply sync that read the mailbox); the rest are counted apart as
+ *     reply_incomplete and left out of the rate (and so of R1);
  *   - deal tier: the channel's tier when the deal was signed
  *     (tier_at_signing); channel tiers in the email funnel: the tier now.
  *
@@ -40,6 +43,7 @@ const { getSetting } = require('./settings');
 const { parseJson } = require('./util');
 const { TARGET_CNY } = require('./deal-import');
 const { wilson, bootstrapDeals, seedOf } = require('./roi-stats');
+const completeness = require('./reply-completeness');
 
 const DAY = 86400000;
 const MARKETS = ['PK', 'IN', 'BD'];
@@ -96,6 +100,7 @@ async function loadData(db) {
   return {
     channels,
     emails: (await db.query('SELECT channel_id, sent_at, reply_at, cooperated_at FROM emails')).rows,
+    completeness: await completeness.loadCompleteness(db),
     deals: (await db.query(`SELECT id, market, currency, prepay_pkr, paid_pkr, users, estimated, excluded, excluded_reason,
       deal_date, tier_at_signing, priority_source_at_signing, channel_id FROM deals`)).rows,
     weeksByDeal,
@@ -216,7 +221,12 @@ function analyze(data, params) {
     const ids = new Set(chs.map(c => c.id));
     const em = data.emails.filter(e => ids.has(e.channel_id));
     const sent = em.filter(e => e.sent_at);
-    const matured = sent.filter(e => now - Date.parse(e.sent_at) >= replyMs);
+    const ripe = sent.filter(e => now - Date.parse(e.sent_at) >= replyMs);
+    // Only emails whose replies were all read count; without a completeness
+    // model (a bare analyze() call) every email counts, as before.
+    const isComplete = (e) => !data.completeness
+      || completeness.replyComplete(data.completeness, { market: channelById.get(e.channel_id)?.market, sent_at: e.sent_at }, p.reply_days).complete;
+    const matured = ripe.filter(isComplete);
     const replied = matured.filter(e => e.reply_at && Date.parse(e.reply_at) - Date.parse(e.sent_at) <= replyMs);
     const coop = sent.filter(e => e.cooperated_at);
     const w = (x) => ({ ...x, rate: round(x.rate), lo: round(x.lo), hi: round(x.hi) });
@@ -225,6 +235,8 @@ function analyze(data, params) {
       with_email: chs.filter(c => c.has_email).length,
       sent: sent.length,
       reply: w(wilson(replied.length, matured.length)),
+      // Listed, not counted: emails whose reply data may be incomplete.
+      reply_incomplete: { sent: ripe.length - matured.length, replied: ripe.filter(e => !isComplete(e) && e.reply_at && Date.parse(e.reply_at) - Date.parse(e.sent_at) <= replyMs).length },
       cooperated: w(wilson(coop.length, sent.length)),
     };
   }
@@ -419,7 +431,10 @@ function analyze(data, params) {
       'history_scoring_input_may_have_been_refreshed',
       'fx_history_uses_rate_at_migration',
       'money_in_whole_cents',
+      ...(data.completeness ? ['reply_rate_counts_complete_reply_data_only'] : []),
     ],
+    // What "complete reply data" rests on (an assumption for history).
+    reply_completeness: data.completeness ? completeness.describe(data.completeness) : null,
     markets,
     versions,
     keywords,

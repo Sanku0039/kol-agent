@@ -38,6 +38,8 @@ const { wilson, rng, seedOf, quantile } = require('./roi-stats');
 const fx = require('./fx');
 const { fail, nowIso, parseJson } = require('./util');
 const { isUnavailable } = require('./llm');
+const completeness = require('./reply-completeness');
+const { marketOf } = require('./outreach-email');
 
 const STATUSES = ['draft', 'backtested', 'approved', 'rejected', 'active', 'rolled_back'];
 const TRANSITIONS = {
@@ -437,6 +439,41 @@ async function replyObservation(db, now = new Date()) {
   return { at: Number.isFinite(t) ? capped(t) : now.toISOString(), source: keys.length ? 'latest_email_record' : 'now', per_sender: perSender };
 }
 
+/**
+ * P1 reply rate minus P3 reply rate over these emails, with a bootstrap 95%
+ * interval (emails resampled, fixed seed). With `other`, also the paired
+ * difference of the two gaps (same resampled emails for both).
+ */
+function tierGap(sent, scoreOf, { other = null, seed = LIMITS.seed, iterations = LIMITS.bootstrap_iterations } = {}) {
+  const list = sent.filter(e => scoreOf(e.channel_id) != null && (!other || other(e.channel_id) != null));
+  const gapOf = (xs, f) => {
+    const c = { P1: [0, 0], P3: [0, 0] };
+    for (const e of xs) { const t = tierOf(f(e.channel_id)); if (c[t]) { c[t][1]++; if (e.replied) c[t][0]++; } }
+    return c.P1[1] && c.P3[1] ? { gap: c.P1[0] / c.P1[1] - c.P3[0] / c.P3[1], p1: c.P1, p3: c.P3 } : { gap: null, p1: c.P1, p3: c.P3 };
+  };
+  const r4 = (x) => (x == null ? null : Math.round(x * 10000) / 10000);
+  const a = gapOf(list, scoreOf);
+  const b = other ? gapOf(list, other) : null;
+  const next = rng(seed);
+  const draws = [];
+  const diffs = [];
+  for (let i = 0; i < iterations && list.length; i++) {
+    const smp = Array.from({ length: list.length }, () => list[Math.floor(next() * list.length)]);
+    const ga = gapOf(smp, scoreOf).gap;
+    if (ga != null) draws.push(ga);
+    if (other) { const gb = gapOf(smp, other).gap; if (ga != null && gb != null) diffs.push(ga - gb); }
+  }
+  const ci = (xs) => (xs.length ? (xs.sort((x, y) => x - y), [r4(quantile(xs, 0.025)), r4(quantile(xs, 0.975))]) : null);
+  return {
+    n: list.length,
+    p1: { replied: a.p1[0], sent: a.p1[1] },
+    p3: { replied: a.p3[0], sent: a.p3[1] },
+    gap: r4(a.gap),
+    ci: ci(draws),
+    ...(other ? { other_gap: r4(b.gap), diff: a.gap != null && b.gap != null ? r4(a.gap - b.gap) : null, diff_ci: ci(diffs) } : {}),
+  };
+}
+
 const median = (xs) => {
   const s = [...xs].sort();
   return s.length ? s[Math.floor((s.length - 1) / 2)] : null;
@@ -463,7 +500,10 @@ async function backtestData(db, { splitAt = null, now = new Date() } = {}) {
   )).rows.filter(d => settled.has(d.id));
   const observed = await replyObservation(db, now);
   const cutoff = new Date(Date.parse(observed.at) - LIMITS.reply_days * 86400000).toISOString();
-  const sends = (await db.query('SELECT channel_id, sent_at, reply_at FROM emails WHERE sent_at IS NOT NULL AND channel_id IS NOT NULL ORDER BY sent_at')).rows;
+  const sends = (await db.query(
+    'SELECT e.channel_id, e.sent_at, e.reply_at, c.country FROM emails e LEFT JOIN channels c ON c.id = e.channel_id WHERE e.sent_at IS NOT NULL AND e.channel_id IS NOT NULL ORDER BY e.sent_at'
+  )).rows;
+  const model = await completeness.loadCompleteness(db);
   const split = splitAt
     || (dealRows.length >= 6 ? median(dealRows.map(d => d.deal_date)) : median([...dealRows.map(d => d.deal_date), ...sends.filter(e => e.sent_at <= cutoff).map(e => e.sent_at.slice(0, 10))]))
     || now.toISOString().slice(0, 10);
@@ -479,9 +519,12 @@ async function backtestData(db, { splitAt = null, now = new Date() } = {}) {
   for (const e of sends) {
     if (first.has(e.channel_id) || e.sent_at > cutoff) continue;
     const replied = !!e.reply_at && Date.parse(e.reply_at) - Date.parse(e.sent_at) <= LIMITS.reply_days * 86400000;
-    first.set(e.channel_id, { channel_id: e.channel_id, sent_at: e.sent_at, replied, half: e.sent_at.slice(0, 10) < split ? 'analysis' : 'test' });
+    const market = marketOf(e.country) || null;
+    // Reply data complete for this email (declared period or a live sync)? Only those count in reply rates.
+    const complete = completeness.replyComplete(model, { market, sent_at: e.sent_at }, LIMITS.reply_days).complete;
+    first.set(e.channel_id, { channel_id: e.channel_id, sent_at: e.sent_at, market, replied, complete, half: e.sent_at.slice(0, 10) < split ? 'analysis' : 'test' });
   }
-  return { split_at: split, deals, sent: [...first.values()], replies_observed_until: observed.at, replies_observed_source: observed.source, replies_observed_per_sender: observed.per_sender };
+  return { split_at: split, deals, sent: [...first.values()], reply_completeness: completeness.describe(model), replies_observed_until: observed.at, replies_observed_source: observed.source, replies_observed_per_sender: observed.per_sender };
 }
 
 /** The user message's fields, read back from a saved input (v3 or v4 layout). */
@@ -638,21 +681,32 @@ async function runBacktest(deps, id, { splitAt = null, maxUsd = null, now = new 
     const deals = data.deals.filter(d => d.half === half);
     const sent = data.sent.filter(e => e.half === half);
     const chans = [...new Set([...deals.map(d => d.channel_id), ...sent.map(e => e.channel_id)])];
-    const out = { deals: deals.length, sent: sent.length, channels: chans.length, scorers: {} };
-    for (const [name, scoreOf] of Object.entries(scorers)) {
-      const pairs = deals.map(d => [scoreOf(d.channel_id), d.value]).filter(([s]) => s != null);
+    const complete = sent.filter(e => e.complete);
+    const incomplete = sent.filter(e => !e.complete);
+    const out = { deals: deals.length, sent: sent.length, sent_complete: complete.length, sent_incomplete: incomplete.length, channels: chans.length, scorers: {} };
+    const byTierOf = (list, scoreOf) => {
       const byTier = {};
       for (const t of ['P1', 'P2', 'P3']) {
-        const inT = sent.filter(e => scoreOf(e.channel_id) != null && tierOf(scoreOf(e.channel_id)) === t);
+        const inT = list.filter(e => scoreOf(e.channel_id) != null && tierOf(scoreOf(e.channel_id)) === t);
         const w = wilson(inT.filter(e => e.replied).length, inT.length);
         byTier[t] = { sent: inT.length, replied: inT.filter(e => e.replied).length, rate: w.rate ?? null, ci: inT.length ? [w.lo, w.hi] : null };
       }
+      return byTier;
+    };
+    for (const [name, scoreOf] of Object.entries(scorers)) {
+      const pairs = deals.map(d => [scoreOf(d.channel_id), d.value]).filter(([s]) => s != null);
       out.scorers[name] = {
         spearman_value: spearmanCi(pairs, { seed: seedOf(`${p.version}|${name}|${half}`, LIMITS.seed) }),
-        reply_by_tier: byTier,
+        // Complete reply data only; the incomplete emails are for reference, never a basis for approval.
+        reply_by_tier: byTierOf(complete, scoreOf),
+        reply_by_tier_incomplete: byTierOf(incomplete, scoreOf),
+        tier_gap: tierGap(complete, scoreOf, { seed: seedOf(`${p.version}|${name}|${half}|gap`, LIMITS.seed) }),
         tiers: tierDistribution(chans.map(scoreOf).filter(s => s != null)),
       };
     }
+    // The proposal's P1 − P3 reply gap against the version in force's, on the same complete emails.
+    out.gap_vs_current = tierGap(complete, scorers.candidate, { other: scorers.current, seed: seedOf(`${p.version}|${half}|gapdiff`, LIMITS.seed) });
+    out.gap_vs_current_incomplete = tierGap(incomplete, scorers.candidate, { other: scorers.current, seed: seedOf(`${p.version}|${half}|gapdiff-inc`, LIMITS.seed) });
     halves[half] = out;
   }
   // How far the proposal moves scores from the version in force, channel by channel,
@@ -682,6 +736,10 @@ async function runBacktest(deps, id, { splitAt = null, maxUsd = null, now = new 
     },
     replies_observed_until: data.replies_observed_until,
     replies_observed_source: data.replies_observed_source,
+    reply_completeness: data.reply_completeness,
+    // Each channel's scores, so later questions can be answered without scoring again.
+    channel_scores: Object.fromEntries(ids.map(cid => [cid, [scored.candidate.get(cid) ?? null, scored.current.get(cid) ?? null, scored.noise.get(cid) ?? null]])),
+    channel_scores_order: ['candidate', 'current', 'noise'],
     halves,
     agreement,
     noise,
@@ -701,9 +759,19 @@ async function runBacktest(deps, id, { splitAt = null, maxUsd = null, now = new 
       ...(flags.some(f => !f.refresh_known) ? ['refresh_unknown: channels migrated from the old app have no updated_at, so whether their text changed after the outcome cannot be told'] : []),
       ...(data.replies_observed_source !== 'reply_sync' ? ['replies_observed_until_inferred: no reply sync recorded for every sender; the latest send or reply stored stands in'] : []),
       'every scoring call has cache off; noise = the version in force scored twice on the same inputs (the first run is the current arm)',
+      'reply_rates_complete_only: reply rates and P1-P3 gaps count only emails whose reply data is taken as complete (an assumption for history, not verified); incomplete emails are listed for reference and are no basis for approval',
     ],
   };
   report.complete = backtestComplete(report);
+  // The model went away mid-run (no balance, cap): a failed attempt, not a
+  // result. An earlier backtest stays as it was; the attempt is only logged.
+  if (unavailable && p.backtest) {
+    const kept = await transition(db, id, 'backtested', {
+      actor: 'system',
+      note: `ABORTED (model unavailable: ${unavailable.code}) after ${scored.candidate.size + scored.current.size + scored.noise.size} scoring calls; the earlier backtest of ${String(p.backtested_at || '').slice(0, 10) || 'before'} is kept`,
+    });
+    return { ...kept, aborted: { llm_unavailable: unavailable, errors, cost_usd: report.cost_usd } };
+  }
   const incomplete = report.complete ? '' : `INCOMPLETE${unavailable ? ` (model unavailable: ${unavailable.code})` : ''}: ${errors.candidate} + ${errors.current} + ${errors.noise} failed calls; `;
   return transition(db, id, 'backtested', { actor: 'system', note: `${incomplete}test half: ${halves.test.deals} deals, ${halves.test.sent} emails`, patch: { backtest: report, backtested_at: now.toISOString() } });
 }
@@ -766,5 +834,5 @@ module.exports = {
   STATUSES, TRANSITIONS, LIMITS, BAND_RULE, OUTPUT_FORMAT, PROPOSER_SYSTEM,
   validatePrompt, v4Proposal, backtestComplete, getState, getProposal, listProposals, promptOf, assignArm, promptForChannel,
   transition, nextVersion, createProposal, approve, reject, rollback,
-  spearman, spearmanCi, cohenKappa, tierAgreement, stratifiedSample, replyObservation, backtestData, fieldsFromInput, frozenInput, runBacktest, calibrationReport, generateProposal,
+  spearman, spearmanCi, tierGap, cohenKappa, tierAgreement, stratifiedSample, replyObservation, backtestData, fieldsFromInput, frozenInput, runBacktest, calibrationReport, generateProposal,
 };

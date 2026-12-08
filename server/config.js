@@ -38,6 +38,12 @@ function loadConfig(overrides = {}, env = process.env) {
       user: str('SMTP_USER'),
       pass: str('SMTP_PASS').replace(/\s+/g, ''),
     },
+    // Reading replies over IMAP: off unless REPLY_SYNC_ENABLED=true.
+    replySync: { enabled: str('REPLY_SYNC_ENABLED') === 'true' },
+    // Each country's Gmail, for reading replies only (sending is unchanged).
+    replyInboxes: Object.fromEntries(['PK', 'IN', 'BD']
+      .map(m => [m, { user: str(`REPLY_GMAIL_${m}_USER`), pass: str(`REPLY_GMAIL_${m}_PASS`).replace(/\s+/g, '') }])
+      .filter(([, c]) => c.user && c.pass)),
     emailDryRun: str('EMAIL_DRY_RUN') === 'true',
     // Background jobs (send queue, reply sync, daily schedule). Off in tests.
     background: str('NODE_ENV') !== 'test' && str('KOL_BACKGROUND', 'true') !== 'false',
