@@ -45,6 +45,10 @@ export const MESSAGES = {
       "run_running": "Running",
       "run_stopped": "Stopped",
       "run_quota_exhausted": "Quota used up",
+      "run_llm_unavailable": "Model unavailable",
+      "score_unavailable": "Not scored: {{reason}}. The run stopped before setting any tier; {{requeued}} channel(s) went back to the queue (no rule-score fallback).",
+      "llm_balance": "the model account is out of balance (HTTP 402)",
+      "llm_cap": "this month's LLM spending cap is reached",
       "step_plan": "Keyword agent",
       "plan_off": "Keyword agent off: both lists searched in full.",
       "plan_text": "Searched {{searched}} keyword(s), {{units}} of its {{budget}} quota units; {{adds}} added, {{retires}} retired. Stopped: {{stop}}.",
@@ -582,7 +586,13 @@ export const MESSAGES = {
       "run_backtest": "Run backtest",
       "rerun": "Run backtest again",
       "incomplete": "incomplete: {{a}} + {{b}} failed scoring calls",
-      "incomplete_hint": "The backtest is incomplete: run it again before approving"
+      "incomplete_hint": "The backtest is incomplete: run it again before approving",
+      "incomplete_unavailable": "incomplete: the model was unavailable ({{code}}), calls stopped",
+      "refresh_states": "Text changed after the outcome: possibly {{yes}}, no {{no}}, cannot tell {{unknown}} (rows migrated from the old app have no updated_at).",
+      "observed_sync": "Replies counted up to {{at}} UTC: the earliest last full reply sync of the sending mailboxes.",
+      "observed_inferred": "Replies counted up to {{at}} UTC: no reply sync recorded for every mailbox, so the latest stored send or reply stands in.",
+      "kappa": "Chance alone gives {{chance}}; Cohen's kappa {{kappa}}.",
+      "noise": "Noise floor: {{version}} scored twice on the same {{sample}} channels (no cache), {{n}} scored both times: same tier {{same}} (chance {{chance}}), kappa {{kappa}}, mean |Δ| {{mad}}. The proposal's kappa against the version in force must be clearly below this to show a real change."
     },
     "nav": {
       "agent_home": "KOL Agent",
@@ -835,6 +845,10 @@ export const MESSAGES = {
       "run_running": "运行中",
       "run_stopped": "已停止",
       "run_quota_exhausted": "配额已用完",
+      "run_llm_unavailable": "模型不可用",
+      "score_unavailable": "没有打分：{{reason}}。本次运行在定档之前停下，{{requeued}} 个频道放回待处理队列（不用规则分兜底定档）。",
+      "llm_balance": "模型账户余额不足（HTTP 402）",
+      "llm_cap": "本月 LLM 花费已到上限",
       "step_plan": "关键词 Agent",
       "plan_off": "关键词 Agent 未开启：两份列表全部搜索。",
       "plan_text": "搜索 {{searched}} 个关键词，用掉本组 {{budget}} 配额中的 {{units}}；新增 {{adds}} 个，下线 {{retires}} 个。结束原因：{{stop}}。",
@@ -1372,7 +1386,13 @@ export const MESSAGES = {
       "run_backtest": "运行回测",
       "rerun": "重新回测",
       "incomplete": "不完整：{{a}} + {{b}} 次打分调用失败",
-      "incomplete_hint": "回测不完整：重新回测后才能批准"
+      "incomplete_hint": "回测不完整：重新回测后才能批准",
+      "incomplete_unavailable": "不完整：模型不可用（{{code}}），已停止调用",
+      "refresh_states": "文本在结果之后有没有变：可能变过 {{yes}} 个，没变 {{no}} 个，无法判断 {{unknown}} 个（从旧应用迁移的行没有 updated_at）。",
+      "observed_sync": "回复统计到 {{at}}（UTC）：各发件邮箱最后一次完整同步回复的时间里最早的那个。",
+      "observed_inferred": "回复统计到 {{at}}（UTC）：不是每个发件邮箱都有同步记录，用库里最新的一条发信或回复时间代替。",
+      "kappa": "随机就能达到 {{chance}}；Cohen's kappa {{kappa}}。",
+      "noise": "噪声底线：{{version}} 在同样的 {{sample}} 个频道上跑两遍（关闭缓存），{{n}} 个两遍都有分：档位相同 {{same}}（随机 {{chance}}），kappa {{kappa}}，平均 |Δ| {{mad}}。提案相对当前版本的 kappa 要明显低于这个值，才说明真有变化。"
     },
     "nav": {
       "agent_home": "KOL Agent",

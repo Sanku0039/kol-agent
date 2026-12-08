@@ -112,6 +112,22 @@ async function takeChannels(db, ids, runId) {
   await db.exec(`UPDATE channels SET queued_at = NULL, processed_run_id = ? WHERE id IN (${inList(ids)})`, [runId, ...ids]);
 }
 
+/**
+ * A run that could not score (the model unavailable) puts its channels back
+ * on the queue, in their old place (the time they were found), for the next
+ * run. Channels that already have an email are left alone.
+ * @returns how many went back
+ */
+async function requeueChannels(db, ids) {
+  if (!ids?.length) return 0;
+  const r = await db.exec(
+    `UPDATE channels SET queued_at = COALESCE(found_at, created_at, ?), processed_run_id = NULL
+     WHERE id IN (${inList(ids)}) AND id NOT IN (SELECT channel_id FROM emails WHERE channel_id IS NOT NULL)`,
+    [nowIso(), ...ids]
+  );
+  return r?.changes ?? r?.rowCount ?? ids.length;
+}
+
 async function createSearch(db, { source = 'manual', runId = null, markets = [], keywords = [] }) {
   const id = newId();
   await db.exec(
@@ -131,4 +147,4 @@ async function finishSearch(db, id, { status = 'complete', found = 0, newChannel
 
 const searchRow = (r) => (r ? { ...r, markets: parseJson(r.markets, []), keywords: parseJson(r.keywords, []) } : null);
 
-module.exports = { hydrate, listCandidates, candidatesByIds, searchCandidates, upsertChannels, queuedChannels, takeChannels, createSearch, finishSearch, searchRow };
+module.exports = { hydrate, listCandidates, candidatesByIds, searchCandidates, upsertChannels, queuedChannels, takeChannels, requeueChannels, createSearch, finishSearch, searchRow };

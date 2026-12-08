@@ -10,6 +10,7 @@ const { fetchChannelEvidence } = require('./youtube-discovery');
 const llmFitReview = require('./llm-fit-review');
 const evidenceTranslate = require('./evidence-translate');
 const scoring = require('./scoring-proposals');
+const { isUnavailable } = require('./llm');
 
 const CONCURRENCY = 4;
 
@@ -102,26 +103,46 @@ async function saveScoreError(db, channelId, e, { arm = null, experimentId = nul
  */
 async function reviewChannels(deps, rows, { evidence = null } = {}) {
   const { db, llm } = deps;
-  await markScoring(db, rows.map(r => r.id));
+  const ids = rows.map(r => r.id);
+  // What each row's score was before, to put back if the model turns out to be unavailable.
+  const before = new Map(ids.length
+    ? (await db.query(`SELECT channel_id, status FROM scores WHERE channel_id IN (${inList(ids)})`, ids)).rows.map(r => [r.channel_id, r.status])
+    : []);
+  await markScoring(db, ids);
   const ev = evidence || (await (deps.enrich ? deps.enrich(rows) : enrichChannels(deps, rows))).evidence;
-  const out = { reviewed: 0, errors: 0, input_tokens: 0, output_tokens: 0, model: null, arms: {} };
+  const out = { reviewed: 0, errors: 0, input_tokens: 0, output_tokens: 0, model: null, arms: {}, unavailable: null, not_scored: [] };
   const state = await scoring.getState(db);
   await llmFitReview.mapLimit(rows, CONCURRENCY, async (row) => {
+    // No balance or over the monthly cap: every call after the first would fail the same way.
+    if (out.unavailable) { out.not_scored.push(row.id); return; }
     const recent = ev[row.id]?.titles || row.recent_titles || [];
     const { prompt, arm, experiment_id: experimentId } = await scoring.promptForChannel(db, row.id, state);
-    if (arm) out.arms[arm] = (out.arms[arm] || 0) + 1;
     try {
       const r = await llmFitReview.reviewCandidate({ ...row, recent_titles: recent }, { complete: completeFor(llm, 'score'), prompt });
       await saveScore(db, row.id, r, { arm, experimentId });
+      if (arm) out.arms[arm] = (out.arms[arm] || 0) + 1;
       out.reviewed++;
       out.input_tokens += r.input_tokens || 0;
       out.output_tokens += r.output_tokens || 0;
       out.model = r.model || out.model;
     } catch (e) {
+      if (isUnavailable(e)) {
+        // Not this channel's fault: no error row (an error would fall back to
+        // the rule score's tier), the channel just isn't scored yet.
+        out.unavailable = out.unavailable || { code: e.code || `HTTP_${e.status}`, message: String(e.message).slice(0, 300) };
+        out.not_scored.push(row.id);
+        return;
+      }
+      if (arm) out.arms[arm] = (out.arms[arm] || 0) + 1;
       out.errors++;
       await saveScoreError(db, row.id, e, { arm, experimentId });
     }
   });
+  // Rows left unscored go back to how they were: no row, or the earlier status.
+  for (const id of out.not_scored) {
+    if (!before.has(id)) await db.exec("DELETE FROM scores WHERE channel_id = ? AND status = 'pending'", [id]);
+    else await db.exec("UPDATE scores SET status = ? WHERE channel_id = ? AND status = 'pending'", [before.get(id), id]);
+  }
   return out;
 }
 

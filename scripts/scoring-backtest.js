@@ -54,11 +54,13 @@ function markdown(p, complete) {
     '',
     `${b.generated_at.slice(0, 10)} 生成。提案：${p.title}（基于 ${p.base_version}，builder ${p.builder}）。只含汇总，不含博主。`,
     '',
-    ...(complete ? [] : [`> **回测不完整**：打分调用失败 提案 ${b.errors.candidate} 次、当前版本 ${b.errors.current} 次（上限是频道数的 5%）。下面的对比不能用来下结论，这个提案在重新回测前不能批准。`, '']),
+    ...(complete ? [] : [`> **回测不完整**：${b.llm_unavailable ? `模型不可用（${b.llm_unavailable.code}），之后的调用已停止；` : ''}打分调用失败 提案 ${b.errors.candidate} 次、当前版本 ${b.errors.current} 次${b.errors.noise != null ? `、噪声重跑 ${b.errors.noise} 次` : ''}（上限是各自调用数的 5%）。下面的对比不能用来下结论，这个提案在重新回测前不能批准。`, '']),
     `- 切分日期 ${b.split_at}：之前的合作和首封邮件是分析集，之后的是检验集。结论看检验集。`,
-    `- 收益指标：${b.value}；回复率：首封邮件发出后 ${b.reply_days} 天内的回复，只算发出满 ${b.reply_days} 天的邮件。`,
-    `- 频道 ${b.population.channels} 个：打分时保存的输入 ${b.population.inputs_saved} 个，用频道表里存的文本 ${b.population.inputs_from_channel_row} 个；没有视频标题 ${b.population.inputs_without_titles} 个；结果之后可能被刷新 ${b.population.inputs_maybe_refreshed} 个。`,
-    `- 回测没有调用 YouTube。模型 ${b.model || '—'}，花费 $${n2(b.cost_usd)}（预估 $${n2(b.estimate_usd)}），失败调用：提案 ${b.errors.candidate}、当前版本 ${b.errors.current}。`,
+    `- 收益指标：${b.value}；回复率：首封邮件发出后 ${b.reply_days} 天内的回复，只算 ${b.reply_days} 天窗口在回复记录截止时间之前结束的邮件。`,
+    ...(b.replies_observed_until ? [`- 回复记录截止：${b.replies_observed_until.slice(0, 16).replace('T', ' ')}（UTC），${b.replies_observed_source === 'reply_sync' ? '来自每个发件邮箱最后一次同步成功的时间（取最早的）' : '没有每个发件邮箱的同步记录，用库里最新的一条发信或回复时间代替'}。`] : []),
+    `- 频道 ${b.population.channels} 个：打分时保存的输入 ${b.population.inputs_saved} 个，用频道表里存的文本 ${b.population.inputs_from_channel_row} 个；没有视频标题 ${b.population.inputs_without_titles} 个。`,
+    ...(b.population.inputs_refresh_unknown != null ? [`- 文本在结果之后有没有被刷新：可能刷新过 ${b.population.inputs_maybe_refreshed} 个（updated_at 晚于结果日期；分不出改的是简介还是只补了标题），没刷新 ${b.population.inputs_not_refreshed} 个，无法判断 ${b.population.inputs_refresh_unknown} 个（从旧应用迁移、之后没被写过的行没有 updated_at）。`] : [`- 结果之后可能被刷新 ${b.population.inputs_maybe_refreshed} 个。`]),
+    `- 回测没有调用 YouTube。模型 ${b.model || '—'}，花费 $${n2(b.cost_usd)}（预估 $${n2(b.estimate_usd)}），失败调用：提案 ${b.errors.candidate}、当前版本 ${b.errors.current}${b.errors.noise != null ? `、噪声重跑 ${b.errors.noise}` : ''}。所有打分调用都关闭缓存。`,
     '',
   ];
   for (const half of ['test', 'analysis']) {
@@ -76,16 +78,24 @@ function markdown(p, complete) {
     lines.push('');
   }
   const a = b.agreement;
+  const kap = (x) => (x.kappa == null ? '—' : n2(x.kappa));
   lines.push('## 和当前版本逐个频道比较', '',
-    `${a.channels} 个频道两边都打上分：档位相同 ${pct(a.same_tier)}，平均 |Δ分| ${n2(a.mean_abs_diff)}，平均 Δ ${n2(a.mean_diff)}，最大 |Δ| ${a.max_abs_diff ?? '—'}。`, '',
+    `${a.channels} 个频道两边都打上分：档位相同 ${pct(a.same_tier)}（随机就能达到 ${pct(a.chance_agreement)}），Cohen's kappa ${kap(a)}；平均 |Δ分| ${n2(a.mean_abs_diff)}，平均 Δ ${n2(a.mean_diff)}，最大 |Δ| ${a.max_abs_diff ?? '—'}。`, '',
     '| 当前 → 提案 | 频道数 |', '|---|---:|',
-    ...Object.entries(a.tier_moves).sort().map(([k, v]) => `| ${k} | ${v} |`), '',
-    '## 说明', '', ...b.notes.map(x => `- ${x}`),
+    ...Object.entries(a.tier_moves).sort().map(([k, v]) => `| ${k} | ${v} |`), '');
+  if (b.noise) {
+    const z = b.noise;
+    lines.push('## 噪声底线：同一输入把当前版本跑两次', '',
+      `按正在使用的档位比例抽 ${z.sample} 个频道（${Object.entries(z.by_stratum).map(([k, v]) => `${k} ${v}`).join('，')}），用 ${z.version} 在同样的输入上再打一次分（关闭缓存），和“当前版本（重新打分）”那一遍比较。`, '',
+      `${z.channels} 个频道两遍都打上分：档位相同 ${pct(z.same_tier)}（随机 ${pct(z.chance_agreement)}），kappa ${kap(z)}；平均 |Δ分| ${n2(z.mean_abs_diff)}，最大 |Δ| ${z.max_abs_diff ?? '—'}。`, '',
+      `提案和当前版本的差别（kappa ${kap(a)}），要明显低于当前版本和它自己的差别（kappa ${kap(z)}），才说明提示词本身带来了变化。`, '');
+  }
+  lines.push('## 说明', '', ...b.notes.map(x => `- ${x}`),
     `- 已存分数的版本：${b.stored_versions.map(v => `${v.version} ${v.n}`).join('，')}`, '');
   return lines.join('\n');
 }
 
-(async () => {
+async function main() {
   const a = args(process.argv);
   const file = path.resolve(a.db);
   const raw = new Database(file, { readonly: true });
@@ -125,5 +135,9 @@ function markdown(p, complete) {
   fs.writeFileSync(out, markdown(done, sp.backtestComplete(done.backtest)));
   console.log(`status ${done.status}; report ${path.relative(ROOT, out)} (local only)`);
   db.close();
-})().catch(e => { console.error('FAILED', e.code || '', e.message); process.exit(1); });
+}
+
+if (require.main === module) main().catch(e => { console.error('FAILED', e.code || '', e.message); process.exit(1); });
+
+module.exports = { markdown };
 

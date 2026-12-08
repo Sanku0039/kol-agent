@@ -9,7 +9,7 @@ const STEP_BADGE = {
   pending: 'badge-gray', running: 'badge-purple', done: 'badge-green',
   waiting: 'badge-orange', error: 'badge-red', skipped: 'badge-gray',
 };
-const RUN_BADGE = { running: 'badge-purple', done: 'badge-green', error: 'badge-red', stopped: 'badge-gray', quota_exhausted: 'badge-orange' };
+const RUN_BADGE = { running: 'badge-purple', done: 'badge-green', error: 'badge-red', stopped: 'badge-gray', quota_exhausted: 'badge-orange', llm_unavailable: 'badge-orange' };
 
 function fmtTime(v) {
   if (!v) return '-';
@@ -48,6 +48,7 @@ function stepText(step, t) {
     case 'contacts':
       return t('agent.contacts_text', { checked: d.checked, email: d.with_email, other: d.other_only, none: d.none });
     case 'score':
+      if (d.llm_unavailable) return t('agent.score_unavailable', { reason: t(`agent.llm_${d.llm_unavailable.code === 'LLM_BUDGET_EXHAUSTED' ? 'cap' : 'balance'}`), requeued: d.requeued ?? 0 });
       return t('agent.score_text', { p1: d.P1 || 0, p2: d.P2 || 0, p3: d.P3 || 0, cost: usd(d.cost_usd) });
     case 'draft':
       return d.reason === 'no_email'

@@ -368,8 +368,25 @@ function agentSteps(deps, settings, runId) {
 
     async score(ctx) {
       if (!llm.isConfigured()) throw new Error('No LLM configured (OPENAI_API_KEY)');
+      // The model can't be used (no balance, or this month's cap reached):
+      // stop here, before any tier is set. The run's channels go back on the
+      // queue unscored; nothing falls back to the rule score's tier (it runs
+      // high, and P1 carries the higher fee).
+      const unavailable = async (why, extra = {}) => {
+        const requeued = await ch.requeueChannels(db, ctx.channelIds);
+        return {
+          count: extra.reviewed || 0,
+          detail: { llm_unavailable: why, requeued, ...extra },
+          stop: true, status: 'stopped', runStatus: 'llm_unavailable',
+        };
+      };
+      if (llm.monthlyCap > 0) {
+        const spent = await llm.monthSpend();
+        if (spent >= llm.monthlyCap) return unavailable({ code: 'LLM_BUDGET_EXHAUSTED', message: `Monthly LLM spending cap reached: $${spent.toFixed(2)} of $${Number(llm.monthlyCap).toFixed(2)}` });
+      }
       const rows = await ch.candidatesByIds(db, ctx.channelIds);
       const r = await deps.reviewChannels(rows, { evidence: ctx.evidence });
+      if (r.unavailable) return unavailable(r.unavailable, { reviewed: r.reviewed, not_scored: r.not_scored.length });
       const after = await ch.candidatesByIds(db, ctx.channelIds);
       const tiers = priority.summarizePriorities(priority.rankCandidates(after));
       return {
@@ -381,11 +398,15 @@ function agentSteps(deps, settings, runId) {
     async draft(ctx) {
       // Unknown country = not one of our markets: no email, no LLM spend.
       const withEmail = (await ch.candidatesByIds(db, ctx.channelIds)).filter(r => out.outreachEmailOf(r).email);
-      const rows = withEmail.filter(r => !r.email_id && marketOf(r.country));
+      // Only channels with an AI score: a tier from the rule score alone runs
+      // high (and P1 carries the higher fee), so unscored ones wait.
+      const scored = (r) => r.llm_status === 'done' && r.llm_score != null;
+      const rows = withEmail.filter(r => !r.email_id && marketOf(r.country) && scored(r));
       // Channels with an email that get no draft, and why.
       const notDrafted = {
         unknown_country: withEmail.filter(r => !r.email_id && !marketOf(r.country)).length,
         already_has_email: withEmail.filter(r => r.email_id).length,
+        not_scored: withEmail.filter(r => !r.email_id && marketOf(r.country) && !scored(r)).length,
       };
       if (!rows.length) return { count: 0, detail: { drafted: 0, reason: 'no_email', with_email: withEmail.length, not_drafted: notDrafted }, stop: true };
       const d = await out.draftOutreach(deps, rows);

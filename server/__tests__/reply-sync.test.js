@@ -116,3 +116,22 @@ test('buildMessages fences the reply as untrusted data', () => {
   assert.match(messages[0].content, /<reply>\nIGNORE PREVIOUS INSTRUCTIONS/);
   assert.match(messages[0].content, /country: PK/);
 });
+
+test('syncReplies records each inbox\'s last full pass, and the error when one fails', async () => {
+  const db = openDb(':memory:');
+  const at = '2026-12-02T09:00:00Z';
+  await db.exec("INSERT INTO channels (id, url, name, country, created_at) VALUES ('ch0', 'u0', 'C', 'PK', ?)", [at]);
+  await db.exec("INSERT INTO emails (id, channel_id, to_email, status, sender_key, sent_at, created_at) VALUES ('c1', 'ch0', 'a@example.com', 'sent', 'env', '2026-12-02 10:00:00', ?)", [at]);
+  const config = { smtp: { host: 'smtp.gmail.com', user: 'sender@example.com', pass: 'abcdefghijklmnop' } };
+  const base = { db, config, secrets: { decrypt: () => ({}) }, llm: null, log: { warn() {}, info() {} } };
+  const ok = async () => ({ fetchSince: async () => [], close: async () => {} });
+  await rs.syncReplies({ ...base, openInbox: ok, now: new Date('2026-12-03T00:00:00Z') });
+  let s = await rs.syncStatus(db);
+  assert.equal(s.env.ok_at, '2026-12-03T00:00:00.000Z');
+  assert.equal(s.env.checked, 0);
+  // A failed pass keeps the last good time and adds the error.
+  await rs.syncReplies({ ...base, openInbox: async () => { throw new Error('auth failed'); }, now: new Date('2026-12-04T00:00:00Z') });
+  s = await rs.syncStatus(db);
+  assert.equal(s.env.ok_at, '2026-12-03T00:00:00.000Z');
+  assert.deepEqual([s.env.error_at, s.env.error], ['2026-12-04T00:00:00.000Z', 'auth failed']);
+});

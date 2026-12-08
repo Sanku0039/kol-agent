@@ -188,8 +188,14 @@ test('backtest (demo data): stored text only, no YouTube call; split in time; fo
     assert.deepEqual(Object.keys(b.halves.test.scorers), ['candidate', 'current', 'current_stored', 'rule']);
     assert.ok(b.halves.test.sent + b.halves.analysis.sent === b.population.sent);
     assert.equal(b.population.scored_inputs, b.population.channels);
-    assert.deepEqual(b.errors, { candidate: 0, current: 0 });
+    assert.deepEqual(b.errors, { candidate: 0, current: 0, noise: 0 });
     assert.ok(b.agreement.channels > 0);
+    assert.ok('kappa' in b.agreement && 'chance_agreement' in b.agreement);
+    // The noise floor: the version in force scored twice on the same channels.
+    assert.equal(b.noise.version, 'offerwall-fit-v3');
+    assert.equal(b.noise.sample, Math.min(sp.LIMITS.noise_sample, b.population.scored_inputs));
+    assert.equal(b.noise.channels, b.noise.sample);
+    assert.ok(b.replies_observed_until && b.replies_observed_source);
     assert.ok(b.notes.some(n => n.startsWith('no_youtube_calls')));
 
     // Run again with YouTube gone: nothing asks for it.
@@ -200,7 +206,7 @@ test('backtest (demo data): stored text only, no YouTube call; split in time; fo
     const done = await sp.runBacktest({ db, llm, youtube }, p.id, { splitAt: b.split_at });
     assert.equal(done.status, 'backtested');
     assert.ok(calls.length > 0 && calls.every(c => c.cache === false && c.purpose === 'scoring_backtest'));
-    assert.equal(calls.length, done.backtest.population.scored_inputs * 2, 'each channel once per prompt');
+    assert.equal(calls.length, done.backtest.population.scored_inputs * 2 + done.backtest.noise.sample, 'each channel once per prompt, plus the noise sample again');
     // Over the cost cap: refused before any call.
     const before = calls.length;
     await assert.rejects(sp.runBacktest({ db, llm, youtube }, p.id, { maxUsd: 0.0001 }), e => e.code === 'BACKTEST_TOO_EXPENSIVE');
@@ -286,4 +292,79 @@ test('API: v4 is proposed and backtested; approve and roll back from the Scoring
     assert.equal((await t.call('POST', '/scoring/proposals', { kind: 'nope' })).status, 400);
     assert.equal((await t.call('GET', '/scoring', undefined, { auth: false })).status, 401);
   } finally { await t.close(); }
+});
+
+test("Cohen's kappa: agreement beyond chance", () => {
+  assert.deepEqual(sp.cohenKappa(['P1', 'P2', 'P3'], ['P1', 'P2', 'P3']), { n: 3, observed: 1, chance: 0.3333, kappa: 1 });
+  assert.equal(sp.cohenKappa(['P1', 'P2', 'P1', 'P2'], ['P1', 'P2', 'P2', 'P1']).kappa, 0);
+  // 40 channels, 35 P2 on both sides, 90% the same tier: chance alone gives about 77%.
+  const a = [...Array(35).fill('P2'), 'P1', 'P1', 'P1', 'P3', 'P3'];
+  const b = [...Array(33).fill('P2'), 'P1', 'P1', 'P1', 'P1', 'P2', 'P3', 'P2'];
+  const k = sp.cohenKappa(a, b);
+  assert.equal(k.observed, 0.9);
+  assert.ok(Math.abs(k.chance - 0.77) < 0.02, String(k.chance));
+  assert.ok(k.kappa > 0.5 && k.kappa < 0.62, String(k.kappa));
+  assert.equal(sp.cohenKappa(['P2', 'P2'], ['P2', 'P2']).kappa, null, 'all in one tier: chance is 1');
+  assert.equal(sp.cohenKappa(['P1'], ['P1']).kappa, null);
+});
+
+test('noise sample: tier proportions, fixed order, all of a small population', () => {
+  const strata = new Map(Array.from({ length: 1000 }, (_, i) => [`c${i}`, i < 100 ? 'P1' : i < 850 ? 'P2' : 'P3']));
+  const s1 = sp.stratifiedSample(strata, 200, 7);
+  assert.equal(s1.ids.length, 200);
+  assert.deepEqual(s1.by_stratum, { P1: 20, P2: 150, P3: 30 });
+  assert.deepEqual(sp.stratifiedSample(strata, 200, 7).ids, s1.ids, 'reproducible');
+  assert.notDeepEqual(sp.stratifiedSample(strata, 200, 8).ids, s1.ids, 'the seed picks');
+  const odd = new Map([['a', 'P1'], ['b', 'P2'], ['c', 'P2'], ['d', 'P3'], ['e', 'P3'], ['f', 'P3']]);
+  assert.equal(sp.stratifiedSample(odd, 4, 1).ids.length, 4);
+  assert.equal(sp.stratifiedSample(odd, 10, 1).ids.length, 6);
+});
+
+test('replies are only counted up to when they are known: the reply sync, or else the latest record', async () => {
+  const t = await startTestApp();
+  try {
+    const { db } = t.deps;
+    const send = (id, at, sender, replyAt = null) => db.exec(
+      "INSERT INTO channels (id, youtube_id, url, name, country, created_at) VALUES (?, ?, ?, 'n', 'PK', ?)", [id, `UC${id}`, `https://www.youtube.com/channel/UC${id}`, at]
+    ).then(() => db.exec(
+      "INSERT INTO emails (id, channel_id, to_email, status, sender_key, sent_at, reply_at, created_at, updated_at) VALUES (?, ?, 'x@y.test', 'sent', ?, ?, ?, ?, ?)",
+      [`e${id}`, id, sender, at, replyAt, at, at]
+    ));
+    await send('a', '2026-11-01T00:00:00Z', 'env', '2026-11-02T00:00:00Z');
+    await send('b', '2026-11-20T00:00:00Z', 'env');
+    await send('c', '2026-11-25T00:00:00Z', 'mb1');
+    const now = new Date('2026-12-20T00:00:00Z');
+    // No sync recorded: the latest send (11-25) stands in, so only sends up to 11-18 count.
+    let o = await sp.replyObservation(db, now);
+    assert.deepEqual([o.at, o.source], ['2026-11-25T00:00:00.000Z', 'latest_email_record']);
+    let data = await sp.backtestData(db, { now, splitAt: '2026-11-10' });
+    assert.deepEqual(data.sent.map(e => e.channel_id), ['a']);
+    // Every sender synced: the earliest full pass bounds it.
+    await require('../settings').setSetting(db, 'reply_sync', { env: { ok_at: '2026-12-10T00:00:00Z' }, mb1: { ok_at: '2026-12-05T00:00:00Z' } });
+    o = await sp.replyObservation(db, now);
+    assert.deepEqual([o.at, o.source], ['2026-12-05T00:00:00.000Z', 'reply_sync']);
+    data = await sp.backtestData(db, { now, splitAt: '2026-11-10' });
+    assert.deepEqual(data.sent.map(e => e.channel_id), ['a', 'b', 'c']);
+    assert.equal(data.sent.find(e => e.channel_id === 'a').replied, true);
+  } finally { await t.close(); }
+});
+
+test('backtest: the model unavailable (402) stops the calls; the report says so and cannot be approved', async () => {
+  let n = 0;
+  const llm = fakeLlm((args) => {
+    if (promptKind(args) !== 'review') return '{}';
+    n++;
+    throw Object.assign(new Error('LLM HTTP 402: Insufficient Balance'), { status: 402, code: 'LLM_PAYMENT_REQUIRED' });
+  });
+  const deps = demoDeps(demoConfig({ PORT: '0' }));
+  try {
+    await seed(deps);
+    const [v4] = await sp.listProposals(deps.db);
+    const done = await sp.runBacktest({ ...deps, llm }, v4.id);
+    assert.ok(n <= sp.LIMITS.concurrency, `${n} calls`);
+    assert.equal(done.backtest.llm_unavailable.code, 'LLM_PAYMENT_REQUIRED');
+    assert.equal(done.backtest.complete, false);
+    assert.match((await deps.db.queryOne('SELECT note FROM scoring_proposal_events ORDER BY id DESC LIMIT 1')).note, /^INCOMPLETE [(]model unavailable/);
+    await assert.rejects(sp.approve(deps.db, v4.id, { actor: 'human' }), e => e.code === 'BACKTEST_INCOMPLETE');
+  } finally { deps.db.close(); }
 });

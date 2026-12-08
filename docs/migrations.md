@@ -119,3 +119,11 @@ node scripts/migrate-db.js --db data/kol-agent.db
 - 当前生效的版本和进行中的实验存在 `settings` 的 `scoring` 项里；没有这一项时，生效版本是代码内置的 `offerwall-fit-v3`，行为和迁移前完全一样。
 - 状态流转：`draft → backtested → approved | rejected → active → rolled_back`。批准、拒绝、回滚只接受人的操作（登录后的页面请求），代码会拒绝其他来源。批准即上线，同时保留对照组（默认 50%）继续用旧版本；同一时间只能有一个实验。
 - 回滚到第 4 版：先在评分提案页把在线的版本回滚（恢复 `offerwall-fit-v3`），再用迁移前的备份恢复。第 4 版的代码不读这些新表和新列。
+
+## 第 5 版之后：回复同步记录、噪声底线、模型不可用（表结构不变）
+
+`user_version` 仍是 5，不需要运行迁移脚本，旧数据一行都不改。
+
+- `settings` 新增一项 `reply_sync`：回复同步每次完整读完一个发件邮箱，就记下时间（`ok_at`）、读到的邮件数、回复数、退信数；失败时记下 `error_at` 和错误，`ok_at` 保留上一次成功的时间。没有这一项时，回测用库里最新的一条发信或回复时间当作回复记录的截止时间。
+- 回测报告（存在 `scoring_proposals.backtest`）新增：`agreement.kappa` / `chance_agreement`、`noise`（噪声底线）、`errors.noise`、`llm_unavailable`、`replies_observed_until` / `replies_observed_source`、`population.inputs_refresh_unknown` / `inputs_not_refreshed`。旧报告没有这些字段，页面和脚本照常显示，能否批准的判断也照旧。
+- `agent_runs.status` 多了一个值 `llm_unavailable`。

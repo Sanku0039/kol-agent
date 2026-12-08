@@ -16,6 +16,7 @@
  */
 
 const { newId } = require('./util');
+const { getSetting, setSetting } = require('./settings');
 
 const LOOKBACK_CAP_DAYS = 30;
 const BOUNCE_FROM = /mailer-daemon@|postmaster@/i;
@@ -146,6 +147,21 @@ async function senderAccounts({ db, config, secrets }) {
 }
 
 /**
+ * Per sender key (settings 'reply_sync'): when its inbox was last read to the
+ * end (ok_at) and the last error. Reply rates are only complete up to ok_at.
+ */
+async function recordSync(db, key, patch) {
+  const cur = await getSetting(db, 'reply_sync', {});
+  const all = cur && typeof cur === 'object' ? cur : {};
+  await setSetting(db, 'reply_sync', { ...all, [key]: { ...(all[key] || {}), ...patch } });
+}
+
+/** { [sender key]: { ok_at, since, checked, replies, bounces, error_at, error } } */
+async function syncStatus(db) {
+  return getSetting(db, 'reply_sync', {}) || {};
+}
+
+/**
  * One sync pass over every sender inbox.
  * @returns {{ checked:number, replies:number, bounces:number, errors:Array, analyzed:string[] }}
  */
@@ -221,9 +237,12 @@ async function syncReplies({ db, config, secrets, llm, openInbox = openGmailInbo
         );
         result.bounces++;
       }
+      // The last pass that read this inbox to the end: replies after it can't be in the database yet.
+      await recordSync(db, acct.key, { ok_at: now.toISOString(), since: since.toISOString(), checked: messages.length, replies: replies.length, bounces: bounces.length });
     } catch (e) {
       result.errors.push({ account: acct.user, error: e.message });
       log.warn('[reply-sync]', acct.user, e.message);
+      await recordSync(db, acct.key, { error_at: now.toISOString(), error: String(e.message).slice(0, 300) }).catch(() => {});
     } finally {
       if (inbox) await inbox.close();
     }
@@ -253,4 +272,4 @@ function startReplySync(deps, { everyMs = 5 * 60 * 1000, log = console } = {}) {
   return () => { clearInterval(timer); clearTimeout(first); };
 }
 
-module.exports = { toMs, stripQuoted, isBounce, bouncedRecipients, classifyMessages, senderAccounts, syncReplies, openGmailInbox, startReplySync };
+module.exports = { syncStatus, toMs, stripQuoted, isBounce, bouncedRecipients, classifyMessages, senderAccounts, syncReplies, openGmailInbox, startReplySync };

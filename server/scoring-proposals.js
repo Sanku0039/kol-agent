@@ -37,6 +37,7 @@ const { getSetting, setSetting } = require('./settings');
 const { wilson, rng, seedOf, quantile } = require('./roi-stats');
 const fx = require('./fx');
 const { fail, nowIso, parseJson } = require('./util');
+const { isUnavailable } = require('./llm');
 
 const STATUSES = ['draft', 'backtested', 'approved', 'rejected', 'active', 'rolled_back'];
 const TRANSITIONS = {
@@ -67,6 +68,9 @@ const LIMITS = Object.freeze({
   // A backtest with more failed scoring calls than this, on either side, is
   // incomplete: it is kept for reading, but cannot be approved.
   max_error_share: 0.05,
+  // Noise floor: this many channels (stratified by their tier in use) are
+  // scored a second time with the version in force, same input, no cache.
+  noise_sample: 200,
 });
 
 // Passages every prompt keeps word for word: the bands the verdict and the
@@ -241,8 +245,12 @@ async function createProposal(db, f, { author = 'human' } = {}) {
 /** A backtest whose scoring calls mostly went through, on both sides. */
 function backtestComplete(b) {
   if (!b || !b.population) return false;
+  if (b.llm_unavailable) return false;
   const n = b.population.scored_inputs || 0;
-  return ['candidate', 'current'].every(k => (b.errors?.[k] || 0) <= LIMITS.max_error_share * n);
+  const sides = ['candidate', 'current'].every(k => (b.errors?.[k] || 0) <= LIMITS.max_error_share * n);
+  // The noise run (reports from before it existed have none).
+  const noise = !b.noise || (b.errors?.noise || 0) <= LIMITS.max_error_share * (b.noise.sample || 0);
+  return sides && noise;
 }
 
 /**
@@ -335,6 +343,100 @@ function spearmanCi(pairs, { iterations = LIMITS.bootstrap_iterations, seed = LI
   return { rho: r4(rho), ci: draws.length ? [r4(quantile(draws, 0.025)), r4(quantile(draws, 0.975))] : null, n: pairs.length };
 }
 
+/**
+ * Cohen's kappa for two ratings of the same items: agreement beyond what the
+ * two tier distributions would give by chance. With most channels in one
+ * tier, a high agreement rate can be mostly chance.
+ * @returns {{ n, observed, chance, kappa }} kappa null under 2 items or when chance is 1
+ */
+function cohenKappa(a, b) {
+  const n = Math.min(a.length, b.length);
+  const r4 = (x) => (x == null ? null : Math.round(x * 10000) / 10000);
+  if (n < 2) return { n, observed: null, chance: null, kappa: null };
+  let agree = 0;
+  const ca = {};
+  const cb = {};
+  for (let i = 0; i < n; i++) {
+    if (a[i] === b[i]) agree++;
+    ca[a[i]] = (ca[a[i]] || 0) + 1;
+    cb[b[i]] = (cb[b[i]] || 0) + 1;
+  }
+  const po = agree / n;
+  let pe = 0;
+  for (const k of new Set([...Object.keys(ca), ...Object.keys(cb)])) pe += ((ca[k] || 0) / n) * ((cb[k] || 0) / n);
+  return { n, observed: r4(po), chance: r4(pe), kappa: pe >= 1 ? null : r4((po - pe) / (1 - pe)) };
+}
+
+/** Two score maps on the channels both have: same tier, kappa, score differences, tier moves (a → b). */
+function tierAgreement(a, b) {
+  const both = [...a.keys()].filter(cid => b.has(cid));
+  const ta = both.map(cid => tierOf(a.get(cid)));
+  const tb = both.map(cid => tierOf(b.get(cid)));
+  const diffs = both.map(cid => b.get(cid) - a.get(cid));
+  const moves = {};
+  both.forEach((cid, i) => { const k = `${ta[i]}→${tb[i]}`; moves[k] = (moves[k] || 0) + 1; });
+  const k = cohenKappa(ta, tb);
+  return {
+    channels: both.length,
+    same_tier: k.observed,
+    chance_agreement: k.chance,
+    kappa: k.kappa,
+    mean_abs_diff: diffs.length ? Math.round((diffs.reduce((s, x) => s + Math.abs(x), 0) / diffs.length) * 100) / 100 : null,
+    mean_diff: diffs.length ? Math.round((diffs.reduce((s, x) => s + x, 0) / diffs.length) * 100) / 100 : null,
+    max_abs_diff: diffs.length ? Math.max(...diffs.map(Math.abs)) : null,
+    tier_moves: moves,
+  };
+}
+
+/**
+ * The noise sample: n channels in the proportions of their stratum (largest
+ * remainder), each stratum in a fixed pseudo-random order (sha256 of the
+ * channel id and the seed), so the same database gives the same sample.
+ * @param strata  Map channel id → stratum (its tier in use, or 'none')
+ */
+function stratifiedSample(strata, n, seed = LIMITS.seed) {
+  const groups = new Map();
+  for (const [cid, k] of strata) (groups.get(k) || groups.set(k, []).get(k)).push(cid);
+  const total = strata.size;
+  if (total <= n) return { ids: [...strata.keys()], by_stratum: Object.fromEntries([...groups].map(([k, v]) => [k, v.length])) };
+  const quota = [...groups].map(([k, v]) => ({ k, v, exact: (v.length * n) / total }));
+  for (const q of quota) q.take = Math.floor(q.exact);
+  let left = n - quota.reduce((s, q) => s + q.take, 0);
+  for (const q of [...quota].sort((x, y) => (y.exact - y.take) - (x.exact - x.take) || String(x.k).localeCompare(String(y.k)))) {
+    if (left <= 0) break;
+    q.take++;
+    left--;
+  }
+  const order = (cid) => crypto.createHash('sha256').update(`${cid}|noise|${seed}`).digest('hex');
+  const ids = [];
+  const by = {};
+  for (const q of quota) {
+    const pick = [...q.v].sort((x, y) => (order(x) < order(y) ? -1 : 1)).slice(0, q.take);
+    ids.push(...pick);
+    by[q.k] = pick.length;
+  }
+  return { ids, by_stratum: by };
+}
+
+/**
+ * Up to when replies are in the database. Reply sync records each sender's
+ * last full pass (settings 'reply_sync', reply-sync.js); when some sender has
+ * none, the latest send or reply stored stands in (replies can't be known
+ * past it). A reply window only counts emails whose window ended by then.
+ */
+async function replyObservation(db, now = new Date()) {
+  const keys = (await db.query('SELECT DISTINCT sender_key FROM emails WHERE sent_at IS NOT NULL AND sender_key IS NOT NULL')).rows.map(r => r.sender_key);
+  const sync = (await getSetting(db, 'reply_sync', {})) || {};
+  const perSender = Object.fromEntries(keys.map(k => [k, sync[k]?.ok_at || null]));
+  const ms = (v) => { const t = Date.parse(String(v || '').replace(' ', 'T') + (/[zZ]|[+-]\d\d:?\d\d$/.test(String(v || '')) ? '' : 'Z')); return Number.isFinite(t) ? t : null; };
+  const capped = (t) => new Date(Math.min(t, now.getTime())).toISOString();
+  const synced = keys.map(k => ms(perSender[k]));
+  if (keys.length && synced.every(t => t != null)) return { at: capped(Math.min(...synced)), source: 'reply_sync', per_sender: perSender };
+  const last = await db.queryOne('SELECT MAX(sent_at) AS s, MAX(reply_at) AS r FROM emails');
+  const t = Math.max(ms(last?.s) ?? -Infinity, ms(last?.r) ?? -Infinity);
+  return { at: Number.isFinite(t) ? capped(t) : now.toISOString(), source: keys.length ? 'latest_email_record' : 'now', per_sender: perSender };
+}
+
 const median = (xs) => {
   const s = [...xs].sort();
   return s.length ? s[Math.floor((s.length - 1) / 2)] : null;
@@ -344,8 +446,9 @@ const median = (xs) => {
  * What a backtest stands on, all from the database:
  *   deals  settled (weeks paid), not estimated, not excluded, with a channel:
  *          value = users per 100 CNY at today's rates (the ROI page's)
- *   sent   each channel's first email sent at least reply_days ago, and
- *          whether a reply came within reply_days
+ *   sent   each channel's first email whose reply_days window ended by the
+ *          time replies are known up to (replyObservation), and whether a
+ *          reply came within reply_days
  * Split in time at `splitAt` (default: the median deal date; with fewer
  * than 6 deals, the median date of all outcomes, deals and first emails):
  * before it is the analysis half (what a proposal's author may read), from
@@ -358,7 +461,8 @@ async function backtestData(db, { splitAt = null, now = new Date() } = {}) {
     `SELECT id, channel_id, market, currency, prepay_pkr, paid_pkr, users, deal_date FROM deals
      WHERE excluded = 0 AND estimated = 0 AND channel_id IS NOT NULL AND deal_date IS NOT NULL`
   )).rows.filter(d => settled.has(d.id));
-  const cutoff = new Date(now.getTime() - LIMITS.reply_days * 86400000).toISOString();
+  const observed = await replyObservation(db, now);
+  const cutoff = new Date(Date.parse(observed.at) - LIMITS.reply_days * 86400000).toISOString();
   const sends = (await db.query('SELECT channel_id, sent_at, reply_at FROM emails WHERE sent_at IS NOT NULL AND channel_id IS NOT NULL ORDER BY sent_at')).rows;
   const split = splitAt
     || (dealRows.length >= 6 ? median(dealRows.map(d => d.deal_date)) : median([...dealRows.map(d => d.deal_date), ...sends.filter(e => e.sent_at <= cutoff).map(e => e.sent_at.slice(0, 10))]))
@@ -377,7 +481,7 @@ async function backtestData(db, { splitAt = null, now = new Date() } = {}) {
     const replied = !!e.reply_at && Date.parse(e.reply_at) - Date.parse(e.sent_at) <= LIMITS.reply_days * 86400000;
     first.set(e.channel_id, { channel_id: e.channel_id, sent_at: e.sent_at, replied, half: e.sent_at.slice(0, 10) < split ? 'analysis' : 'test' });
   }
-  return { split_at: split, deals, sent: [...first.values()] };
+  return { split_at: split, deals, sent: [...first.values()], replies_observed_until: observed.at, replies_observed_source: observed.source, replies_observed_per_sender: observed.per_sender };
 }
 
 /** The user message's fields, read back from a saved input (v3 or v4 layout). */
@@ -411,14 +515,16 @@ function fieldsFromInput(input) {
  * else the text stored when it was found (description, recent titles). The
  * channel's text may have been refreshed by a later search: when its
  * updated_at is after `outcomeAt`, it is flagged (channels has no separate
- * time for the description).
+ * time for the description, so a titles-only update counts too). With no
+ * updated_at at all (rows migrated from the old app and not written since)
+ * it can't be told: refresh_known is false.
  */
 async function frozenInput(db, channelId, outcomeAt) {
   const h = await db.queryOne(
     "SELECT input, scored_at FROM score_history WHERE channel_id = ? AND input IS NOT NULL AND status = 'done' ORDER BY id DESC LIMIT 1", [channelId]
   );
   const saved = h ? fieldsFromInput(parseJson(h.input, null)) : null;
-  if (saved) return { fields: saved, source: 'saved_input', titles: saved.recent_titles.length > 0, refreshed: false };
+  if (saved) return { fields: saved, source: 'saved_input', titles: saved.recent_titles.length > 0, refreshed: false, refresh_known: true };
   const c = await db.queryOne('SELECT * FROM channels WHERE id = ?', [channelId]);
   if (!c) return null;
   const titles = parseJson(c.recent_titles, []) || [];
@@ -430,6 +536,7 @@ async function frozenInput(db, channelId, outcomeAt) {
     source: 'channel_row',
     titles: titles.length > 0,
     refreshed: !!(outcomeAt && c.updated_at && c.updated_at > outcomeAt),
+    refresh_known: !!c.updated_at,
   };
 }
 
@@ -473,30 +580,50 @@ async function runBacktest(deps, id, { splitAt = null, maxUsd = null, now = new 
     if (f) inputs.set(cid, f);
   }
 
-  const calls = inputs.size * 2;
+  // The scores in use; their tiers stratify the noise sample.
+  const stored = new Map((await db.query("SELECT channel_id, score, prompt_version FROM scores WHERE status = 'done' AND score IS NOT NULL")).rows
+    .filter(r => outcomeAt.has(r.channel_id)).map(r => [r.channel_id, r]));
+  const noiseSample = stratifiedSample(
+    new Map([...inputs.keys()].map(cid => [cid, stored.has(cid) ? tierOf(stored.get(cid).score) : 'none'])),
+    LIMITS.noise_sample, seedOf(`${p.version}|noise`, LIMITS.seed)
+  );
+
+  const calls = inputs.size * 2 + noiseSample.ids.length;
   const estimate = calls * llm.costUsd(llm.model, LIMITS.est_input_tokens, LIMITS.est_output_tokens);
   const cap = maxUsd ?? state.backtest_max_usd;
   if (estimate > cap) throw fail('BACKTEST_TOO_EXPENSIVE', `About $${estimate.toFixed(2)} for ${calls} scoring calls, over the $${cap} cap`, 409);
 
   const prompts = { candidate: { version: p.version, system: p.system_prompt, builder: p.builder }, current: await promptOf(db, p.base_version) };
+  // Never the cache: a cached answer would make the two runs of the noise floor identical.
   const complete = (args) => llm.complete({ ...args, cache: false, purpose: 'scoring_backtest' });
-  const scored = { candidate: new Map(), current: new Map() };
-  const errors = { candidate: 0, current: 0 };
+  const scored = { candidate: new Map(), current: new Map(), noise: new Map() };
+  const errors = { candidate: 0, current: 0, noise: 0 };
   let cost = 0;
   let model = null;
-  const list = [...inputs.entries()];
-  for (const arm of ['candidate', 'current']) {
+  let unavailable = null;
+  const runs = [
+    ['candidate', prompts.candidate, [...inputs.entries()]],
+    ['current', prompts.current, [...inputs.entries()]],
+    // The noise floor: the version in force a second time on the same inputs (its first run is 'current').
+    ['noise', prompts.current, noiseSample.ids.map(cid => [cid, inputs.get(cid)])],
+  ];
+  for (const [arm, prompt, list] of runs) {
     const res = await fit.mapLimit(list, LIMITS.concurrency, async ([cid, f]) => {
-      const r = await fit.reviewCandidate(f.fields, { complete, prompt: prompts[arm] });
-      scored[arm].set(cid, r.score);
-      cost += llm.costUsd(r.model, r.input_tokens, r.output_tokens);
-      model = r.model || model;
+      // No balance or over the cap: stop calling, every call would fail the same way.
+      if (unavailable) throw new Error('skipped: model unavailable');
+      try {
+        const r = await fit.reviewCandidate(f.fields, { complete, prompt });
+        scored[arm].set(cid, r.score);
+        cost += llm.costUsd(r.model, r.input_tokens, r.output_tokens);
+        model = r.model || model;
+      } catch (e) {
+        if (isUnavailable(e)) unavailable = unavailable || { code: e.code || `HTTP_${e.status}`, message: String(e.message).slice(0, 300) };
+        throw e;
+      }
     });
     errors[arm] = res.filter(x => !x.ok).length;
-    log?.(`${arm}: ${scored[arm].size} scored, ${errors[arm]} errors`);
+    log?.(`${arm}: ${scored[arm].size} scored, ${errors[arm]} errors${unavailable ? ` (model unavailable: ${unavailable.code})` : ''}`);
   }
-  const stored = new Map((await db.query("SELECT channel_id, score, prompt_version FROM scores WHERE status = 'done' AND score IS NOT NULL")).rows
-    .filter(r => outcomeAt.has(r.channel_id)).map(r => [r.channel_id, r]));
   const rule = new Map();
   for (const [cid, f] of inputs) rule.set(cid, f.fields.relevance_score || 0);
   const scorers = {
@@ -528,14 +655,11 @@ async function runBacktest(deps, id, { splitAt = null, maxUsd = null, now = new 
     }
     halves[half] = out;
   }
-  // How far the proposal moves scores from the version in force, channel by channel.
-  const both = ids.filter(cid => scored.candidate.has(cid) && scored.current.has(cid));
-  const diffs = both.map(cid => scored.candidate.get(cid) - scored.current.get(cid));
-  const moves = {};
-  for (const cid of both) {
-    const k = `${tierOf(scored.current.get(cid))}→${tierOf(scored.candidate.get(cid))}`;
-    moves[k] = (moves[k] || 0) + 1;
-  }
+  // How far the proposal moves scores from the version in force, channel by channel,
+  // against how far the version in force moves from itself (the noise floor).
+  const agreement = tierAgreement(scored.current, scored.candidate);
+  const noiseFirst = new Map(noiseSample.ids.filter(cid => scored.current.has(cid)).map(cid => [cid, scored.current.get(cid)]));
+  const noise = { version: p.base_version, sample: noiseSample.ids.length, by_stratum: noiseSample.by_stratum, ...tierAgreement(noiseFirst, scored.noise) };
   const flags = [...inputs.values()];
   const report = {
     generated_at: now.toISOString(),
@@ -553,19 +677,18 @@ async function runBacktest(deps, id, { splitAt = null, maxUsd = null, now = new 
       inputs_from_channel_row: flags.filter(f => f.source === 'channel_row').length,
       inputs_without_titles: flags.filter(f => !f.titles).length,
       inputs_maybe_refreshed: flags.filter(f => f.refreshed).length,
+      inputs_refresh_unknown: flags.filter(f => !f.refresh_known).length,
+      inputs_not_refreshed: flags.filter(f => f.refresh_known && !f.refreshed).length,
     },
+    replies_observed_until: data.replies_observed_until,
+    replies_observed_source: data.replies_observed_source,
     halves,
-    agreement: {
-      channels: both.length,
-      same_tier: both.length ? Math.round((both.filter(cid => tierOf(scored.candidate.get(cid)) === tierOf(scored.current.get(cid))).length / both.length) * 10000) / 10000 : null,
-      mean_abs_diff: diffs.length ? Math.round((diffs.reduce((a, x) => a + Math.abs(x), 0) / diffs.length) * 100) / 100 : null,
-      mean_diff: diffs.length ? Math.round((diffs.reduce((a, x) => a + x, 0) / diffs.length) * 100) / 100 : null,
-      max_abs_diff: diffs.length ? Math.max(...diffs.map(Math.abs)) : null,
-      tier_moves: moves,
-    },
+    agreement,
+    noise,
     stored_versions: Object.entries([...stored.values()].reduce((a, r) => ({ ...a, [r.prompt_version || 'none']: (a[r.prompt_version || 'none'] || 0) + 1 }), {})).map(([v, n]) => ({ version: v, n })),
     errors,
-    complete: ['candidate', 'current'].every(k => errors[k] <= LIMITS.max_error_share * inputs.size),
+    llm_unavailable: unavailable,
+    complete: false,
     cost_usd: Math.round(cost * 10000) / 10000,
     estimate_usd: Math.round(estimate * 10000) / 10000,
     model,
@@ -574,10 +697,14 @@ async function runBacktest(deps, id, { splitAt = null, maxUsd = null, now = new 
       'current is re-scored on the same inputs, so the comparison is the prompt alone; current_stored is the score in use',
       ...(flags.some(f => f.source === 'channel_row') ? ['history_inputs: channels without a saved input are scored on their stored description and video titles only'] : []),
       ...(flags.some(f => !f.titles) ? ['some inputs have no video titles: description only'] : []),
-      ...(flags.some(f => f.refreshed) ? ['history_inputs_may_have_been_refreshed: channels.updated_at is later than the outcome for some; channels keeps no separate time for the description'] : []),
+      ...(flags.some(f => f.refreshed) ? ['history_inputs_may_have_been_refreshed: channels.updated_at is later than the outcome for some; channels keeps no separate time for the description, so a titles-only update counts too'] : []),
+      ...(flags.some(f => !f.refresh_known) ? ['refresh_unknown: channels migrated from the old app have no updated_at, so whether their text changed after the outcome cannot be told'] : []),
+      ...(data.replies_observed_source !== 'reply_sync' ? ['replies_observed_until_inferred: no reply sync recorded for every sender; the latest send or reply stored stands in'] : []),
+      'every scoring call has cache off; noise = the version in force scored twice on the same inputs (the first run is the current arm)',
     ],
   };
-  const incomplete = report.complete ? '' : `INCOMPLETE: ${errors.candidate} + ${errors.current} failed calls; `;
+  report.complete = backtestComplete(report);
+  const incomplete = report.complete ? '' : `INCOMPLETE${unavailable ? ` (model unavailable: ${unavailable.code})` : ''}: ${errors.candidate} + ${errors.current} + ${errors.noise} failed calls; `;
   return transition(db, id, 'backtested', { actor: 'system', note: `${incomplete}test half: ${halves.test.deals} deals, ${halves.test.sent} emails`, patch: { backtest: report, backtested_at: now.toISOString() } });
 }
 
@@ -639,5 +766,5 @@ module.exports = {
   STATUSES, TRANSITIONS, LIMITS, BAND_RULE, OUTPUT_FORMAT, PROPOSER_SYSTEM,
   validatePrompt, v4Proposal, backtestComplete, getState, getProposal, listProposals, promptOf, assignArm, promptForChannel,
   transition, nextVersion, createProposal, approve, reject, rollback,
-  spearman, spearmanCi, backtestData, fieldsFromInput, frozenInput, runBacktest, calibrationReport, generateProposal,
+  spearman, spearmanCi, cohenKappa, tierAgreement, stratifiedSample, replyObservation, backtestData, fieldsFromInput, frozenInput, runBacktest, calibrationReport, generateProposal,
 };

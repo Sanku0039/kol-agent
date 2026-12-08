@@ -130,6 +130,9 @@ function createLlm({ config, db, fetchImpl = fetch, retryDelayMs = 1500, now = (
       const text = await res.text();
       if (!res.ok) {
         lastErr = new Error(`LLM HTTP ${res.status}: ${text.slice(0, 200)}`);
+        lastErr.status = res.status;
+        // 402: the account is out of balance. Like the monthly cap, the model is unavailable, not the call wrong.
+        lastErr.code = res.status === 402 ? 'LLM_PAYMENT_REQUIRED' : 'LLM_HTTP_ERROR';
         // Rate limits and server errors are worth one retry; a 4xx is not.
         if (res.status === 429 || res.status >= 500) continue;
         throw lastErr;
@@ -173,4 +176,13 @@ function createLlm({ config, db, fetchImpl = fetch, retryDelayMs = 1500, now = (
   return { isConfigured, complete, costUsd, dailySpend, monthSpend, monthlyCap, model: defaultModel };
 }
 
-module.exports = { createLlm, costUsd, priceOf, PRICES };
+/**
+ * The model can't be used at all (no balance: HTTP 402, or this month's cap
+ * reached), as opposed to one call failing. Runs stop on this instead of
+ * scoring the rest with errors.
+ */
+function isUnavailable(e) {
+  return !!e && (e.code === 'LLM_PAYMENT_REQUIRED' || e.code === 'LLM_BUDGET_EXHAUSTED' || e.status === 402);
+}
+
+module.exports = { createLlm, costUsd, priceOf, isUnavailable, PRICES };

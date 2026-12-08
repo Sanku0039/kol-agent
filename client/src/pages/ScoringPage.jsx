@@ -42,7 +42,7 @@ function BacktestReport({ b, complete, t }) {
     <div style={{ display: 'grid', gap: 10, fontSize: 13 }}>
       <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
         <strong>{t('scoring.backtest')}</strong>
-        {complete === false && <span className="badge badge-red">{t('scoring.incomplete', { a: b.errors?.candidate || 0, b: b.errors?.current || 0 })}</span>}
+        {complete === false && <span className="badge badge-red">{b.llm_unavailable ? t('scoring.incomplete_unavailable', { code: b.llm_unavailable.code }) : t('scoring.incomplete', { a: b.errors?.candidate || 0, b: (b.errors?.current || 0) + (b.errors?.noise || 0) })}</span>}
         <span style={{ color: 'var(--text-secondary)' }}>{t('scoring.split', { date: b.split_at })}</span>
         <select className="form-input" style={{ width: 'auto' }} value={half} onChange={e => setHalf(e.target.value)} aria-label={t('scoring.half')}>
           <option value="test">{t('scoring.half_test')}</option>
@@ -52,7 +52,10 @@ function BacktestReport({ b, complete, t }) {
       <div style={{ color: 'var(--text-secondary)' }}>{t('scoring.population', {
         channels: b.population.channels, deals: h?.deals ?? 0, sent: h?.sent ?? 0,
         saved: b.population.inputs_saved, row: b.population.inputs_from_channel_row, notitles: b.population.inputs_without_titles, refreshed: b.population.inputs_maybe_refreshed,
-      })}</div>
+      })}{b.population.inputs_refresh_unknown != null && ` ${t('scoring.refresh_states', { yes: b.population.inputs_maybe_refreshed, no: b.population.inputs_not_refreshed, unknown: b.population.inputs_refresh_unknown })}`}</div>
+      {b.replies_observed_until && (
+        <div style={{ color: 'var(--text-secondary)' }}>{t(b.replies_observed_source === 'reply_sync' ? 'scoring.observed_sync' : 'scoring.observed_inferred', { at: b.replies_observed_until.slice(0, 16).replace('T', ' ') })}</div>
+      )}
       {h && (
         <div className="table-container">
           <table>
@@ -86,8 +89,13 @@ function BacktestReport({ b, complete, t }) {
       )}
       <div>{t('scoring.agreement', {
         n: b.agreement.channels, same: pct(b.agreement.same_tier, 1), mad: num(b.agreement.mean_abs_diff), mean: num(b.agreement.mean_diff), max: b.agreement.max_abs_diff ?? '—',
-      })} <span style={{ color: 'var(--text-secondary)' }}>{Object.entries(b.agreement.tier_moves || {}).map(([k, v]) => `${k} ${v}`).join(' · ')}</span></div>
-      <div style={{ color: 'var(--text-secondary)' }}>{t('scoring.cost', { cost: `$${num(b.cost_usd, 3)}`, model: b.model || '—', errors: (b.errors?.candidate || 0) + (b.errors?.current || 0) })}</div>
+      })} {t('scoring.kappa', { chance: pct(b.agreement.chance_agreement, 1), kappa: num(b.agreement.kappa) })} <span style={{ color: 'var(--text-secondary)' }}>{Object.entries(b.agreement.tier_moves || {}).map(([k, v]) => `${k} ${v}`).join(' · ')}</span></div>
+      {b.noise && (
+        <div>{t('scoring.noise', {
+          n: b.noise.channels, sample: b.noise.sample, version: b.noise.version, same: pct(b.noise.same_tier, 1), chance: pct(b.noise.chance_agreement, 1), kappa: num(b.noise.kappa), mad: num(b.noise.mean_abs_diff),
+        })} <span style={{ color: 'var(--text-secondary)' }}>{Object.entries(b.noise.by_stratum || {}).map(([k, v]) => `${k} ${v}`).join(' · ')}</span></div>
+      )}
+      <div style={{ color: 'var(--text-secondary)' }}>{t('scoring.cost', { cost: `$${num(b.cost_usd, 3)}`, model: b.model || '—', errors: (b.errors?.candidate || 0) + (b.errors?.current || 0) + (b.errors?.noise || 0) })}</div>
       <ul style={{ margin: 0, paddingLeft: 18, color: 'var(--text-secondary)', fontSize: 12 }}>
         {(b.notes || []).map(n => <li key={n}>{n}</li>)}
       </ul>
