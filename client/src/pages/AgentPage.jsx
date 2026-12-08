@@ -36,10 +36,14 @@ function stepText(step, t) {
           fixed_new: d.arms.fixed.new, fixed_units: d.arms.fixed.units, agent_new: d.arms.agent.new, agent_units: d.arms.agent.units, shared: d.arms.shared,
         })
         : '';
+      // Runs before the queue (schema 3) have no d.new: their count was the new channels.
+      const fresh = d.new ?? step.count;
+      const queue = d.processed != null && (d.queued || d.from_queue)
+        ? t('agent.search_queue', { count: d.processed, from_queue: d.from_queue, queued: d.queued, left: d.queue_left })
+        : '';
       return (step.count === 0
         ? t('agent.search_none', { found: d.found, duplicates: d.duplicates })
-        : t('agent.search_text', { found: d.found, duplicates: d.duplicates, count: step.count, quota: d.quota_used })
-          + (d.over_limit ? t('agent.search_over', { n: d.over_limit }) : '')) + arms;
+        : t('agent.search_text', { found: d.found, duplicates: d.duplicates, count: fresh, quota: d.quota_used }) + queue) + arms;
     }
     case 'contacts':
       return t('agent.contacts_text', { checked: d.checked, email: d.with_email, other: d.other_only, none: d.none });
@@ -71,7 +75,8 @@ function PlanDecisions({ decisions, t }) {
             <code>{d.tool || '—'}</code>{argText(d.args) && <> <strong>{argText(d.args)}</strong></>}
             {d.result?.new != null && <span className="num"> · +{d.result.new} / {d.result.units}</span>}
             {d.reason && <span style={{ color: 'var(--text-secondary)' }}> — {d.reason}</span>}
-            {d.refused && <span className="badge badge-orange" style={{ marginLeft: 6 }}>{t('agent.plan_refused', { why: t(`agent.refused_${d.refused}`, { fixed: d.conflict || '' }) })}</span>}
+            {d.refused && <span className="badge badge-orange" style={{ marginLeft: 6 }}>{t('agent.plan_refused', { why: t(`agent.refused_${d.refused}`, { fixed: d.conflict || '', pct: Math.round((d.overlap || 0) * 100) }) })}</span>}
+            {d.auto_retired && <span className="badge badge-orange" style={{ marginLeft: 6 }}>{t('agent.plan_auto_retired', { fixed: d.conflict || '', pct: Math.round((d.overlap || 0) * 100) })}</span>}
           </li>
         ))}
       </ol>

@@ -237,8 +237,29 @@ function v2(raw, { now }) {
   }
 }
 
+/**
+ * Version 3: a run's overflow is kept, and the ledger says which key paid.
+ *
+ *   channels.queued_at         set while a channel waits for a run to look it
+ *                              up and score it (found over the run's max_new)
+ *   channels.processed_run_id  the run whose contacts / score / draft steps
+ *                              took the channel
+ *   quota_ledger.key_id        the API key (or Google Cloud project) a call
+ *                              was booked on; null for calls made before
+ */
+function v3(raw) {
+  addColumn(raw, 'channels', 'queued_at TEXT');
+  if (addColumn(raw, 'channels', 'processed_run_id TEXT')) {
+    // Until now a run took every channel it kept: its own run processed it.
+    raw.exec('UPDATE channels SET processed_run_id = found_run_id WHERE found_run_id IS NOT NULL');
+  }
+  raw.exec('CREATE INDEX IF NOT EXISTS idx_channels_queued ON channels(queued_at) WHERE queued_at IS NOT NULL');
+  addColumn(raw, 'quota_ledger', 'key_id TEXT');
+}
+
 const MIGRATIONS = [
   { version: 2, name: 'roi-feedback lineage and ledgers', up: v2 },
+  { version: 3, name: 'channel queue and quota key', up: v3 },
 ];
 const LATEST = MIGRATIONS[MIGRATIONS.length - 1].version;
 

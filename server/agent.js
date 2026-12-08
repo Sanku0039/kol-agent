@@ -4,7 +4,9 @@
  *   plan     the keyword agent (keyword-agent.js), when turned on: the
  *            agent arm's searches and keyword changes
  *   search   YouTube for the market's keywords; channels seen before are
- *            skipped, at most `max_new` new ones are kept. With the keyword
+ *            skipped, every new one is stored. The run works on at most
+ *            `max_new` of them, the market's queue first (pickForRun); the
+ *            rest wait in the queue for later runs. With the keyword
  *            agent on, this is the fixed arm (half the search budget, the
  *            fixed list from a start that rotates by run), merged with
  *            what the agent arm found
@@ -107,6 +109,46 @@ function sharedArm(youtubeId, runId) {
 }
 
 /**
+ * What a run works on (contacts, score, draft): at most max_new channels.
+ * The market's queue comes first, oldest first: channels earlier runs found
+ * over their max_new. The places left go to this run's new channels, split
+ * between the arms like max_new (fixed rounds up), an arm's unused places
+ * going to the other. The rest stay queued, with the keyword, arm and run
+ * that found them, so their R0 goes to that keyword when they are scored.
+ * @param fresh  this run's new channel ids, best first: { fixed, agent } or { all }
+ */
+async function pickForRun(db, { runId, market, maxNew, fresh }) {
+  const old = await ch.queuedChannels(db, { market, exceptRun: runId, limit: maxNew });
+  const left = Math.max(0, maxNew - old.length);
+  const take = {};
+  if (fresh.all) take.all = fresh.all.slice(0, left);
+  else {
+    // The agent's half (rounded down), unless it has fewer; fixed takes the
+    // rest it can use, and the agent any places fixed left over.
+    const a0 = Math.min(left - Math.ceil(left / 2), fresh.agent.length);
+    const f = Math.min(fresh.fixed.length, left - a0);
+    const a = Math.min(fresh.agent.length, left - f);
+    take.fixed = fresh.fixed.slice(0, f);
+    take.agent = fresh.agent.slice(0, a);
+  }
+  const ids = [...old.map(r => r.id), ...Object.values(take).flat()];
+  await ch.takeChannels(db, ids, runId);
+  const count = (o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, v.length]));
+  const fromQueue = {};
+  for (const r of old) fromQueue[r.arm] = (fromQueue[r.arm] || 0) + 1;
+  return {
+    ids,
+    from_queue: old.length,
+    from_queue_by_arm: fromQueue,
+    processed_new: count(take),
+    queued_now: Object.fromEntries(Object.keys(fresh).map(k => [k, fresh[k].length - take[k].length])),
+    queue_left: (await db.queryOne(
+      'SELECT COUNT(*) AS n FROM channels WHERE queued_at IS NOT NULL AND found_run_id IN (SELECT id FROM agent_runs WHERE market = ?)', [market]
+    )).n,
+  };
+}
+
+/**
  * @param settings  { market, keywords: [{ keyword, arm }], max_new }
  */
 function agentSteps(deps, settings, runId) {
@@ -119,14 +161,16 @@ function agentSteps(deps, settings, runId) {
   async function searchAll(searchId) {
     const res = await searchChannels(youtube, { keywords: words, markets: [settings.market], minSubscribers: 1000, strictCountry: true });
     const saved = await ch.upsertChannels(db, {
-      searchId, runId, channels: res.channels, maxNew: settings.max_new, armOf: (k) => armOf.get(k) || 'fixed',
+      searchId, runId, channels: [...res.channels].sort(byFit), queue: true, armOf: (k) => armOf.get(k) || 'fixed',
     });
-    return { found: res.channels.length, saved, dropped: res.dropped_outside_market, errors: res.errors, stopped: res.stopped, keywords: words };
+    const picked = await pickForRun(db, { runId, market: settings.market, maxNew: settings.max_new, fresh: { all: saved.inserted } });
+    return { found: res.channels.length, saved, picked, dropped: res.dropped_outside_market, errors: res.errors, stopped: res.stopped, keywords: words };
   }
 
   // Keyword agent on: the fixed arm searches here, within its half of the
-  // budget (from the ledger), then both arms' channels are saved, each arm
-  // keeping at most its half of max_new.
+  // budget (from the ledger), then both arms' channels are saved (all of
+  // them) and the run picks what it works on: the queue first, then each
+  // arm's half of what is left of max_new.
   async function searchArms(searchId, ab) {
     const fixedList = settings.keywords.filter(k => k.arm === 'fixed').map(k => k.keyword);
     const prior = (await db.queryOne('SELECT COUNT(*) AS n FROM agent_runs WHERE market = ? AND id != ? AND created_at <= (SELECT created_at FROM agent_runs WHERE id = ?)',
@@ -173,24 +217,30 @@ function agentSteps(deps, settings, runId) {
     const agentWords = ab.agent.searched.map(x => x.keyword);
     const armOfRun = new Map([...searched.map(k => [k, 'fixed']), ...agentWords.map(k => [k, 'agent'])]);
     const save = (arm) => ch.upsertChannels(db, {
-      searchId, runId, channels: arms[arm].sort(byFit), maxNew: ab.budget[arm].max_new, armOf: (k) => armOfRun.get(k) || arm,
+      searchId, runId, channels: arms[arm].sort(byFit), queue: true, armOf: (k) => armOfRun.get(k) || arm,
     });
-    // Channels both arms found: which were known already, and where the new
-    // ones went by the coin flip (or were left over the arm's max_new).
+    // Channels both arms found: which were known already, where the new ones
+    // went by the coin flip, and how many of those wait in the queue.
     const knownBefore = new Set(sharedIds.filter(id => db.raw.prepare('SELECT 1 FROM channels WHERE youtube_id = ?').get(id)));
     const savedAgent = await save('agent');
     const savedFixed = await save('fixed');
+    const picked = await pickForRun(db, {
+      runId, market: settings.market, maxNew: ab.budget.fixed.max_new + ab.budget.agent.max_new,
+      fresh: { fixed: savedFixed.inserted, agent: savedAgent.inserted },
+    });
     const sharedNew = { fixed: 0, agent: 0 };
+    let sharedQueued = 0;
     for (const id of sharedIds) {
       if (knownBefore.has(id)) continue;
-      const row = db.raw.prepare('SELECT arm FROM channels WHERE youtube_id = ? AND found_run_id = ?').get(id, runId);
+      const row = db.raw.prepare('SELECT arm, queued_at FROM channels WHERE youtube_id = ? AND found_run_id = ?').get(id, runId);
       if (row) sharedNew[row.arm] = (sharedNew[row.arm] || 0) + 1;
+      if (row?.queued_at) sharedQueued++;
     }
     const sharedDetail = {
       seen_before: knownBefore.size,
       new_fixed: sharedNew.fixed,
       new_agent: sharedNew.agent,
-      over_limit: sharedIds.length - knownBefore.size - sharedNew.fixed - sharedNew.agent,
+      queued: sharedQueued,
     };
     const agentUnits = ab.agent.searched.reduce((x, y) => x + y.units, 0);
     return {
@@ -198,8 +248,8 @@ function agentSteps(deps, settings, runId) {
       saved: {
         inserted: [...savedFixed.inserted, ...savedAgent.inserted],
         seen: [...savedFixed.seen, ...savedAgent.seen],
-        over_limit: savedFixed.over_limit + savedAgent.over_limit,
       },
+      picked,
       dropped,
       errors,
       stopped: stop === 'quota_exhausted' ? 'quota' : null,
@@ -208,11 +258,13 @@ function agentSteps(deps, settings, runId) {
       arms: {
         fixed: {
           keywords: searched, start: fixedList.length ? prior % fixedList.length : 0, units, budget: ab.budget.fixed.units, stop,
-          channels: arms.fixed.length, new: savedFixed.inserted.length, over_limit: savedFixed.over_limit, max_new: ab.budget.fixed.max_new,
+          channels: arms.fixed.length, new: savedFixed.inserted.length, processed: picked.processed_new.fixed, queued: picked.queued_now.fixed,
+          max_new: ab.budget.fixed.max_new,
         },
         agent: {
           keywords: agentWords, units: agentUnits, budget: ab.budget.agent.units,
-          channels: arms.agent.length, new: savedAgent.inserted.length, over_limit: savedAgent.over_limit, max_new: ab.budget.agent.max_new,
+          channels: arms.agent.length, new: savedAgent.inserted.length, processed: picked.processed_new.agent, queued: picked.queued_now.agent,
+          max_new: ab.budget.agent.max_new,
         },
         shared,
         shared_detail: sharedDetail,
@@ -246,6 +298,7 @@ function agentSteps(deps, settings, runId) {
       const searchId = await ch.createSearch(db, { source: 'agent', runId, markets: [settings.market], keywords: words });
       const res = ctx.ab ? await searchArms(searchId, ctx.ab) : await searchAll(searchId);
       const saved = res.saved;
+      const picked = res.picked;
       const used = ctx.ab ? res.units : quota.status().used - before;
       await ch.finishSearch(db, searchId, {
         status: res.stopped === 'quota' ? 'partial' : 'complete', found: res.found, newChannels: saved.inserted.length,
@@ -256,22 +309,28 @@ function agentSteps(deps, settings, runId) {
         await db.exec('UPDATE agent_runs SET keywords = ? WHERE id = ?', [JSON.stringify(res.keywords), runId]);
       }
       await db.exec('UPDATE agent_runs SET search_id = ? WHERE id = ?', [searchId, runId]);
+      const queuedNow = Object.values(picked.queued_now).reduce((a, n) => a + n, 0);
       const detail = {
         found: res.found,
         duplicates: saved.seen.length,
-        over_limit: saved.over_limit,
+        new: saved.inserted.length,
+        // what this run works on: from the queue, then its own new channels
+        processed: picked.ids.length,
+        from_queue: picked.from_queue,
+        queued: queuedNow,
+        queue_left: picked.queue_left,
         quota_used: used,
         ...(res.arms ? { arms: res.arms } : {}),
         ...(res.stopped === 'quota' ? { quota_exhausted: true } : {}),
       };
       // The day's quota is used up: stop here, as a finished run with its
       // own status, not an error (nothing is wrong, tomorrow it goes on).
-      if (res.stopped === 'quota' && !saved.inserted.length) {
+      if (res.stopped === 'quota' && !picked.ids.length) {
         return { count: 0, detail, stop: true, status: 'stopped', runStatus: 'quota_exhausted' };
       }
-      if (!res.found && res.errors.length) throw new Error(res.errors[0]);
-      if (!saved.inserted.length) return { count: 0, detail, stop: true };
-      return { count: saved.inserted.length, detail, pass: { channelIds: saved.inserted } };
+      if (!res.found && res.errors.length && !picked.ids.length) throw new Error(res.errors[0]);
+      if (!picked.ids.length) return { count: 0, detail, stop: true };
+      return { count: picked.ids.length, detail, pass: { channelIds: picked.ids } };
     },
 
     async contacts(ctx) {
@@ -430,6 +489,6 @@ function startScheduler(deps, { everyMs = 10 * 60 * 1000, log = console } = {}) 
 }
 
 module.exports = {
-  sharedArm, getAgentSettings, saveAgentSettings, rollbackKeywordChange, agentQuotaCap, agentSteps, runRow, startRun,
+  sharedArm, pickForRun, getAgentSettings, saveAgentSettings, rollbackKeywordChange, agentQuotaCap, agentSteps, runRow, startRun,
   requestStop, markInterrupted, scheduleTick, startScheduler,
 };

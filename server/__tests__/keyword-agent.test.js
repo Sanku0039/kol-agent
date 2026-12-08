@@ -53,7 +53,7 @@ test('keywords: length, words, URLs, characters, the market\'s script and duplic
   assert.equal(ok('Online Earning App', 'PK', { taken: ['online earning app'] }).reason, 'duplicate');
 });
 
-test('near-copies of a fixed keyword: market names, filler words and plurals dropped; subset, superset or Jaccard >= 0.6', () => {
+test('layer 1, by the words: market names, filler words, plurals and app spellings folded; the same words or a subset', () => {
   const kol = require('../kol-agent');
   const near = (k, m) => kwa.nearFixed(k, kol.DEFAULT_KEYWORDS[m]);
   assert.deepEqual([...kwa.keywordTokens('Task APPS that pay, in Pakistan!')], ['task', 'app', 'pay']);
@@ -63,12 +63,17 @@ test('near-copies of a fixed keyword: market names, filler words and plurals dro
   assert.equal(near('online earning apps', 'PK').rule, 'same', 'plural and market name');
   assert.equal(near('paise kamane wala app', 'PK').rule, 'same', 'filler word');
   assert.equal(near('گھر بیٹھے پیسے کمائیں پاکستان', 'PK').rule, 'same', 'Urdu market name');
-  assert.equal(near('रोज पैसे कमाने वाला ऐप', 'IN').rule, 'superset', 'Hindi: one more word');
-  assert.equal(near('বিকাশে টাকা ইনকাম অ্যাপ', 'BD').fixed, 'টাকা ইনকাম অ্যাপ', 'Bengali');
   assert.equal(near('online income', 'BD').rule, 'subset');
-  // Overlap without containment: Jaccard decides.
-  assert.equal(kwa.nearFixed('alpha beta gamma delta', ['alpha beta gamma epsilon']).rule, 'jaccard');
-  assert.equal(kwa.nearFixed('alpha beta gamma delta', ['alpha beta zeta epsilon']), null, '2/6 is below 0.6');
+  // "app" in the markets' scripts is app.
+  assert.deepEqual(near('টাকা ইনকাম app', 'BD'), { fixed: 'টাকা ইনকাম অ্যাপ', rule: 'same', jaccard: 1 });
+  assert.equal(near('पैसे कमाने वाला app', 'IN').rule, 'same');
+  assert.equal(kwa.nearFixed('ارننگ ایپس', ['earning app', 'ارننگ app']).rule, 'same', 'Urdu plural');
+  assert.deepEqual([...kwa.keywordTokens('টাকা ইনকাম অ্‍যাপ')], ['টাকা', 'ইনকাম', 'app'], 'zero-width joiner dropped');
+  // Supersets and partial overlaps pass here: the results decide (layer 2).
+  assert.equal(near('रोज पैसे कमाने वाला ऐप', 'IN'), null, 'Hindi: one more word');
+  assert.equal(near('বিকাশে টাকা ইনকাম অ্যাপ', 'BD'), null, 'Bengali: one more word');
+  assert.equal(kwa.nearFixed('upi earning app for students', ['upi earning app']), null);
+  assert.equal(kwa.nearFixed('alpha beta gamma delta', ['alpha beta gamma epsilon']), null, 'no Jaccard rule');
   // New ground passes, in every script.
   for (const [k, m] of [['task apps that pay in Pakistan', 'PK'], ['mobile se paise kamao', 'PK'], ['task earning app india', 'IN'], ['mobile income bd', 'BD'], ['प्रतिदिन टास्क ऐप', 'IN'], ['প্রতিদিন টাকা ইনকাম', 'BD']]) {
     assert.equal(near(k, m), null, k);
@@ -227,6 +232,100 @@ test('quota: new keywords get at most 25% of the arm; the arm\'s budget is the l
   } finally { await s.t.close(); }
 });
 
+test('quota: keywords with history first; once none is left, the rest of the arm is open to new keywords', async () => {
+  const s = await setup({
+    channels: ['alpha', 'beta', 'gamma'].flatMap(k => chans(k, 3)),
+    settings: { markets: { PK: { agent: ['gamma kw'] } } },
+    script: [
+      act('search', { keyword: 'alpha new' }),
+      act('search', { keyword: 'beta new' }),
+      act('search', { keyword: 'gamma kw' }),
+      act('search', { keyword: 'beta new' }),
+      act('search', { keyword: 'beta new' }),
+    ],
+  });
+  try {
+    const r = await s.run({ units: 400, explore_units: 120, max_new: 10 });
+    assert.deepEqual(r.decisions.map(d => d.refused || null), [null, 'explore_budget', null, null, 'already_searched', null]);
+    const refusal = s.llm.calls[0].messages.find(m => m.content.startsWith('RESULT search') && m.content.includes('explore_budget'));
+    assert.match(refusal.content, /history_first.*gamma kw/, 'the model is told which keyword to search first');
+    assert.equal(r.explore_units, 202, 'the second new keyword went through once gamma kw was searched');
+    assert.match(s.llm.calls[0].messages[0].content, /Keywords with history come first \(\["gamma kw"\]\)/);
+  } finally { await s.t.close(); }
+});
+
+test('layer 2, by the results: half or more of the channels in a fixed keyword\'s recent hits = substantive duplicate, retired and not addable', async () => {
+  const ch = require('../channels');
+  const FIXED = 'jazzcash easypaisa earning app';
+  const s = await setup({
+    channels: [...chans('dup kw', 6), ...chans('small kw', 3), ...chans('fresh kw', 6), ...chans('other dup', 6), ...chans('stale dup', 6)],
+    settings: { markets: { PK: { agent: ['dup kw students'] } } },
+    script: [
+      act('search', { keyword: 'dup kw students' }),
+      act('add_keyword', { keyword: 'dup kw students', reason: 'good yield' }),
+      act('search', { keyword: 'small kw' }),
+      act('search', { keyword: 'fresh kw' }),
+      act('search', { keyword: 'other dup' }),
+      act('search', { keyword: 'stale dup' }),
+      act('finish'),
+    ],
+  });
+  try {
+    // What earlier searches stored: the fixed keyword found dup kw's, small kw's,
+    // other dup's and stale dup's channels; "other dup" and "stale dup" were searched before too.
+    const store = async (keyword, list, at) => {
+      const id = await ch.createSearch(s.db, { source: 'agent', markets: ['PK'], keywords: [keyword] });
+      await s.db.exec('UPDATE searches SET created_at = ? WHERE id = ?', [at, id]);
+      await ch.upsertChannels(s.db, { searchId: id, channels: list.map(c => ({
+        youtube_id: c.id, url: `https://youtube.test/${c.id}`, name: c.title, country: 'PK', subscribers: 5000, hits: [{ keyword, market: 'PK' }],
+      })) });
+    };
+    const now = Date.now();
+    const daysAgo = (d) => new Date(now - d * 86400000).toISOString();
+    await store(FIXED, [...chans('dup kw', 6), ...chans('small kw', 3), ...chans('other dup', 6)], daysAgo(3));
+    await store(FIXED, chans('stale dup', 6), daysAgo(20));
+    await store('other dup', chans('other dup', 6), daysAgo(2));
+    await store('stale dup', chans('stale dup', 6), daysAgo(20));
+    const r = await s.run(BIG);
+    const d = r.decisions;
+    // dup kw students: searched (layer 1 lets a superset through), then retired by the results.
+    assert.equal(d[0].refused, undefined);
+    assert.deepEqual([d[0].conflict, d[0].rule, d[0].overlap, d[0].auto_retired], [FIXED, 'overlap', 1, true]);
+    assert.deepEqual(r.searched[0].substantive_duplicate, { fixed: FIXED, overlap: 1, shared: 6, total: 6, retired: true });
+    const change = await s.db.queryOne("SELECT action, actor, reason FROM keyword_changes WHERE keyword = 'dup kw students' ORDER BY id DESC");
+    assert.equal(change.action, 'retire');
+    assert.match(change.reason, /^auto: substantive duplicate of fixed "jazzcash easypaisa earning app": 6 of 6 channels \(100%\)/);
+    assert.deepEqual((await agent.getAgentSettings(s.db)).markets.PK.agent, []);
+    // ... and it cannot be added back.
+    assert.deepEqual([d[1].refused, d[1].conflict, d[1].overlap], ['substantive_duplicate', FIXED, 1]);
+    // small kw: all 3 in the fixed hits, but fewer than 5 channels: no verdict.
+    assert.equal(d[2].refused, undefined);
+    assert.equal(r.searched[1].fixed_overlap.overlap, 1);
+    assert.equal(r.searched[1].substantive_duplicate, undefined);
+    // fresh kw: no overlap.
+    assert.equal(r.searched[2].fixed_overlap.overlap, 0);
+    // other dup: its own hits of 2 days ago already say so: refused before a search.
+    assert.deepEqual([d[4].refused, d[4].conflict, d[4].overlap], ['substantive_duplicate', FIXED, 1]);
+    // stale dup: both sides older than 14 days: searched.
+    assert.equal(d[5].refused, undefined);
+    assert.equal(r.searched.length, 4);
+    assert.equal(r.substantive_duplicates.length, 1);
+  } finally { await s.t.close(); }
+});
+
+test('local scripts: the prompt says they are valid and shows the fixed list\'s own-script keywords', async () => {
+  const s = await setup({ script: [act('finish')] });
+  try {
+    await s.run(BIG);
+    const first = s.llm.calls[0].messages[0].content;
+    const line = first.split('\n').find(l => l.startsWith("Keywords in the market's own script (Urdu) are welcome."));
+    assert.ok(line, 'the local-script line');
+    const examples = JSON.parse(line.split('Examples from the fixed list: ')[1]);
+    assert.deepEqual(examples, ['آن لائن پیسے کمانے والی ایپ', 'گھر بیٹھے پیسے کمائیں', 'جاز کیش ارننگ ایپ'], 'the Urdu ones, not the Latin ones');
+    assert.match(kwa.SYSTEM, /Devanagari for India, Bengali for Bangladesh, Urdu \(Arabic script\) for Pakistan/);
+  } finally { await s.t.close(); }
+});
+
 test('early stop: three searches in a row with few new channels end the loop', async () => {
   const s = await setup({
     channels: [],
@@ -317,10 +416,15 @@ test('a run with the keyword agent on: two arms within their budgets, max_new sp
     assert.equal(b.run, 1000);
     const { arms } = search.detail;
     assert.ok(arms.fixed.units <= b.fixed.units && arms.agent.units <= b.agent.units);
-    assert.ok(arms.fixed.new <= b.fixed.max_new && arms.agent.new <= b.agent.max_new);
+    // Every new channel is stored; the run works on at most max_new of them.
+    assert.equal(arms.fixed.processed + arms.fixed.queued, arms.fixed.new);
+    assert.equal(arms.agent.processed + arms.agent.queued, arms.agent.new);
+    assert.ok(arms.fixed.processed + arms.agent.processed <= 40);
+    assert.equal(search.count, arms.fixed.processed + arms.agent.processed);
     assert.equal(arms.shared, 3);
     const sd = arms.shared_detail;
-    assert.equal(sd.seen_before + sd.new_fixed + sd.new_agent + sd.over_limit, arms.shared, 'every shared channel accounted for');
+    assert.equal(sd.seen_before + sd.new_fixed + sd.new_agent, arms.shared, 'every shared channel accounted for');
+    assert.equal(sd.queued, 0, 'max_new 40: nothing waits');
     assert.equal(sd.seen_before, 0);
     // The ledger agrees with the step log, arm by arm.
     const unitsOf = (words) => words.reduce((a, k) => a + db.raw.prepare('SELECT COALESCE(SUM(units), 0) AS u FROM quota_ledger WHERE run_id = ? AND keyword = ?').get(run.id, k).u, 0);

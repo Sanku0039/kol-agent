@@ -7,7 +7,7 @@ const { openDb } = require('./db');
 const { createAuth } = require('./auth');
 const { createSecrets } = require('./secrets');
 const { createLlm } = require('./llm');
-const { createQuota } = require('./youtube-quota');
+const { createQuota, keyIdOf } = require('./youtube-quota');
 const { createYouTube } = require('./youtube');
 const { createMailer } = require('./mailer');
 const { createTasks } = require('./tasks');
@@ -20,7 +20,9 @@ const { startSnapshotScheduler } = require('./roi-snapshots');
 
 function buildDeps(config, overrides = {}) {
   const db = overrides.db || openDb(config.dbPath);
-  const quota = overrides.quota || createQuota({ db, dailyLimit: config.youtube.dailyQuota, cap: () => agentQuotaCap(db) });
+  const quota = overrides.quota || createQuota({
+    db, dailyLimit: config.youtube.dailyQuota, cap: () => agentQuotaCap(db), keyId: keyIdOf(config.youtube.apiKey, config.youtube.keyLabel),
+  });
   const secrets = overrides.secrets || createSecrets(config.mailboxKey);
   const deps = {
     config,

@@ -8,7 +8,7 @@ const path = require('path');
 const Database = require('better-sqlite3');
 const { SCHEMA } = require('../schema');
 const { openDb } = require('../db');
-const { runMigrations, LATEST } = require('../migrations');
+const { runMigrations, LATEST, MIGRATIONS } = require('../migrations');
 const { listCandidates } = require('../channels');
 
 function v1File() {
@@ -46,7 +46,7 @@ test('migration 2: a version-1 file is backed up and migrated without losing row
   const db = openDb(file);
   assert.equal(db.raw.pragma('user_version', { simple: true }), LATEST);
   assert.equal(db.migrated.from, 1);
-  assert.deepEqual(db.migrated.applied, ['2 roi-feedback lineage and ledgers']);
+  assert.deepEqual(db.migrated.applied, ['2 roi-feedback lineage and ledgers', '3 channel queue and quota key']);
 
   // The backup is the file as it was.
   assert.ok(fs.existsSync(db.migrated.backup));
@@ -121,6 +121,29 @@ test('migration 2: a version-1 file is backed up and migrated without losing row
   assert.equal(fs.readdirSync(path.join(dir, 'backups')).length, 1);
   assert.deepEqual(counts(again, Object.keys(before)), before);
   again.close();
+});
+
+test('migration 3: a version-2 file gains the channel queue and the quota key, rows kept', () => {
+  const { file } = v1File();
+  const raw = new Database(file);
+  runMigrations(raw, { file, backup: false, migrations: MIGRATIONS.filter(m => m.version === 2) });
+  assert.equal(raw.pragma('user_version', { simple: true }), 2);
+  const before = { channels: raw.prepare('SELECT COUNT(*) AS n FROM channels').get().n, quota: raw.prepare('SELECT SUM(units) AS n FROM quota_ledger').get().n };
+  raw.close();
+
+  const db = openDb(file);
+  assert.equal(db.migrated.from, 2);
+  assert.deepEqual(db.migrated.applied, ['3 channel queue and quota key']);
+  assert.ok(db.migrated.backup, 'backed up first');
+  const c = db.raw.prepare('SELECT id, queued_at, processed_run_id FROM channels ORDER BY id').all().map(r => ({ ...r }));
+  assert.deepEqual(c, [
+    { id: 'c1', queued_at: null, processed_run_id: 'run1' },
+    { id: 'c2', queued_at: null, processed_run_id: 'run1' },
+    { id: 'c3', queued_at: null, processed_run_id: null },
+  ], 'nothing queued; a run processed what it found');
+  assert.equal(db.raw.prepare('SELECT COUNT(*) AS n FROM quota_ledger WHERE key_id IS NOT NULL').get().n, 0, 'old calls: key unknown');
+  assert.deepEqual({ channels: db.raw.prepare('SELECT COUNT(*) AS n FROM channels').get().n, quota: db.raw.prepare('SELECT SUM(units) AS n FROM quota_ledger').get().n }, before);
+  db.close();
 });
 
 test('migrations: if the backup cannot be written, nothing is migrated and the database does not open', () => {

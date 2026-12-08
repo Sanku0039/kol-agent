@@ -12,6 +12,11 @@
  * The day's limit is the lower of the API quota (config) and the project's
  * own cap (`cap()`, the agent setting), and is checked against the ledger.
  *
+ * Each row also names the key it was booked on (key_id: a label, or a short
+ * hash of the key, never the key), so usage can be told apart per Google
+ * Cloud project when keys change. The daily check still counts every row of
+ * the day, whatever the key: the stricter reading.
+ *
  * Costs: search.list 100, channels.list 1, playlistItems.list 1, videos.list 1.
  */
 const { AsyncLocalStorage } = require('async_hooks');
@@ -31,15 +36,17 @@ function pacificDay(now = new Date()) {
  * @param p.db          openDb() handle
  * @param p.dailyLimit  the API's daily quota
  * @param p.cap         () => number|null, the project's own daily cap
+ * @param p.keyId       the key's label for quota_ledger.key_id (keyIdOf)
  */
-function createQuota({ db, dailyLimit = 10000, cap = () => null, now = () => new Date() }) {
+function createQuota({ db, dailyLimit = 10000, cap = () => null, now = () => new Date(), keyId = null }) {
   const raw = db.raw;
   const tags = new AsyncLocalStorage();
   const usedOn = raw.prepare('SELECT COALESCE(SUM(units), 0) AS used FROM quota_ledger WHERE day = ?');
   const byEndpointOn = raw.prepare('SELECT endpoint, SUM(units) AS units FROM quota_ledger WHERE day = ? GROUP BY endpoint');
+  const byKeyOn = raw.prepare('SELECT key_id, SUM(units) AS units FROM quota_ledger WHERE day = ? GROUP BY key_id');
   const usedByRun = raw.prepare('SELECT COALESCE(SUM(units), 0) AS used FROM quota_ledger WHERE run_id = ?');
   const insert = raw.prepare(
-    'INSERT INTO quota_ledger (day, at, market, keyword, endpoint, units, run_id) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    'INSERT INTO quota_ledger (day, at, market, keyword, endpoint, units, run_id, key_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
   );
 
   function limit() {
@@ -73,7 +80,7 @@ function createQuota({ db, dailyLimit = 10000, cap = () => null, now = () => new
     const cost = costOf(endpoint, count);
     const at = now();
     const t = tags.getStore() || {};
-    insert.run(pacificDay(at), at.toISOString(), t.market || null, t.keyword || null, endpoint, cost, t.runId || null);
+    insert.run(pacificDay(at), at.toISOString(), t.market || null, t.keyword || null, endpoint, cost, t.runId || null, keyId);
     return usedOn.get(pacificDay(at)).used;
   }
 
@@ -83,7 +90,10 @@ function createQuota({ db, dailyLimit = 10000, cap = () => null, now = () => new
     const max = limit();
     const byEndpoint = {};
     for (const r of byEndpointOn.all(day)) byEndpoint[r.endpoint] = r.units;
-    return { day, used, dailyLimit: max, apiLimit: dailyLimit, remaining: Math.max(0, max - used), byEndpoint };
+    // null = booked before keys were recorded (schema version 3)
+    const byKey = {};
+    for (const r of byKeyOn.all(day)) byKey[r.key_id ?? 'unknown'] = r.units;
+    return { day, used, dailyLimit: max, apiLimit: dailyLimit, remaining: Math.max(0, max - used), byEndpoint, byKey, keyId };
   }
 
   /** Units booked by one run (its searches and channel lookups). */
@@ -93,7 +103,19 @@ function createQuota({ db, dailyLimit = 10000, cap = () => null, now = () => new
     return raw.prepare('SELECT day, SUM(units) AS used FROM quota_ledger GROUP BY day ORDER BY day DESC LIMIT ?').all(days).reverse();
   }
 
-  return { canCall, record, status, history, tagged, runUsed, COSTS };
+  return { canCall, record, status, history, tagged, runUsed, COSTS, keyId };
 }
 
-module.exports = { createQuota, pacificDay, COSTS };
+/**
+ * What quota_ledger.key_id records for a key: YOUTUBE_KEY_LABEL when set
+ * (e.g. the Google Cloud project's name), else 'key:' and the first 8 hex
+ * digits of the key's SHA-256: enough to tell keys apart, useless to call
+ * the API with. No key: null.
+ */
+function keyIdOf(apiKey, label = '') {
+  if (label) return String(label).slice(0, 64);
+  if (!apiKey) return null;
+  return 'key:' + require('crypto').createHash('sha256').update(String(apiKey)).digest('hex').slice(0, 8);
+}
+
+module.exports = { createQuota, pacificDay, keyIdOf, COSTS };

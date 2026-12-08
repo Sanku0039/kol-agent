@@ -38,11 +38,16 @@ async function searchCandidates(db, searchId) {
  * channel only the first (the keyword that found it) has was_new = 1. A new
  * channel also records that first discovery: keyword, run, time and arm.
  *
+ * With `queue` (agent runs), every new channel is inserted and waits in the
+ * queue (queued_at set) until the run picks what it works on (pickForRun):
+ * nothing found is thrown away, its quota is spent already.
+ *
  * @param p.runId   the agent run behind the search, if any
  * @param p.armOf   keyword → 'fixed' | 'agent' | 'manual' (default 'manual')
+ * @param p.queue   insert every new channel as queued (maxNew is ignored)
  * @returns {{ inserted: string[], seen: string[], over_limit: number }}
  */
-async function upsertChannels(db, { searchId, channels, maxNew = Infinity, runId = null, armOf = () => 'manual' }) {
+async function upsertChannels(db, { searchId, channels, maxNew = Infinity, runId = null, armOf = () => 'manual', queue = false }) {
   const out = { inserted: [], seen: [], over_limit: 0 };
   const now = nowIso();
   const hitsOf = (ch) => (ch.hits && ch.hits.length ? ch.hits : [{ keyword: '', market: '' }]);
@@ -68,22 +73,43 @@ async function upsertChannels(db, { searchId, channels, maxNew = Infinity, runId
         out.seen.push(existing.id);
         continue;
       }
-      if (out.inserted.length >= maxNew) { out.over_limit++; continue; }
+      if (!queue && out.inserted.length >= maxNew) { out.over_limit++; continue; }
       const id = newId();
       const first = ch.hits?.[0]?.keyword || null;
       await tx.exec(
         `INSERT INTO channels (id, youtube_id, url, name, country, subscribers, avg_views, video_count, description,
-           rule_score, fit_reasons, fit_flags, found_by, search_id, source, found_keyword, found_run_id, found_at, arm, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'youtube', ?, ?, ?, ?, ?)`,
+           rule_score, fit_reasons, fit_flags, found_by, search_id, source, found_keyword, found_run_id, found_at, arm, created_at,
+           queued_at, processed_run_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'youtube', ?, ?, ?, ?, ?, ?, ?)`,
         [id, ch.youtube_id, ch.url, ch.name, ch.country, ch.subscribers, ch.avg_views, ch.video_count, ch.description,
           ch.rule_score, JSON.stringify(ch.fit_reasons || []), JSON.stringify(ch.fit_flags || []), ch.found_by || null, searchId,
-          first, runId, now, armOf(first) || 'manual', now]
+          first, runId, now, armOf(first) || 'manual', now, queue ? now : null, queue ? null : runId]
       );
       await addHits(tx, id, ch, true);
       out.inserted.push(id);
     }
   });
   return out;
+}
+
+/**
+ * Queued channels of a market's agent runs (found by a run of that market),
+ * oldest first, then best rule score.
+ * @param p.exceptRun  leave out this run's own channels
+ */
+async function queuedChannels(db, { market, exceptRun = null, limit = 1000000 }) {
+  return (await db.query(
+    `SELECT id, arm, found_keyword, found_run_id, queued_at FROM channels
+     WHERE queued_at IS NOT NULL AND found_run_id IN (SELECT id FROM agent_runs WHERE market = ?) AND found_run_id IS NOT ?
+     ORDER BY queued_at, rule_score DESC LIMIT ?`,
+    [market, exceptRun, limit]
+  )).rows;
+}
+
+/** A run takes these channels off the queue: its later steps work on them. */
+async function takeChannels(db, ids, runId) {
+  if (!ids.length) return;
+  await db.exec(`UPDATE channels SET queued_at = NULL, processed_run_id = ? WHERE id IN (${inList(ids)})`, [runId, ...ids]);
 }
 
 async function createSearch(db, { source = 'manual', runId = null, markets = [], keywords = [] }) {
@@ -105,4 +131,4 @@ async function finishSearch(db, id, { status = 'complete', found = 0, newChannel
 
 const searchRow = (r) => (r ? { ...r, markets: parseJson(r.markets, []), keywords: parseJson(r.keywords, []) } : null);
 
-module.exports = { hydrate, listCandidates, candidatesByIds, searchCandidates, upsertChannels, createSearch, finishSearch, searchRow };
+module.exports = { hydrate, listCandidates, candidatesByIds, searchCandidates, upsertChannels, queuedChannels, takeChannels, createSearch, finishSearch, searchRow };

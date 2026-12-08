@@ -1,7 +1,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { openDb } = require('../db');
-const { createQuota, pacificDay } = require('../youtube-quota');
+const { createQuota, pacificDay, keyIdOf } = require('../youtube-quota');
 const { createYouTube } = require('../youtube');
 
 test('pacificDay: midnight in Los Angeles, not UTC', () => {
@@ -30,6 +30,27 @@ test('quota: booked per day, survives a new instance (restart), refuses past the
   assert.equal(again.status().used, 0, 'new Pacific day starts at 0');
   assert.deepEqual(again.history(10).map(h => h.day), ['2026-12-03']);
   assert.throws(() => q.canCall('comments'), /Unknown/);
+});
+
+test('quota: every row names the key it was booked on (a label, or a short hash, never the key)', () => {
+  const db = openDb(':memory:');
+  const now = () => new Date('2026-12-03T18:00:00Z');
+  const secret = 'AIzaFAKE-test-key-0123456789';
+  const id = keyIdOf(secret);
+  assert.match(id, /^key:[0-9a-f]{8}$/);
+  assert.ok(!id.includes(secret.slice(4, 12)));
+  assert.equal(keyIdOf(secret, 'kol-agent-gcp'), 'kol-agent-gcp', 'a label wins');
+  assert.equal(keyIdOf(''), null);
+
+  db.raw.prepare("INSERT INTO quota_ledger (day, at, endpoint, units) VALUES ('2026-12-03', 'x', 'search', 100)").run(); // before keys were recorded
+  const a = createQuota({ db, now, keyId: id });
+  a.record('search');
+  const b = createQuota({ db, now, keyId: 'kol-agent-gcp' });
+  b.record('channels');
+  assert.deepEqual(db.raw.prepare('SELECT key_id, units FROM quota_ledger ORDER BY id').all().map(r => [r.key_id, r.units]), [[null, 100], [id, 100], ['kol-agent-gcp', 1]]);
+  const st = b.status();
+  assert.deepEqual(st.byKey, { unknown: 100, [id]: 100, 'kol-agent-gcp': 1 });
+  assert.equal(st.used, 201, 'the daily check counts every key');
 });
 
 function fakeFetch(handler) {

@@ -56,7 +56,16 @@ test('a run goes through all five steps and logs each one', async () => {
   assert.equal(run.status, 'done', JSON.stringify(run.steps));
   const step = (k) => run.steps.find(s => s.key === k);
   assert.equal(step('search').count, 5, 'max_new = 5');
-  assert.equal(step('search').detail.over_limit, 3, '8 in market, 5 kept, the rest wait for the next run');
+  const d = step('search').detail;
+  assert.equal(d.new, 8, 'every new channel in the market is stored');
+  assert.deepEqual([d.processed, d.from_queue, d.queued, d.queue_left], [5, 0, 3, 3], '5 worked on, the rest wait in the queue');
+  const queued = (await t.deps.db.query('SELECT found_run_id, found_keyword, arm, queued_at, processed_run_id FROM channels WHERE queued_at IS NOT NULL')).rows;
+  assert.equal(queued.length, 3);
+  for (const q of queued) {
+    assert.equal(q.found_run_id, r.body.id, 'the queue keeps the run that found it');
+    assert.ok(q.found_keyword && q.arm === 'fixed', 'and its keyword and arm');
+    assert.equal(q.processed_run_id, null);
+  }
   assert.ok(step('search').detail.quota_used > 0);
   assert.equal(step('contacts').detail.with_email, 5);
   assert.equal(step('score').detail.P1, 5);
@@ -67,14 +76,20 @@ test('a run goes through all five steps and logs each one', async () => {
   for (const s of run.steps) assert.ok(s.started_at && s.finished_at, `${s.key} timed`);
 });
 
-test('the next run skips channels seen before and takes the ones left over', async () => {
+test('the next run takes the queue first: channels left over are not found as new again', async () => {
   await t.call('PUT', '/outreach/settings', { auto_send: true });
   const r = await t.call('POST', '/agent/runs', {});
   await t.deps.tasks.idle();
   const run = (await t.call('GET', `/agent/runs/${r.body.id}`)).body;
   const step = (k) => run.steps.find(s => s.key === k);
-  assert.equal(step('search').detail.duplicates, 5);
+  assert.equal(step('search').detail.duplicates, 8, 'all 8 were stored by the first run');
+  assert.equal(step('search').detail.new, 0);
+  assert.equal(step('search').detail.from_queue, 3);
+  assert.equal(step('search').detail.queue_left, 0);
   assert.equal(step('search').count, 3);
+  const taken = (await t.deps.db.query('SELECT processed_run_id, found_run_id FROM channels WHERE processed_run_id = ?', [r.body.id])).rows;
+  assert.equal(taken.length, 3);
+  assert.ok(taken.every(c => c.found_run_id !== r.body.id), 'found by the first run, worked on by this one');
   assert.equal(step('contacts').detail.with_email, 2, 'one has no contact');
   assert.equal(step('send').detail.queued, 2, 'auto-send queued them');
   assert.equal(step('send').status, 'done');
