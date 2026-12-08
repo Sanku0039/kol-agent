@@ -8,11 +8,14 @@
  * and its output format word for word (validatePrompt).
  *
  *   draft → backtested → approved | rejected → active → rolled_back
+ *                backtested ⇄ deferred (on hold, a person's call) → rejected
  *
  *   draft       written by a person, or by the agent from the calibration
  *               report (generateProposal: the analysis half only)
  *   backtested  runBacktest re-scored stored text with the proposal and the
  *               current version: never YouTube, nothing fetched now
+ *   deferred    a person put it on hold: kept with its backtest, not live;
+ *               resumed (backtested) or rejected later
  *   approved    a person clicked Approve on the Scoring page; the same
  *   active      click puts it live, with a control group (default 50%)
  *               still scored with the version before
@@ -41,17 +44,20 @@ const { isUnavailable } = require('./llm');
 const completeness = require('./reply-completeness');
 const { marketOf } = require('./outreach-email');
 
-const STATUSES = ['draft', 'backtested', 'approved', 'rejected', 'active', 'rolled_back'];
+const STATUSES = ['draft', 'backtested', 'deferred', 'approved', 'rejected', 'active', 'rolled_back'];
 const TRANSITIONS = {
   draft: ['backtested', 'rejected'],
-  backtested: ['backtested', 'approved', 'rejected'], // backtested → backtested: run again
+  backtested: ['backtested', 'deferred', 'approved', 'rejected'], // backtested → backtested: run again
+  // On hold by a person's decision: kept with its backtest, not live. Resumed
+  // (back to backtested, to be backtested again or approved) or rejected.
+  deferred: ['backtested', 'rejected'],
   approved: ['active', 'rejected'],
   active: ['rolled_back'],
   rejected: [],
   rolled_back: [],
 };
 // Decisions only a person can take.
-const HUMAN_ONLY = new Set(['approved', 'rejected', 'active', 'rolled_back']);
+const HUMAN_ONLY = new Set(['deferred', 'approved', 'rejected', 'active', 'rolled_back']);
 
 const LIMITS = Object.freeze({
   min_prompt_chars: 200,
@@ -281,6 +287,20 @@ async function approve(db, id, { actor, note = null, control_share = LIMITS.cont
     });
     return getProposal(tx, id);
   });
+}
+
+/** Put a backtested proposal on hold: it stays with its backtest, the version in force stays. */
+async function defer(db, id, { actor, note = null } = {}) {
+  return transition(db, id, 'deferred', { actor, note, patch: { decided_by: actor, decided_at: nowIso() } });
+}
+
+/** Take a deferred proposal off hold: backtested again, to be re-run or approved by a person. */
+async function resume(db, id, { actor, note = null } = {}) {
+  const p = await getProposal(db, id);
+  if (!p) throw fail('PROPOSAL_NOT_FOUND', 'Scoring proposal not found', 404);
+  if (p.status !== 'deferred') throw fail('BAD_TRANSITION', `A ${p.status} proposal is not on hold`, 409);
+  if (actor !== 'human') throw fail('HUMAN_ONLY', 'Only a person can take a proposal off hold', 403);
+  return transition(db, id, 'backtested', { actor, note });
 }
 
 async function reject(db, id, { actor, note = null } = {}) {
@@ -833,6 +853,6 @@ async function generateProposal(deps, { splitAt = null, now = new Date() } = {})
 module.exports = {
   STATUSES, TRANSITIONS, LIMITS, BAND_RULE, OUTPUT_FORMAT, PROPOSER_SYSTEM,
   validatePrompt, v4Proposal, backtestComplete, getState, getProposal, listProposals, promptOf, assignArm, promptForChannel,
-  transition, nextVersion, createProposal, approve, reject, rollback,
+  transition, nextVersion, createProposal, approve, defer, resume, reject, rollback,
   spearman, spearmanCi, tierGap, cohenKappa, tierAgreement, stratifiedSample, replyObservation, backtestData, fieldsFromInput, frozenInput, runBacktest, calibrationReport, generateProposal,
 };

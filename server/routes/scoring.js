@@ -80,6 +80,8 @@ module.exports = function scoringRoutes(deps) {
   r.post('/proposals/:id/approve', handle(async (req) => sp.approve(db, idOf(req), {
     actor: 'human', note: req.body?.note || null, control_share: req.body?.control_share,
   })));
+  r.post('/proposals/:id/defer', handle(async (req) => sp.defer(db, idOf(req), { actor: 'human', note: req.body?.note || null })));
+  r.post('/proposals/:id/resume', handle(async (req) => sp.resume(db, idOf(req), { actor: 'human', note: req.body?.note || null })));
   r.post('/proposals/:id/reject', handle(async (req) => sp.reject(db, idOf(req), { actor: 'human', note: req.body?.note || null })));
   r.post('/proposals/:id/rollback', handle(async (req) => sp.rollback(db, idOf(req), { actor: 'human', note: req.body?.note || null })));
 

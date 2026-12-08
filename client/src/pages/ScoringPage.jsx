@@ -9,7 +9,7 @@ import { useI18n } from '../i18n';
 import ErrorCard from '../components/ErrorCard';
 
 const STATUS_BADGE = {
-  draft: 'badge-gray', backtested: 'badge-purple', approved: 'badge-purple', active: 'badge-green', rejected: 'badge-red', rolled_back: 'badge-orange',
+  draft: 'badge-gray', backtested: 'badge-purple', deferred: 'badge-orange', approved: 'badge-purple', active: 'badge-green', rejected: 'badge-red', rolled_back: 'badge-orange',
 };
 const SCORERS = ['candidate', 'current', 'current_stored', 'rule'];
 const TIERS = ['P1', 'P2', 'P3'];
@@ -172,7 +172,19 @@ function Proposal({ p, state, onAction, busy, t }) {
         {['draft', 'backtested'].includes(p.status) && !p.backtest_running && (
           <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => onAction('backtest', p.id)}>{p.backtest ? t('scoring.rerun') : t('scoring.run_backtest')}</button>
         )}
-        {['draft', 'backtested', 'approved'].includes(p.status) && (
+        {p.status === 'backtested' && (
+          <button type="button" className="btn btn-secondary btn-sm" disabled={busy}
+            onClick={() => { const note = window.prompt(t('scoring.defer_reason', { version: p.version })); if (note !== null) onAction('defer', p.id, { note: note || null }); }}>
+            {t('scoring.defer')}
+          </button>
+        )}
+        {p.status === 'deferred' && (
+          <>
+            <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{t('scoring.deferred_note', { base: p.base_version })}</span>
+            <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => window.confirm(t('scoring.confirm_resume', { version: p.version })) && onAction('resume', p.id)}>{t('scoring.resume')}</button>
+          </>
+        )}
+        {['draft', 'backtested', 'deferred', 'approved'].includes(p.status) && (
           <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => window.confirm(t('scoring.confirm_reject', { version: p.version })) && onAction('reject', p.id)}>{t('scoring.reject')}</button>
         )}
         {p.status === 'active' && live && (

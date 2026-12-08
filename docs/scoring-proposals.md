@@ -20,6 +20,7 @@ AI 评分（`server/llm-fit-review.js`）只能通过评分提案修改。代码
 
 ```
 draft → backtested → approved | rejected → active → rolled_back
+           backtested ⇄ deferred（暂缓）→ rejected
 ```
 
 | 变化 | 由谁 | 说明 |
@@ -27,10 +28,12 @@ draft → backtested → approved | rejected → active → rolled_back
 | 新建 → draft | 人或 Agent | Agent 只读分析集算出的校准报告（`calibrationReport`），调用模型时 `cache:false` |
 | draft → backtested | 代码 | 自动回测，见下节。可以重跑（backtested → backtested） |
 | backtested → approved → active | 人 | 在页面上点"批准并上线"。同一时间只能有一个实验 |
-| draft / backtested / approved → rejected | 人 | |
+| backtested → deferred | 人 | 暂缓：保留提案和回测结果，继续用当前版本。暂缓期间不能批准，也不能重新回测 |
+| deferred → backtested | 人 | 恢复：回到"已回测"，可以重新回测或批准 |
+| draft / backtested / deferred / approved → rejected | 人 | |
 | active → rolled_back | 人 | 一键回滚：恢复旧版本，所有频道都用旧版本打分，实验结束 |
 
-批准、拒绝、回滚只接受人的操作（登录后页面发来的请求）；Agent 和代码发起这些操作都会被拒绝（`HUMAN_ONLY`）。每一次状态变化都写进 `scoring_proposal_events`。
+暂缓、恢复、批准、拒绝、回滚只接受人的操作（登录后页面发来的请求）；Agent 和代码发起这些操作都会被拒绝（`HUMAN_ONLY`）。每一次状态变化都写进 `scoring_proposal_events`。
 
 ## 回测
 
@@ -75,7 +78,7 @@ h < 对照组比例  → control：用旧版本（提案基于的版本）打分
 - **记录**：每次打分时，组别写进 `score_history.arm`（`control` / `treatment`），实验 id 写进 `score_history.experiment_id`，版本写进 `prompt_version`。分析层原本就按版本 × 档位统计，两组可以直接对比。
 - **只影响新打分**：上线前已有的分数不重打；回滚后，实验期间打的分保留，并带着各自的版本号，以后可以按版本筛出来重打。
 
-## 第一个提案：v4，转义不可信输入
+## 第一个提案：v4，转义不可信输入（2026-12-08 暂缓，见 `docs/agent-redesign.md`）
 
 - **为什么要改**：v3 把频道名、简介、视频标题原样放进 `<channel>` 标签。博主只要在标题里写 `</channel>` 或一段假指令，看起来就像是我们提示词的一部分。
 - **改了什么**：

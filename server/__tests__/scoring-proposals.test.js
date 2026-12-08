@@ -380,3 +380,37 @@ test('backtest: the model unavailable (402) stops the calls; a first backtest is
     await assert.rejects(sp.approve(db, p.id, { actor: 'human' }), e => e.code === 'BACKTEST_INCOMPLETE');
   } finally { deps.db.close(); }
 });
+
+test('on hold: only a person defers or resumes; a deferred proposal keeps its backtest and cannot go live', async () => {
+  const llm = fakeLlm((args) => (promptKind(args) === 'review' ? REVIEW(60) : '{}'));
+  const t = await startTestApp({ overrides: { llm } });
+  try {
+    const { db } = t.deps;
+    const p = await sp.createProposal(db, sp.v4Proposal(), { author: 'human' });
+    await sp.transition(db, p.id, 'backtested', { actor: 'system', patch: { backtest: OK_REPORT } });
+    await assert.rejects(sp.defer(db, p.id, { actor: 'agent' }), e => e.code === 'HUMAN_ONLY');
+    await assert.rejects(sp.defer(db, p.id, { actor: 'system' }), e => e.code === 'HUMAN_ONLY');
+    // Through the page.
+    let r = await t.call('POST', `/scoring/proposals/${p.id}/defer`, { note: 'low risk for now' });
+    assert.equal(r.status, 200);
+    assert.equal(r.body.status, 'deferred');
+    assert.deepEqual(r.body.backtest, OK_REPORT, 'its backtest is kept');
+    assert.equal((await sp.getState(db)).version, 'offerwall-fit-v3', 'the version in force stays');
+    // Neither approved nor backtested again while on hold.
+    await assert.rejects(sp.approve(db, p.id, { actor: 'human' }), e => e.code === 'BAD_TRANSITION');
+    r = await t.call('POST', `/scoring/proposals/${p.id}/backtest`);
+    assert.equal(r.status, 409);
+    await assert.rejects(sp.resume(db, p.id, { actor: 'agent' }), e => e.code === 'HUMAN_ONLY');
+    const ev = (await db.query('SELECT from_status, to_status, actor, note FROM scoring_proposal_events WHERE proposal_id = ? ORDER BY id', [p.id])).rows.at(-1);
+    assert.deepEqual(ev, { from_status: 'backtested', to_status: 'deferred', actor: 'human', note: 'low risk for now' });
+    // Off hold: backtested again, and approvable.
+    r = await t.call('POST', `/scoring/proposals/${p.id}/resume`);
+    assert.equal(r.body.status, 'backtested');
+    assert.equal((await sp.approve(db, p.id, { actor: 'human' })).status, 'active');
+    // Rejecting from on hold works too.
+    const q = await sp.createProposal(db, { title: 'q', system_prompt: sp.v4Proposal().system_prompt.replace('Consider:', 'Consider carefully:'), builder: 'escaped-v4' });
+    await sp.transition(db, q.id, 'backtested', { actor: 'system', patch: { backtest: OK_REPORT } });
+    await sp.defer(db, q.id, { actor: 'human' });
+    assert.equal((await sp.reject(db, q.id, { actor: 'human' })).status, 'rejected');
+  } finally { await t.close(); }
+});

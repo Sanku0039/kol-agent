@@ -136,3 +136,7 @@ node scripts/migrate-db.js --db data/kol-agent.db
 - `settings.reply_sync` 每个账号多记 `first_ok_at`（第一次完整同步成功）和 `markets`（这个账号读的是哪几个国家的邮箱）。
 - 分析结果里每个漏斗多一项 `reply_incomplete`（不完整的邮件数和其中的回复数，不计入回复率和 R1），顶层多一项 `reply_completeness`（依据）。回测报告多了 `sent_complete` / `sent_incomplete`、`reply_by_tier_incomplete`、`tier_gap`、`gap_vs_current`、`channel_scores`。
 - **行为变化**：回复同步默认关闭（`REPLY_SYNC_ENABLED=true` 才开），而且不再有 30 天回溯上限。`.env` 新增 `REPLY_GMAIL_<PK|IN|BD>_USER` / `_PASS`，只用来读回复。
+
+## 第 5 版之后：提案状态"暂缓"（表结构不变）
+
+`scoring_proposals.status` 多了一个值 `deferred`（暂缓）。这一列没有约束，不需要迁移。回滚到之前的代码：它不认识这个状态，页面上显示原始值，这个提案在旧代码里不能再做任何操作，要先用新代码恢复或拒绝。
