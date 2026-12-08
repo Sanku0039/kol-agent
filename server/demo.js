@@ -215,9 +215,6 @@ async function seed(deps, now = Date.now()) {
   const r = rng('demo-seed');
   // Every demo run is recorded with lineage, so the analysis counts them all.
   await setSetting(db, 'lineage', { since: iso(now - 30 * DAY) });
-  // Made-up replies, all of them "read": every mailbox's period is declared complete.
-  const whole = { complete: [{ from: iso(now - 400 * DAY).slice(0, 10), to: iso(now + DAY).slice(0, 10) }], note: 'demo data' };
-  await setSetting(db, 'reply_completeness', { assumption: true, basis: 'demo data: every made-up reply counts', decided_at: iso(now), mailboxes: { PK: whole, IN: whole, BD: whole } });
 
   // Two saved Gmails (dry run: they never log in) plus the one in "env".
   const mailbox = {};

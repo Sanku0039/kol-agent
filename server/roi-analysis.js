@@ -17,10 +17,10 @@
  *     split into fee per deal and users per deal, so "chose better" (more
  *     users per deal) and "paid less" (lower fee) can be told apart;
  *   - reply rate: replies within `reply_days` of sending, over emails sent
- *     at least `reply_days` ago whose reply data is complete
- *     (reply-completeness.js: declared periods, an assumption for history,
- *     or a reply sync that read the mailbox); the rest are counted apart as
- *     reply_incomplete and left out of the rate (and so of R1);
+ *     at least `reply_days` ago, all of them. History is reply_unverified
+ *     (its source could not be checked: reply-verification.js); alongside
+ *     come the rate on emails sent before `compare_before` (2026-10-28:
+ *     replies fell after it, cause not found) and on verified emails only;
  *   - deal tier: the channel's tier when the deal was signed
  *     (tier_at_signing); channel tiers in the email funnel: the tier now.
  *
@@ -43,7 +43,7 @@ const { getSetting } = require('./settings');
 const { parseJson } = require('./util');
 const { TARGET_CNY } = require('./deal-import');
 const { wilson, bootstrapDeals, seedOf } = require('./roi-stats');
-const completeness = require('./reply-completeness');
+const verification = require('./reply-verification');
 
 const DAY = 86400000;
 const MARKETS = ['PK', 'IN', 'BD'];
@@ -100,7 +100,7 @@ async function loadData(db) {
   return {
     channels,
     emails: (await db.query('SELECT channel_id, sent_at, reply_at, cooperated_at FROM emails')).rows,
-    completeness: await completeness.loadCompleteness(db),
+    verification: await verification.loadVerification(db),
     deals: (await db.query(`SELECT id, market, currency, prepay_pkr, paid_pkr, users, estimated, excluded, excluded_reason,
       deal_date, tier_at_signing, priority_source_at_signing, channel_id FROM deals`)).rows,
     weeksByDeal,
@@ -221,13 +221,13 @@ function analyze(data, params) {
     const ids = new Set(chs.map(c => c.id));
     const em = data.emails.filter(e => ids.has(e.channel_id));
     const sent = em.filter(e => e.sent_at);
-    const ripe = sent.filter(e => now - Date.parse(e.sent_at) >= replyMs);
-    // Only emails whose replies were all read count; without a completeness
-    // model (a bare analyze() call) every email counts, as before.
-    const isComplete = (e) => !data.completeness
-      || completeness.replyComplete(data.completeness, { market: channelById.get(e.channel_id)?.market, sent_at: e.sent_at }, p.reply_days).complete;
-    const matured = ripe.filter(isComplete);
-    const replied = matured.filter(e => e.reply_at && Date.parse(e.reply_at) - Date.parse(e.sent_at) <= replyMs);
+    const matured = sent.filter(e => now - Date.parse(e.sent_at) >= replyMs);
+    const repliedIn = (e) => e.reply_at && Date.parse(e.reply_at) - Date.parse(e.sent_at) <= replyMs;
+    const replied = matured.filter(repliedIn);
+    // Alongside the rate on all emails: sent before the comparison date, and verified by our own reply sync.
+    const v = data.verification;
+    const before = v ? matured.filter(e => verification.sentBefore(v, e.sent_at)) : [];
+    const verified = v ? matured.filter(e => verification.replyVerified(v, { market: channelById.get(e.channel_id)?.market, sent_at: e.sent_at }, p.reply_days)) : [];
     const coop = sent.filter(e => e.cooperated_at);
     const w = (x) => ({ ...x, rate: round(x.rate), lo: round(x.lo), hi: round(x.hi) });
     return {
@@ -235,8 +235,11 @@ function analyze(data, params) {
       with_email: chs.filter(c => c.has_email).length,
       sent: sent.length,
       reply: w(wilson(replied.length, matured.length)),
-      // Listed, not counted: emails whose reply data may be incomplete.
-      reply_incomplete: { sent: ripe.length - matured.length, replied: ripe.filter(e => !isComplete(e) && e.reply_at && Date.parse(e.reply_at) - Date.parse(e.sent_at) <= replyMs).length },
+      ...(v ? {
+        reply_before: w(wilson(before.filter(repliedIn).length, before.length)),
+        reply_verified: w(wilson(verified.filter(repliedIn).length, verified.length)),
+        reply_unverified: matured.length - verified.length,
+      } : {}),
       cooperated: w(wilson(coop.length, sent.length)),
     };
   }
@@ -431,10 +434,10 @@ function analyze(data, params) {
       'history_scoring_input_may_have_been_refreshed',
       'fx_history_uses_rate_at_migration',
       'money_in_whole_cents',
-      ...(data.completeness ? ['reply_rate_counts_complete_reply_data_only'] : []),
+      ...(data.verification ? ['history_replies_unverified', 'reply_rate_drop_after_compare_before_cause_not_found'] : []),
     ],
-    // What "complete reply data" rests on (an assumption for history).
-    reply_completeness: data.completeness ? completeness.describe(data.completeness) : null,
+    // Reply data provenance: history unverified, the comparison date, our own syncs.
+    reply_verification: data.verification ? verification.describe(data.verification) : null,
     markets,
     versions,
     keywords,

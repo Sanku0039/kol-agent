@@ -56,8 +56,8 @@ function BacktestReport({ b, complete, t }) {
         channels: b.population.channels, deals: h?.deals ?? 0, sent: h?.sent ?? 0,
         saved: b.population.inputs_saved, row: b.population.inputs_from_channel_row, notitles: b.population.inputs_without_titles, refreshed: b.population.inputs_maybe_refreshed,
       })}{b.population.inputs_refresh_unknown != null && ` ${t('scoring.refresh_states', { yes: b.population.inputs_maybe_refreshed, no: b.population.inputs_not_refreshed, unknown: b.population.inputs_refresh_unknown })}`}</div>
-      {h && h.sent_complete != null && (
-        <div style={{ color: 'var(--warning)' }}>{t('scoring.completeness', { complete: h.sent_complete, incomplete: h.sent_incomplete })}</div>
+      {h && h.sent_before != null && (
+        <div style={{ color: 'var(--warning)' }}>{t('scoring.unverified', { date: b.reply_verification?.compare_before, before: h.sent_before, verified: h.sent_verified })}</div>
       )}
       {b.replies_observed_until && (
         <div style={{ color: 'var(--text-secondary)' }}>{t(b.replies_observed_source === 'reply_sync' ? 'scoring.observed_sync' : 'scoring.observed_inferred', { at: b.replies_observed_until.slice(0, 16).replace('T', ' ') })}</div>
@@ -72,6 +72,7 @@ function BacktestReport({ b, complete, t }) {
                 {TIERS.map(x => <th key={x}>{t('scoring.reply_tier', { tier: x })}</th>)}
                 <th>{t('scoring.tiers')}</th>
                 {h.scorers.candidate?.tier_gap && <th>{t('scoring.gap')}</th>}
+                {h.scorers.candidate?.tier_gap_before && <th>{t('scoring.gap_before', { date: b.reply_verification?.compare_before })}</th>}
               </tr>
             </thead>
             <tbody>
@@ -88,6 +89,7 @@ function BacktestReport({ b, complete, t }) {
                     })}
                     <td className="num">{TIERS.map(x => `${x} ${r.tiers[x]}`).join(' · ')}</td>
                     {r.tier_gap && <td className="num">{gapText(r.tier_gap)}</td>}
+                    {r.tier_gap_before && <td className="num">{gapText(r.tier_gap_before)}</td>}
                   </tr>
                 );
               })}
@@ -96,19 +98,13 @@ function BacktestReport({ b, complete, t }) {
         </div>
       )}
       {h?.gap_vs_current && (
-        <div>{h.gap_vs_current.diff == null ? t('scoring.gap_diff_none') : t('scoring.gap_diff', { diff: pp(h.gap_vs_current.diff), lo: pp(h.gap_vs_current.diff_ci?.[0]), hi: pp(h.gap_vs_current.diff_ci?.[1]), n: h.gap_vs_current.n })}</div>
-      )}
-      {h?.sent_incomplete > 0 && (
-        <details style={{ fontSize: 12 }}>
-          <summary style={{ cursor: 'pointer', color: 'var(--text-secondary)' }}>{t('scoring.incomplete_ref', { n: h.sent_incomplete })}</summary>
-          <ul style={{ margin: '6px 0 0', paddingLeft: 18 }}>
-            {SCORERS.filter(k => h.scorers[k]).map(k => {
-              const r = h.scorers[k].reply_by_tier_incomplete || {};
-              const c = (x) => (r[x]?.sent ? `${pct(r[x].rate)} (${r[x].replied}/${r[x].sent})` : '—');
-              return <li key={k}>{t(`scoring.scorer_${k}`, { candidate: b.candidate, current: b.current })}: P1 {c('P1')} · P3 {c('P3')}</li>;
-            })}
-          </ul>
-        </details>
+        <div>
+          {h.gap_vs_current.diff == null ? t('scoring.gap_diff_none') : t('scoring.gap_diff', { diff: pp(h.gap_vs_current.diff), lo: pp(h.gap_vs_current.diff_ci?.[0]), hi: pp(h.gap_vs_current.diff_ci?.[1]), n: h.gap_vs_current.n })}
+          {h.gap_vs_current_before && ' '}
+          {h.gap_vs_current_before && (h.gap_vs_current_before.diff == null
+            ? t('scoring.gap_diff_before_none', { date: b.reply_verification?.compare_before })
+            : t('scoring.gap_diff_before', { date: b.reply_verification?.compare_before, diff: pp(h.gap_vs_current_before.diff), lo: pp(h.gap_vs_current_before.diff_ci?.[0]), hi: pp(h.gap_vs_current_before.diff_ci?.[1]), n: h.gap_vs_current_before.n }))}
+        </div>
       )}
       <div>{t('scoring.agreement', {
         n: b.agreement.channels, same: pct(b.agreement.same_tier, 1), mad: num(b.agreement.mean_abs_diff), mean: num(b.agreement.mean_diff), max: b.agreement.max_abs_diff ?? '—',

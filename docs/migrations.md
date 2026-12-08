@@ -128,14 +128,15 @@ node scripts/migrate-db.js --db data/kol-agent.db
 - 回测报告（存在 `scoring_proposals.backtest`）新增：`agreement.kappa` / `chance_agreement`、`noise`（噪声底线）、`errors.noise`、`llm_unavailable`、`replies_observed_until` / `replies_observed_source`、`population.inputs_refresh_unknown` / `inputs_not_refreshed`。旧报告没有这些字段，页面和脚本照常显示，能否批准的判断也照旧。
 - `agent_runs.status` 多了一个值 `llm_unavailable`。
 
-## 第 5 版之后：回复数据完整性（表结构不变）
+## 第 5 版之后：回复同步和回复数据标记（表结构不变）
 
 `user_version` 仍是 5，不需要运行迁移脚本，旧数据一行都不改。
 
-- `settings` 新增 `reply_completeness`：每个国家发件邮箱（PK / IN / BD）的回复数据完整时间段，以及依据。历史部分是假设，由 `scripts/reply-completeness.js --write` 写入（写入前自动备份）。没有这一项时，历史邮件全部算"不完整"，回复率只统计回复同步覆盖到的邮件。
 - `settings.reply_sync` 每个账号多记 `first_ok_at`（第一次完整同步成功）和 `markets`（这个账号读的是哪几个国家的邮箱）。
-- 分析结果里每个漏斗多一项 `reply_incomplete`（不完整的邮件数和其中的回复数，不计入回复率和 R1），顶层多一项 `reply_completeness`（依据）。回测报告多了 `sent_complete` / `sent_incomplete`、`reply_by_tier_incomplete`、`tier_gap`、`gap_vs_current`、`channel_scores`。
-- **行为变化**：回复同步默认关闭（`REPLY_SYNC_ENABLED=true` 才开），而且不再有 30 天回溯上限。`.env` 新增 `REPLY_GMAIL_<PK|IN|BD>_USER` / `_PASS`，只用来读回复。
+- 分析结果里每个漏斗多了 `reply_before`（10 月 28 日之前发出的邮件的回复率）、`reply_verified`（经我们自己的回复同步核实的回复率）和 `reply_unverified`（未核实的邮件数）；`reply` 仍是全部邮件的回复率。顶层多一项 `reply_verification`。回测报告多了 `sent_before`、`sent_verified`、`reply_by_tier_before`、`tier_gap`、`tier_gap_before`、`gap_vs_current`、`gap_vs_current_before`、`channel_scores`。
+- 分析设置可以加 `reply_compare_before`（默认 `2026-10-28`）。
+- 曾经加过的设置项 `reply_completeness`（按突变点推断的完整时间段）已经撤回，正式库里的这一项已删除（删除前做了备份）。
+- **行为变化**：回复同步默认关闭（`REPLY_SYNC_ENABLED=true` 才开）；读"所有邮件"（SPECIAL-USE `All`），不再只读收件箱；不再有 30 天回溯上限。`.env` 新增 `REPLY_GMAIL_<PK|IN|BD>_USER` / `_PASS`，只用来读回复。
 
 ## 第 5 版之后：提案状态"暂缓"（表结构不变）
 

@@ -3,18 +3,20 @@
  *
  * Outreach goes out through Gmail SMTP with an app password, and SMTP can't
  * see replies. The same app password also opens Gmail over IMAP, so every
- * few minutes we read the sender inbox, match messages to the creators we
- * emailed (by their address), and:
+ * few minutes we read each Gmail, match messages to the creators we emailed
+ * (by their address), and:
  *   - a reply  → contact becomes 'replied' (stops the automatic follow-up),
  *                the text is stored, and the LLM reads it (reply-analysis.js);
  *   - a bounce → contact becomes 'failed' with "Bounced: …", so the address
  *                isn't retried and shows up for a manual fix.
  *
- * Every pass reads each inbox from a day before its oldest email we sent, with
- * no look-back cap, so a reply is matched whenever it arrives. Each account's
- * first and last full pass are recorded (settings 'reply_sync'): reply rates
- * trust an email's reply data only inside that span (reply-completeness.js),
- * and the outreach page warns when an account has gone 24 hours without one.
+ * Every pass reads each Gmail's All Mail (the mailbox flagged \All by IMAP
+ * SPECIAL-USE, so archived replies count; spam and trash are not read), from
+ * a day before its oldest email we sent, with no look-back cap: a reply is
+ * matched whenever it arrives. One message per Message-ID. Each account's
+ * first and last full pass are recorded (settings 'reply_sync'): replies are
+ * verified for an email only inside that span (reply-verification.js), and
+ * the outreach page warns when an account has gone 24 hours without one.
  * Off unless REPLY_SYNC_ENABLED=true.
  *
  * Read-only on the mailbox: nothing is marked read, moved or deleted.
@@ -81,8 +83,11 @@ function classifyMessages(messages, contacts, seenMessageIds = new Set()) {
   const known = [...byEmail.keys()];
   const replies = [];
   const bounces = [];
+  const batch = new Set();
   for (const m of messages) {
-    if (!m.messageId || seenMessageIds.has(m.messageId)) continue;
+    // One message per Message-ID: already stored, or met earlier in this batch.
+    if (!m.messageId || seenMessageIds.has(m.messageId) || batch.has(m.messageId)) continue;
+    batch.add(m.messageId);
     const when = m.date ? new Date(m.date).getTime() : Date.now();
     const sentBefore = (c) => !c.sent_at || toMs(c.sent_at) <= when + 60 * 1000;
 
@@ -98,7 +103,27 @@ function classifyMessages(messages, contacts, seenMessageIds = new Set()) {
   return { replies, bounces };
 }
 
-/** Real inbox over IMAP (imapflow + mailparser). Read-only. */
+/**
+ * The mailbox holding every message: the one flagged \All by IMAP
+ * SPECIAL-USE (Gmail's "All Mail"), so archived replies are read too. Spam
+ * and trash are not in it. None flagged \All: an error, not a silent INBOX.
+ */
+const ALL = '\\All';
+function allMailPath(mailboxes) {
+  const m = (mailboxes || []).find(x => x.specialUse === ALL || (x.flags && [...x.flags].includes(ALL)));
+  if (!m) {
+    const e = new Error('No mailbox flagged \\All (Gmail: turn on "Show in IMAP" for All Mail)');
+    e.code = 'NO_ALL_MAIL';
+    throw e;
+  }
+  return m.path;
+}
+
+/**
+ * Real mailbox over IMAP (imapflow + mailparser), read-only: opened with
+ * EXAMINE (readOnly), bodies fetched with BODY.PEEK, so no flag changes and
+ * nothing is moved or deleted. One message per Message-ID.
+ */
 async function openGmailInbox({ user, pass, host = 'imap.gmail.com', port = 993 }) {
   const { ImapFlow } = require('imapflow');
   const { simpleParser } = require('mailparser');
@@ -107,7 +132,8 @@ async function openGmailInbox({ user, pass, host = 'imap.gmail.com', port = 993 
   return {
     /** Messages since `since` whose sender passes `want(from, subject)`, parsed. */
     async fetchSince(since, want) {
-      const lock = await client.getMailboxLock('INBOX', { readOnly: true });
+      const path = allMailPath(await client.list());
+      const lock = await client.getMailboxLock(path, { readOnly: true });
       try {
         const uids = [];
         for await (const msg of client.fetch({ since }, { uid: true, envelope: true })) {
@@ -115,11 +141,15 @@ async function openGmailInbox({ user, pass, host = 'imap.gmail.com', port = 993 
           if (want(from, msg.envelope?.subject || '')) uids.push(msg.uid);
         }
         const out = [];
+        const ids = new Set();
         if (!uids.length) return out;
         for await (const msg of client.fetch(uids.join(','), { uid: true, source: true }, { uid: true })) {
           const p = await simpleParser(msg.source);
+          const id = p.messageId || `uid-${msg.uid}@${user}`;
+          if (ids.has(id)) continue;
+          ids.add(id);
           out.push({
-            messageId: p.messageId || `uid-${msg.uid}@${user}`,
+            messageId: id,
             from: p.from?.value?.[0]?.address || '',
             subject: p.subject || '',
             date: p.date ? p.date.toISOString() : null,
@@ -323,4 +353,4 @@ function startReplySync(deps, { everyMs = 5 * 60 * 1000, log = console } = {}) {
   return () => { clearInterval(timer); clearTimeout(first); };
 }
 
-module.exports = { STALE_HOURS, syncHealth, syncStatus, toMs, stripQuoted, isBounce, bouncedRecipients, classifyMessages, senderAccounts, syncReplies, openGmailInbox, startReplySync };
+module.exports = { allMailPath, STALE_HOURS, syncHealth, syncStatus, toMs, stripQuoted, isBounce, bouncedRecipients, classifyMessages, senderAccounts, syncReplies, openGmailInbox, startReplySync };
