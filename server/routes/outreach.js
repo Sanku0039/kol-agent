@@ -77,7 +77,14 @@ module.exports = function outreachRoutes(deps) {
     const senders = await out.marketSenders(deps, settings);
     const mailboxes = (await db.query('SELECT id, email AS from_email, from_name, status, last_error, verified_at, created_at FROM mailboxes ORDER BY created_at')).rows;
     const emails = new Map((await db.query('SELECT * FROM emails')).rows.map(e => [e.channel_id, e]));
-    const items = priority.rankCandidates(await listCandidates(db)).map(row => itemOf(row, emails.get(row.id)));
+    // A draft to an address that already has an email sent is never sent: say so on the page.
+    const sentTo = await out.sentAddresses(db);
+    const items = priority.rankCandidates(await listCandidates(db)).map(row => {
+      const item = itemOf(row, emails.get(row.id));
+      const at = item.contact?.status === 'draft' ? sentTo.get(String(item.contact.to_email || '').trim().toLowerCase()) : undefined;
+      if (at !== undefined) Object.assign(item, { draft_issues: [...item.draft_issues, 'already_emailed'], already_emailed_at: at });
+      return item;
+    });
     const st = (list) => items.filter(i => list.includes(i.contact?.status)).length;
     const stats = {
       total: items.length,
@@ -179,9 +186,12 @@ module.exports = function outreachRoutes(deps) {
     if (!ids.length) throw fail('NO_EMAILS', 'email_ids required');
     const scheduled = await out.scheduleOutreach(deps, ids, { limit: settings.batch_size });
     const patch = { first_batch_sent: true };
+    const skipped = scheduled.skipped || [];
     if (req.body?.enable_auto === true) patch.auto_send = true;
     return {
       scheduled: scheduled.length,
+      skipped_duplicates: skipped.length,
+      skipped,
       first_at: scheduled[0]?.at || null,
       last_at: scheduled[scheduled.length - 1]?.at || null,
       settings: await out.saveOutreachSettings(db, patch),

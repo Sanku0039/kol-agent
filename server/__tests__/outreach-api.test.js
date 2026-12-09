@@ -191,3 +191,32 @@ test('a missing Gmail fails the send at once instead of using another account', 
   assert.equal(after1.contact.status, 'failed');
   assert.match(after1.contact.send_error, /removed/);
 });
+
+test('one email per address: a draft to an address already sent to is labelled and never scheduled; two drafts to one address go once', async () => {
+  const db = t.deps.db;
+  await t.call('PUT', '/outreach/settings', { sender_by_market: { PK: 'env' }, send_markets: ['PK', 'IN', 'BD'] });
+  const at = new Date().toISOString();
+  // Two more PK channels, each with a clean draft; one address was already sent to from an older channel.
+  for (const [id, to] of [['dupA', 'twice@creators.test'], ['dupB', 'twice@creators.test'], ['dupOld', 'done@creators.test'], ['dupC', 'done@creators.test']]) {
+    await db.exec("INSERT INTO channels (id, url, name, country, created_at) VALUES (?, ?, ?, 'PK', ?)", [id, `https://youtube.com/channel/${id}`, `Dup ${id}`, at]);
+    const status = id === 'dupOld' ? 'sent' : 'draft';
+    await db.exec('INSERT INTO emails (id, channel_id, to_email, subject, body, status, sent_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      [`e-${id}`, id, to, 'Hello', BODY.replace('{name}', id), status, status === 'sent' ? '2026-10-01 10:00:00' : null, at]);
+    if (status === 'draft') await db.exec("INSERT INTO drafts (channel_id, status, issues, updated_at) VALUES (?, 'done', '[]', ?)", [id, at]);
+  }
+  const ov = await overview();
+  const c = item(ov, 'Dup dupC');
+  assert.ok(c.draft_issues.includes('already_emailed'), 'the page says why it will not be sent');
+  assert.equal(c.already_emailed_at, '2026-10-01 10:00:00');
+  assert.ok(!item(ov, 'Dup dupA').draft_issues.includes('already_emailed'));
+
+  const r = await t.call('POST', '/outreach/send', { email_ids: ['e-dupA', 'e-dupB', 'e-dupC'] });
+  assert.equal(r.body.scheduled, 1, 'twice@ goes once');
+  assert.deepEqual(r.body.skipped.map(s => s.reason).sort(), ['already_emailed', 'already_queued']);
+  const st = Object.fromEntries((await db.query("SELECT id, status FROM emails WHERE id LIKE 'e-dup%'")).rows.map(x => [x.id, x.status]));
+  assert.equal(st['e-dupC'], 'draft');
+  assert.equal([st['e-dupA'], st['e-dupB']].filter(s => s === 'scheduled').length, 1);
+  // Asked again later: the one still a draft is now a duplicate of the queued one.
+  const again = await t.call('POST', '/outreach/send', { email_ids: ['e-dupA', 'e-dupB'] });
+  assert.equal(again.body.scheduled, 0);
+});

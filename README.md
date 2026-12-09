@@ -91,7 +91,7 @@ flowchart LR
 
 ## 发信目前暂停
 
-下面四个问题修好之前不恢复发信：重复发送、重试是否绕过日上限、退订、首封邮件质量。详见 [docs/agent-redesign.md](docs/agent-redesign.md)。
+恢复发信前要修好四个问题：重复发送（已修好：同一个邮箱只发一封）、重试是否绕过日上限、退订、首封邮件质量。详见 [docs/agent-redesign.md](docs/agent-redesign.md)。
 
 ## 关键取舍
 

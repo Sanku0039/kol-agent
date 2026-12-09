@@ -408,12 +408,16 @@ function agentSteps(deps, settings, runId) {
       // Only channels with an AI score: a tier from the rule score alone runs
       // high (and P1 carries the higher fee), so unscored ones wait.
       const scored = (r) => r.llm_status === 'done' && r.llm_score != null;
-      const rows = withEmail.filter(r => !r.email_id && marketOf(r.country) && scored(r));
+      // An address already emailed is never emailed again: no draft for it either.
+      const sentTo = await out.sentAddresses(db);
+      const emailedBefore = (r) => sentTo.has(String(out.outreachEmailOf(r).email || '').trim().toLowerCase());
+      const rows = withEmail.filter(r => !r.email_id && marketOf(r.country) && scored(r) && !emailedBefore(r));
       // Channels with an email that get no draft, and why.
       const notDrafted = {
         unknown_country: withEmail.filter(r => !r.email_id && !marketOf(r.country)).length,
         already_has_email: withEmail.filter(r => r.email_id).length,
         not_scored: withEmail.filter(r => !r.email_id && marketOf(r.country) && !scored(r)).length,
+        already_emailed: withEmail.filter(r => !r.email_id && marketOf(r.country) && scored(r) && emailedBefore(r)).length,
       };
       if (!rows.length) return { count: 0, detail: { drafted: 0, reason: 'no_email', with_email: withEmail.length, not_drafted: notDrafted }, stop: true };
       const d = await out.draftOutreach(deps, rows);

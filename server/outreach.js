@@ -112,11 +112,29 @@ async function outreachToday(db, now = new Date()) {
   return Object.values(by).reduce((a, g) => ({ sent: a.sent + g.sent, queued: a.queued + g.queued }), { sent: 0, queued: 0 });
 }
 
+const addr = (s) => String(s || '').trim().toLowerCase();
+
+/**
+ * Addresses that already have an email sent successfully (sent or replied):
+ * lower-cased address → the first sent_at. Such an address is never emailed
+ * again, whichever channel the new draft belongs to.
+ */
+async function sentAddresses(db) {
+  const rows = (await db.query(
+    `SELECT lower(trim(to_email)) AS addr, MIN(sent_at) AS sent_at FROM emails
+     WHERE to_email IS NOT NULL AND (sent_at IS NOT NULL OR status IN ('sent', 'replied'))
+     GROUP BY lower(trim(to_email))`
+  )).rows;
+  return new Map(rows.map(r => [r.addr, r.sent_at]));
+}
+
 /**
  * Put draft emails on the schedule, highest priority first, each under its
  * country's Gmail and that Gmail's daily cap. Flagged drafts, paused markets
- * and countries without a Gmail stay drafts.
- * @returns {Array<{email_id, at, sender}>}
+ * and countries without a Gmail stay drafts. One email per address: a draft
+ * to an address already sent to, or already on the schedule (or picked
+ * earlier in this batch), is skipped and stays a draft.
+ * @returns {Array<{email_id, at, sender}>} with .skipped: [{ email_id, reason }]
  */
 async function scheduleOutreach(deps, emailIds, { limit, now = new Date() } = {}) {
   const { db } = deps;
@@ -135,9 +153,20 @@ async function scheduleOutreach(deps, emailIds, { limit, now = new Date() } = {}
     }).length;
   };
 
-  const rows = (await listCandidates(db, `email_id IN (${inList(emailIds)}) AND email_status = 'draft'`, emailIds))
+  const drafts = (await listCandidates(db, `email_id IN (${inList(emailIds)}) AND email_status = 'draft'`, emailIds))
     .filter(r => !(r.draft_issues || []).length);
-  const { picked } = o.pickBatch(priority.rankCandidates(rows), { markets: settings.send_markets });
+  const sent = await sentAddresses(db);
+  const taken = new Set((await db.query("SELECT to_email FROM emails WHERE status IN ('scheduled', 'sending')")).rows.map(r => addr(r.to_email)));
+  const skipped = [];
+  const rows = [];
+  for (const r of priority.rankCandidates(drafts)) {
+    const a = addr(r.to_email);
+    if (a && sent.has(a)) { skipped.push({ email_id: r.email_id, reason: 'already_emailed' }); continue; }
+    if (a && taken.has(a)) { skipped.push({ email_id: r.email_id, reason: 'already_queued' }); continue; }
+    if (a) taken.add(a);
+    rows.push(r);
+  }
+  const { picked } = o.pickBatch(rows, { markets: settings.send_markets });
   const senderOf = (r) => {
     const ms = senders.markets[o.marketOf(r.country)];
     return ms && ms.configured ? ms.key : null;
@@ -156,7 +185,9 @@ async function scheduleOutreach(deps, emailIds, { limit, now = new Date() } = {}
       if (res.changes) scheduled.push({ email_id: group[i].email_id, at: times[i], sender: key });
     }
   }
-  return scheduled.sort((a, b) => String(a.at).localeCompare(String(b.at)));
+  const result = scheduled.sort((a, b) => String(a.at).localeCompare(String(b.at)));
+  result.skipped = skipped;
+  return result;
 }
 
 async function setDraftState(db, channelId, fields) {
@@ -235,5 +266,5 @@ async function draftOutreach(deps, rows) {
 
 module.exports = {
   cleanOutreachSettings, getOutreachSettings, saveOutreachSettings, saveContacts, outreachEmailOf, marketSenders,
-  sendsTodayBySender, outreachToday, scheduleOutreach, draftOutreach, markDrafting, setDraftState, todayUtc,
+  sendsTodayBySender, outreachToday, scheduleOutreach, sentAddresses, draftOutreach, markDrafting, setDraftState, todayUtc,
 };

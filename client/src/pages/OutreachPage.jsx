@@ -266,7 +266,7 @@ function DraftCard({ item, t, onSaved }) {
         <a href={item.channel_url} target="_blank" rel="noopener noreferrer" style={{ color: 'var(--accent)', fontWeight: 600 }}>{item.channel_name}</a>
         <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>→ {item.email}{item.email_source === 'manual' ? ` (${t('outreach.manual_tag')})` : ''}</span>
         {item.draft_issues.map(i => (
-          <span key={i} className="badge badge-red">{t(`outreach.issue_${i}`)}</span>
+          <span key={i} className="badge badge-red">{t(`outreach.issue_${i}`, { date: fmtTime(item.already_emailed_at) })}</span>
         ))}
         {waHref && (
           <a href={waHref} target="_blank" rel="noopener noreferrer" style={{ marginLeft: 'auto', fontSize: 12, color: 'var(--text-secondary)' }}>
@@ -481,6 +481,7 @@ export default function OutreachPage() {
     try {
       const r = await api.sendOutreach(batch.map(i => i.contact.id), enableAuto);
       toast.success(t('outreach.scheduled_toast', { count: r.scheduled, first: fmtTime(r.first_at), last: fmtTime(r.last_at) }));
+      if (r.skipped_duplicates) toast.info(t('outreach.skipped_duplicates', { count: r.skipped_duplicates }));
       await load();
     } catch (e) {
       toast.error(e.code === 'NO_SENDER' ? t('outreach.no_sender_title') : e.message);
