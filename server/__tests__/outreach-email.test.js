@@ -114,13 +114,13 @@ test('India gets its own payout line; Pakistan wallets are never promised to Ind
   const india = { ...CREATOR, country: 'IN' };
   // Default: India payout left blank -> the prompt forbids naming any wallet.
   const blank = o.buildMessages(india, {}).system;
-  assert.match(blank, /creator in India/);
+  assert.match(blank, /creator is in India/);
   assert.match(blank, /Do not name any payout method/);
   assert.doesNotMatch(blank, /withdraw their earnings through JazzCash/);
   // Filled in by the operator -> used as written.
   assert.match(o.buildMessages(india, { payout_in: 'users withdraw to UPI' }).system, /users withdraw to UPI\./);
   // Pakistan keeps the JazzCash / Easypaisa line.
-  assert.match(o.buildMessages(CREATOR, {}).system, /creator in Pakistan[\s\S]*JazzCash and Easypaisa/);
+  assert.match(o.buildMessages(CREATOR, {}).system, /creator is in Pakistan[\s\S]*JazzCash and Easypaisa/);
 
   assert.ok(o.lintDraft(GOOD, { country: 'IN' }).includes('wrong_market'));
   assert.ok(!o.lintDraft(GOOD, { country: 'PK' }).includes('wrong_market'));
@@ -163,7 +163,7 @@ test('Bangladesh: bKash / Nagad payout, and wallets are held to their own market
   assert.ok(o.lintDraft({ ...base, body: `${base.body} Around ৳5000.` }, { country: 'BD' }).includes('mentions_price'));
   // The prompt names the country.
   const { system } = o.buildMessages({ country: 'BD', priority: 'P2', channel_name: 'Taka Tips' }, {});
-  assert.match(system, /creator in Bangladesh/);
+  assert.match(system, /creator is in Bangladesh/);
   assert.match(system, /bKash and Nagad/);
 });
 
@@ -223,4 +223,13 @@ test('duplicateSenders: a Gmail may send for one country only', () => {
   assert.deepEqual(o.duplicateSenders({ PK: 'env', IN: 'env', BD: 'mb-1' }), ['env']);
   assert.deepEqual(o.duplicateSenders({ PK: null, IN: null, BD: null }), []);
   assert.deepEqual(o.duplicateSenders(null), []);
+});
+
+test('the fixed instructions come first: creators of any market and tier share one prompt prefix', () => {
+  const a = o.buildMessages(CREATOR, {}).system;
+  const b = o.buildMessages({ ...CREATOR, country: 'BD', priority: 'P3' }, {}).system;
+  const cut = a.indexOf('This creator is in');
+  assert.ok(cut > 1500, 'the shared part is the bulk of the prompt');
+  assert.equal(b.slice(0, cut), a.slice(0, cut));
+  assert.notEqual(a, b);
 });

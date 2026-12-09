@@ -544,7 +544,7 @@ async function runKeywordAgent(deps, { runId, market, budget, getSettings, saveS
     history: { stop: null, leftover: null },
     stop: null,
     summary: null,
-    tokens: { input: 0, output: 0 }, cost: 0, model: null,
+    tokens: { input: 0, output: 0, cache_hit: 0 }, cost: 0, model: null,
   };
   let data = await loadData(db);
   const history = await searchedBefore(db, market, data);
@@ -894,7 +894,9 @@ async function runKeywordAgent(deps, { runId, market, budget, getSettings, saveS
     st.model = res.model;
     st.tokens.input += res.usage?.inputTokens || 0;
     st.tokens.output += res.usage?.outputTokens || 0;
-    if (llm.costUsd) st.cost += llm.costUsd(res.model, res.usage?.inputTokens, res.usage?.outputTokens);
+    st.tokens.cache_hit += res.usage?.cacheHitTokens || 0;
+    if (res.usage?.costUsd != null) st.cost += res.usage.costUsd;
+    else if (llm.costUsd) st.cost += llm.costUsd(res.model, res.usage?.inputTokens, res.usage?.outputTokens);
     messages.push({ role: 'assistant', content: String(res.text || '').slice(0, 2000) });
 
     const action = parseAction(res.text);

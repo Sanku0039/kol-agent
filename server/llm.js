@@ -3,7 +3,7 @@
  * DeepSeek by default).
  *
  *   complete({ system, messages, maxTokens, temperature, cache, purpose })
- *     → { text, model, usage: { inputTokens, outputTokens }, cached }
+ *     → { text, model, usage: { inputTokens, outputTokens, cacheHitTokens, cacheMissTokens, costUsd }, cached }
  *
  * Every call is written to llm_ledger with its tokens and cost, so the
  * Analytics page can show what the agent spent, and a call is refused once
@@ -15,13 +15,19 @@ const crypto = require('crypto');
 const { nowIso } = require('./util');
 
 // USD per million tokens, used when LLM_PRICE_INPUT / LLM_PRICE_OUTPUT are
-// not set. Those two give your model's price in US cents per million tokens
+// not set. Those give your model's price in US cents per million tokens
 // (30 / 120 = $0.30 / $1.20) and win when set: DeepSeek, for one, also
 // answers as "deepseek-flash", which no table would know. Unlisted and
 // unpriced = $0.
+//
+// Input tokens are billed in two parts, as DeepSeek reports them
+// (usage.prompt_cache_hit_tokens / prompt_cache_miss_tokens): a prefix it
+// already had cached costs `hit`, the rest `in`. LLM_PRICE_INPUT_CACHE_HIT
+// sets the hit price; unset, a hit is billed like a miss (never under-count).
 const PRICES = {
-  'deepseek-chat': { in: 0.27, out: 1.10 },
-  'deepseek-reasoner': { in: 0.55, out: 2.19 },
+  'deepseek-flash': { in: 0.30, hit: 0.006, out: 1.20 },
+  'deepseek-chat': { in: 0.27, hit: 0.07, out: 1.10 },
+  'deepseek-reasoner': { in: 0.55, hit: 0.14, out: 2.19 },
   'gpt-4o-mini': { in: 0.15, out: 0.60 },
   'gpt-4o': { in: 2.50, out: 10.00 },
   'gpt-4.1-mini': { in: 0.40, out: 1.60 },
@@ -30,14 +36,22 @@ const PRICES = {
 function priceOf(model, env = process.env) {
   const input = parseFloat(env.LLM_PRICE_INPUT);
   const output = parseFloat(env.LLM_PRICE_OUTPUT);
-  if (Number.isFinite(input) && Number.isFinite(output)) return { in: input / 100, out: output / 100 };
-  return PRICES[String(model || '').toLowerCase()] || { in: 0, out: 0 };
+  if (Number.isFinite(input) && Number.isFinite(output)) {
+    const hit = parseFloat(env.LLM_PRICE_INPUT_CACHE_HIT);
+    return { in: input / 100, hit: Number.isFinite(hit) && hit >= 0 ? hit / 100 : input / 100, out: output / 100 };
+  }
+  const p = PRICES[String(model || '').toLowerCase()] || { in: 0, out: 0 };
+  return { in: p.in, hit: p.hit ?? p.in, out: p.out };
 }
 
-/** Cost in USD, unrounded: one review is a small fraction of a cent. */
-function costUsd(model, inputTokens, outputTokens, env = process.env) {
+/**
+ * Cost in USD, unrounded: one review is a small fraction of a cent.
+ * `cacheHitTokens` of the input tokens are billed at the cache-hit price.
+ */
+function costUsd(model, inputTokens, outputTokens, env = process.env, cacheHitTokens = 0) {
   const p = priceOf(model, env);
-  return ((inputTokens || 0) * p.in + (outputTokens || 0) * p.out) / 1e6;
+  const hit = Math.min(Math.max(cacheHitTokens || 0, 0), inputTokens || 0);
+  return (((inputTokens || 0) - hit) * p.in + hit * p.hit + (outputTokens || 0) * p.out) / 1e6;
 }
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
@@ -84,8 +98,10 @@ function createLlm({ config, db, fetchImpl = fetch, retryDelayMs = 1500, now = (
   async function ledger(row) {
     if (!db) return;
     await db.exec(
-      'INSERT INTO llm_ledger (at, purpose, model, input_tokens, output_tokens, cost_usd, cached) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      [nowIso(), row.purpose || null, row.model, row.inputTokens, row.outputTokens, row.cost, row.cached ? 1 : 0]
+      `INSERT INTO llm_ledger (at, purpose, model, input_tokens, output_tokens, cost_usd, cached, cache_hit_tokens, cache_miss_tokens)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [nowIso(), row.purpose || null, row.model, row.inputTokens, row.outputTokens, row.cost, row.cached ? 1 : 0,
+        row.cacheHitTokens ?? null, row.cacheMissTokens ?? null]
     );
   }
 
@@ -107,7 +123,7 @@ function createLlm({ config, db, fetchImpl = fetch, retryDelayMs = 1500, now = (
       const hit = await db.queryOne('SELECT text, model, input_tokens, output_tokens FROM llm_cache WHERE key = ?', [key]);
       if (hit) {
         await ledger({ purpose, model: hit.model, inputTokens: 0, outputTokens: 0, cost: 0, cached: true });
-        return { text: hit.text, model: hit.model, usage: { inputTokens: 0, outputTokens: 0 }, cached: true };
+        return { text: hit.text, model: hit.model, usage: { inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0, costUsd: 0 }, cached: true };
       }
     }
 
@@ -140,15 +156,24 @@ function createLlm({ config, db, fetchImpl = fetch, retryDelayMs = 1500, now = (
       let data;
       try { data = JSON.parse(text); } catch { throw new Error('LLM returned non-JSON'); }
       const out = String(data.choices?.[0]?.message?.content || '');
+      const inputTokens = data.usage?.prompt_tokens || 0;
+      // DeepSeek: how much of the prompt came from its prefix cache. Other
+      // endpoints don't say: all of it counts as a miss.
+      const reportedHit = Number(data.usage?.prompt_cache_hit_tokens);
+      const cacheHitTokens = Number.isFinite(reportedHit) ? Math.min(Math.max(reportedHit, 0), inputTokens) : 0;
+      const reportedMiss = Number(data.usage?.prompt_cache_miss_tokens);
       const usage = {
-        inputTokens: data.usage?.prompt_tokens || 0,
+        inputTokens,
         outputTokens: data.usage?.completion_tokens || 0,
+        cacheHitTokens,
+        cacheMissTokens: Number.isFinite(reportedMiss) ? reportedMiss : inputTokens - cacheHitTokens,
       };
       const usedModel = data.model || model;
       // An endpoint may answer under another name (DeepSeek: "deepseek-flash"):
       // unpriced, it is booked at the price of the model asked for.
       const p = priceOf(usedModel);
-      const cost = costUsd(p.in || p.out ? usedModel : model, usage.inputTokens, usage.outputTokens);
+      const cost = costUsd(p.in || p.out ? usedModel : model, usage.inputTokens, usage.outputTokens, process.env, usage.cacheHitTokens);
+      usage.costUsd = cost;
       await ledger({ purpose, model: usedModel, ...usage, cost, cached: false });
       if (cache && db && out) {
         await db.exec(
@@ -173,7 +198,8 @@ function createLlm({ config, db, fetchImpl = fetch, retryDelayMs = 1500, now = (
     return rows;
   }
 
-  return { isConfigured, complete, costUsd, dailySpend, monthSpend, monthlyCap, model: defaultModel };
+  const cost = (m, inputTokens, outputTokens, cacheHitTokens = 0) => costUsd(m, inputTokens, outputTokens, process.env, cacheHitTokens);
+  return { isConfigured, complete, costUsd: cost, dailySpend, monthSpend, monthlyCap, model: defaultModel };
 }
 
 /**

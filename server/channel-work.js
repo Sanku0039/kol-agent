@@ -110,7 +110,7 @@ async function reviewChannels(deps, rows, { evidence = null } = {}) {
     : []);
   await markScoring(db, ids);
   const ev = evidence || (await (deps.enrich ? deps.enrich(rows) : enrichChannels(deps, rows))).evidence;
-  const out = { reviewed: 0, errors: 0, input_tokens: 0, output_tokens: 0, model: null, arms: {}, unavailable: null, not_scored: [] };
+  const out = { reviewed: 0, errors: 0, input_tokens: 0, output_tokens: 0, cache_hit_tokens: 0, cost_usd: 0, model: null, arms: {}, unavailable: null, not_scored: [] };
   const state = await scoring.getState(db);
   await llmFitReview.mapLimit(rows, CONCURRENCY, async (row) => {
     // No balance or over the monthly cap: every call after the first would fail the same way.
@@ -124,6 +124,8 @@ async function reviewChannels(deps, rows, { evidence = null } = {}) {
       out.reviewed++;
       out.input_tokens += r.input_tokens || 0;
       out.output_tokens += r.output_tokens || 0;
+      out.cache_hit_tokens += r.cache_hit_tokens || 0;
+      out.cost_usd += r.cost_usd ?? (llm.costUsd ? llm.costUsd(r.model, r.input_tokens, r.output_tokens) : 0);
       out.model = r.model || out.model;
     } catch (e) {
       if (isUnavailable(e)) {

@@ -189,7 +189,7 @@ async function draftOutreach(deps, rows) {
   const { db, llm } = deps;
   const settings = await getOutreachSettings(db);
   const ready = [];
-  const usage = { drafted: 0, flagged: 0, errors: 0, input_tokens: 0, output_tokens: 0, model: null };
+  const usage = { drafted: 0, flagged: 0, errors: 0, input_tokens: 0, output_tokens: 0, cache_hit_tokens: 0, cost_usd: 0, model: null };
   await markDrafting(db, rows.map(r => r.id));
   await mapLimit(rows, DRAFT_CONCURRENCY, async (row) => {
     try {
@@ -199,6 +199,8 @@ async function draftOutreach(deps, rows) {
       const r = await o.writeOutreach({ ...row, ...pr }, settings.brief, { complete: completeFor(llm, 'draft') });
       usage.input_tokens += r.input_tokens || 0;
       usage.output_tokens += r.output_tokens || 0;
+      usage.cache_hit_tokens += r.cache_hit_tokens || 0;
+      usage.cost_usd += r.cost_usd ?? (llm?.costUsd ? llm.costUsd(r.model, r.input_tokens, r.output_tokens) : 0);
       usage.model = r.model || usage.model;
 
       const existing = await db.queryOne('SELECT id, status FROM emails WHERE channel_id = ?', [row.id]);

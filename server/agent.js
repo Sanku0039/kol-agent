@@ -391,11 +391,18 @@ function agentSteps(deps, settings, runId) {
       const tiers = priority.summarizePriorities(priority.rankCandidates(after));
       return {
         count: r.reviewed,
-        detail: { ...tiers, errors: r.errors, cost_usd: r.model ? llm.costUsd(r.model, r.input_tokens, r.output_tokens) : 0 },
+        detail: {
+          ...tiers, errors: r.errors, cost_usd: r.cost_usd ?? (r.model ? llm.costUsd(r.model, r.input_tokens, r.output_tokens) : 0),
+          input_tokens: r.input_tokens || 0, cache_hit_tokens: r.cache_hit_tokens || 0,
+        },
       };
     },
 
     async draft(ctx) {
+      // Sending paused for this market: drafts would only pile up, so no LLM spend on them.
+      if (!(await out.getOutreachSettings(db)).send_markets.includes(settings.market)) {
+        return { count: 0, status: 'skipped', detail: { drafted: 0, reason: 'market_paused' } };
+      }
       // Unknown country = not one of our markets: no email, no LLM spend.
       const withEmail = (await ch.candidatesByIds(db, ctx.channelIds)).filter(r => out.outreachEmailOf(r).email);
       // Only channels with an AI score: a tier from the rule score alone runs
@@ -414,7 +421,8 @@ function agentSteps(deps, settings, runId) {
         count: d.drafted,
         detail: {
           drafted: d.drafted, flagged: d.flagged, errors: d.errors, scheduled: d.scheduled, with_email: withEmail.length, not_drafted: notDrafted,
-          cost_usd: d.model ? llm.costUsd(d.model, d.input_tokens, d.output_tokens) : 0,
+          cost_usd: d.cost_usd ?? (d.model ? llm.costUsd(d.model, d.input_tokens, d.output_tokens) : 0),
+          input_tokens: d.input_tokens || 0, cache_hit_tokens: d.cache_hit_tokens || 0,
         },
       };
     },

@@ -141,6 +141,8 @@ async function reviewCandidate(candidate, { complete, prompt = BUILTIN }) {
     model: res.model || null,
     input_tokens: res.usage?.inputTokens || 0,
     output_tokens: res.usage?.outputTokens || 0,
+    cache_hit_tokens: res.usage?.cacheHitTokens || 0,
+    cost_usd: res.usage?.costUsd ?? null,
     prompt_version: version,
     input,
     raw: res.text,

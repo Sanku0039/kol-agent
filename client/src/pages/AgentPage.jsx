@@ -19,11 +19,14 @@ function fmtTime(v) {
 const usd = (v) => `$${Number(v || 0).toFixed(3)}`;
 
 // One line per step, in plain words, from the numbers the server logged.
+// Share of the prompt tokens DeepSeek served from its prefix cache (billed far lower).
+const cacheHit = (d, t) => (d.input_tokens > 0 ? ` · ${t('agent.cache_hit', { pct: Math.round((100 * (d.cache_hit_tokens || 0)) / d.input_tokens) })}` : '');
+
 function stepText(step, t) {
   const d = step.detail || {};
   if (step.status === 'error') return step.error;
   if (step.key === 'plan' && d.enabled === false) return t('agent.plan_off');
-  if (step.status === 'pending' || step.status === 'skipped' || !step.detail) return null;
+  if (step.status === 'pending' || (step.status === 'skipped' && !step.detail?.reason) || !step.detail) return null;
   switch (step.key) {
     case 'plan':
       return t('agent.plan_text', {
@@ -49,11 +52,12 @@ function stepText(step, t) {
       return t('agent.contacts_text', { checked: d.checked, email: d.with_email, other: d.other_only, none: d.none });
     case 'score':
       if (d.llm_unavailable) return t('agent.score_unavailable', { reason: t(`agent.llm_${d.llm_unavailable.code === 'LLM_BUDGET_EXHAUSTED' ? 'cap' : 'balance'}`), requeued: d.requeued ?? 0 });
-      return t('agent.score_text', { p1: d.P1 || 0, p2: d.P2 || 0, p3: d.P3 || 0, cost: usd(d.cost_usd) });
+      return t('agent.score_text', { p1: d.P1 || 0, p2: d.P2 || 0, p3: d.P3 || 0, cost: usd(d.cost_usd) }) + cacheHit(d, t);
     case 'draft':
+      if (d.reason === 'market_paused') return t('agent.draft_market_paused');
       return d.reason === 'no_email'
         ? t('agent.draft_no_email')
-        : t('agent.draft_text', { drafted: d.drafted, flagged: d.flagged, cost: usd(d.cost_usd) });
+        : t('agent.draft_text', { drafted: d.drafted, flagged: d.flagged, cost: usd(d.cost_usd) }) + cacheHit(d, t);
     case 'send':
       return t('agent.send_text', { queued: d.queued, waiting: d.waiting })
         + (d.reason ? ` ${t(`agent.reason_${d.reason}`)}` : '');

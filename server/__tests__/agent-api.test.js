@@ -132,3 +132,19 @@ test('schedule: each market once a day after the hour, in order, never twice', a
   assert.ok(ov.body.runs.some(x => x.trigger === 'scheduled'));
   assert.equal(ov.body.today.senders[0].key, 'env');
 });
+
+test('sending paused for the market: the draft step is skipped and writes nothing (no model spend)', async () => {
+  await t.call('PUT', '/outreach/settings', { send_markets: ['IN'] });
+  try {
+    const db = t.deps.db;
+    const before = (await db.queryOne("SELECT COUNT(*) AS n FROM llm_ledger WHERE purpose = 'draft'")).n;
+    const ids = (await db.query("SELECT id FROM channels WHERE country = 'PK' LIMIT 3")).rows.map(r => r.id);
+    assert.ok(ids.length);
+    const steps = agent.agentSteps(t.deps, { ...(await agent.getAgentSettings(db)), market: 'PK' }, 'test-run');
+    const r = await steps.draft({ channelIds: ids });
+    assert.deepEqual([r.status, r.count, r.detail.reason], ['skipped', 0, 'market_paused']);
+    assert.equal((await db.queryOne("SELECT COUNT(*) AS n FROM llm_ledger WHERE purpose = 'draft'")).n, before);
+  } finally {
+    await t.call('PUT', '/outreach/settings', { send_markets: ['PK', 'IN', 'BD'] });
+  }
+});

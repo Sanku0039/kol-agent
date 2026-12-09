@@ -73,7 +73,7 @@ function oldDb() {
 test('migrate: channels deduped, emails / runs / deals / quota / settings carried over', async () => {
   const db = openDb(':memory:', { migrate: false });
   const report = migrate(oldDb(), db, () => {});
-  assert.deepEqual(report.schema, ['2 roi-feedback lineage and ledgers', '3 channel queue and quota key', '4 search page cursors', '5 scoring proposals']);
+  assert.deepEqual(report.schema, ['2 roi-feedback lineage and ledgers', '3 channel queue and quota key', '4 search page cursors', '5 scoring proposals', '6 llm prefix-cache tokens']);
   assert.equal(report.duplicate_results_merged, 1);
   assert.equal(report.channels, 2);
   assert.equal(report.channels_pasted, 1);
