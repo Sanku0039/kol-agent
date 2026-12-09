@@ -14,8 +14,8 @@
  * reply rates fell after it and the cause is not found), and verified emails
  * only. Nothing is left out on a guess about which periods are complete.
  *
- * The mailbox of an email is its market's Gmail (PK / IN / BD): each country
- * sends from its own.
+ * Coverage is kept per market (PK / IN / BD): a sync records which markets'
+ * emails its mailbox answers for. One Gmail may answer for all three.
  */
 const { getSetting } = require('./settings');
 

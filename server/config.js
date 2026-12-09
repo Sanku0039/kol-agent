@@ -40,7 +40,13 @@ function loadConfig(overrides = {}, env = process.env) {
     },
     // Reading replies over IMAP: off unless REPLY_SYNC_ENABLED=true.
     replySync: { enabled: str('REPLY_SYNC_ENABLED') === 'true' },
-    // Each country's Gmail, for reading replies only (sending is unchanged).
+    // One Gmail that reads replies for every market (REPLY_GMAIL_USER / _PASS);
+    // sending is unchanged.
+    replyInbox: (() => {
+      const c = { user: str('REPLY_GMAIL_USER'), pass: str('REPLY_GMAIL_PASS').replace(/\s+/g, '') };
+      return c.user && c.pass ? c : null;
+    })(),
+    // Optional: a country's own Gmail, for reading replies only.
     replyInboxes: Object.fromEntries(['PK', 'IN', 'BD']
       .map(m => [m, { user: str(`REPLY_GMAIL_${m}_USER`), pass: str(`REPLY_GMAIL_${m}_PASS`).replace(/\s+/g, '') }])
       .filter(([, c]) => c.user && c.pass)),

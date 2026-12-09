@@ -106,6 +106,42 @@ test('reply sync: off unless REPLY_SYNC_ENABLED=true; country inboxes come from 
   assert.equal(ticks, 0);
 });
 
+test('reply sync: one Gmail reads every market, matched by the creator address, one reply per Message-ID', async () => {
+  const cfg = loadConfig({}, { REPLY_SYNC_ENABLED: 'true', REPLY_GMAIL_USER: 'one@gmail.com', REPLY_GMAIL_PASS: 'abcd efgh ijkl mnop' });
+  assert.deepEqual(cfg.replyInbox, { user: 'one@gmail.com', pass: 'abcdefghijklmnop' });
+  assert.deepEqual(cfg.replyInboxes, {});
+  const db = openDb(':memory:');
+  const at = '2026-09-01T00:00:00Z';
+  let i = 0;
+  for (const [country, to] of [['PK', 'pk@example.com'], ['IN', 'in@example.com'], ['BD', 'bd@example.com']]) {
+    i++;
+    await db.exec('INSERT INTO channels (id, url, name, country, created_at) VALUES (?, ?, ?, ?, ?)', [`ch${i}`, `u${i}`, `C${i}`, country, at]);
+    await db.exec("INSERT INTO emails (id, channel_id, to_email, status, sender_key, sent_at, created_at) VALUES (?, ?, ?, 'sent', 'env', '2026-09-02 10:00:00', ?)", [`e${i}`, `ch${i}`, to, at]);
+  }
+  // SMTP_USER is the same Gmail: read once, answering for every market.
+  const config = { ...cfg, smtp: { host: 'smtp.gmail.com', user: 'One@gmail.com', pass: 'x' } };
+  const opened = [];
+  const reply = (id, from) => ({ messageId: id, from, subject: 'Re', date: '2026-09-05T00:00:00Z', text: 'ok' });
+  const openInbox = async ({ user }) => {
+    opened.push(user);
+    return {
+      fetchSince: async () => [reply('m1', 'pk@example.com'), reply('m2', 'BD@example.com'), reply('m2', 'bd@example.com'), reply('m3', 'stranger@example.com')],
+      close: async () => {},
+    };
+  };
+  const base = { db, config, secrets: { decrypt: () => ({}) }, llm: null, openInbox, log: { warn() {}, info() {} } };
+  const accounts = await rs.senderAccounts(base);
+  assert.equal(accounts.length, 1);
+  assert.deepEqual(accounts[0].markets.sort(), ['BD', 'IN', 'PK']);
+  const r = await rs.syncReplies({ ...base, now: new Date('2026-12-01T00:00:00Z') });
+  assert.deepEqual([opened.length, r.replies], [1, 2]);
+  const st = (await db.query("SELECT id, status FROM emails ORDER BY id")).rows.map(x => x.status);
+  assert.deepEqual(st, ['replied', 'sent', 'replied']);
+  assert.equal((await rs.syncReplies({ ...base, now: new Date('2026-12-02T00:00:00Z') })).replies, 0, 'already stored');
+  const m = await rv.loadVerification(db);
+  assert.deepEqual([m.live.PK.length, m.live.IN.length, m.live.BD.length], [1, 1, 1]);
+});
+
 test('reply sync: no look-back cap, country inboxes read every email of their country, first and last pass recorded, stale after 24 hours', async () => {
   const db = openDb(':memory:');
   const at = '2026-09-01T00:00:00Z';

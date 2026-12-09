@@ -28,6 +28,7 @@ const { newId } = require('./util');
 const { getSetting, setSetting } = require('./settings');
 
 const STALE_HOURS = 24;
+const MARKETS = ['PK', 'IN', 'BD'];
 const BOUNCE_FROM = /mailer-daemon@|postmaster@/i;
 const BOUNCE_SUBJECT = /delivery status notification|undeliverable|delivery has failed|mail delivery failed|returned mail/i;
 
@@ -169,7 +170,10 @@ async function openGmailInbox({ user, pass, host = 'imap.gmail.com', port = 993 
  * The inboxes to read, each with the emails it answers for:
  *   'env'        the .env Gmail (SMTP_USER): emails sent with sender key 'env';
  *   <mailbox id> a saved Gmail: the emails it sent;
- *   'inbox-PK' … a country's Gmail given for reply reading only
+ *   'inbox'      one Gmail given for reply reading only (REPLY_GMAIL_USER /
+ *                _PASS): every email to a creator of any market, matched by
+ *                the creator's address; the markets may share one mailbox;
+ *   'inbox-PK' … optional: a country's Gmail given for reply reading only
  *                (REPLY_GMAIL_<PK|IN|BD>_USER / _PASS in .env): every email
  *                to a creator of that country, whatever its sender key (each
  *                country sends from its own Gmail; history migrated without
@@ -198,6 +202,8 @@ async function senderAccounts({ db, config, secrets }) {
     if (!creds.user || !creds.pass) continue;
     add({ key: r.id, user: creds.user, pass: creds.pass, senderKeys: [r.id], markets: marketsOf(r.id), marketWide: [] });
   }
+  const ri = config.replyInbox;
+  if (ri?.user && ri?.pass) add({ key: 'inbox', user: ri.user, pass: ri.pass, senderKeys: [], markets: [...MARKETS], marketWide: [...MARKETS] });
   for (const [m, c] of Object.entries(config.replyInboxes || {})) {
     if (c?.user && c?.pass) add({ key: `inbox-${m}`, user: c.user, pass: c.pass, senderKeys: [], markets: [m], marketWide: [m] });
   }

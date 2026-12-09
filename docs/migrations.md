@@ -138,6 +138,14 @@ node scripts/migrate-db.js --db data/kol-agent.db
 - 曾经加过的设置项 `reply_completeness`（按突变点推断的完整时间段）已经撤回，正式库里的这一项已删除（删除前做了备份）。
 - **行为变化**：回复同步默认关闭（`REPLY_SYNC_ENABLED=true` 才开）；读"所有邮件"（SPECIAL-USE `All`），不再只读收件箱；不再有 30 天回溯上限。`.env` 新增 `REPLY_GMAIL_<PK|IN|BD>_USER` / `_PASS`，只用来读回复。
 
+## 第 5 版之后：一个 Gmail 读所有市场的回复（表结构不变）
+
+`user_version` 仍是 5，不需要运行迁移脚本，旧数据一行都不改。
+
+- `.env` 新增 `REPLY_GMAIL_USER` / `REPLY_GMAIL_PASS`：一个 Gmail 读三个市场的回复，按博主地址匹配。`settings.reply_sync` 里它的键是 `inbox`，`markets` 是三个市场。
+- 已经填在 `REPLY_GMAIL_PK_USER` / `_PASS` 里、其实三个市场共用的邮箱，改名为 `REPLY_GMAIL_USER` / `_PASS` 即可。按国家分开的键仍然可用，只负责该国。
+- 回滚到之前的代码：`REPLY_GMAIL_USER` 不会被读取，要把它改回某个国家的键。
+
 ## 第 5 版之后：提案状态"暂缓"（表结构不变）
 
 `scoring_proposals.status` 多了一个值 `deferred`（暂缓）。这一列没有约束，不需要迁移。回滚到之前的代码：它不认识这个状态，页面上显示原始值，这个提案在旧代码里不能再做任何操作，要先用新代码恢复或拒绝。

@@ -117,7 +117,7 @@ npm start                     # http://localhost:8080
 npm test && npm run test:client
 ```
 
-回复同步默认关闭：在 `.env` 里填好各国 Gmail 的应用专用密码（`REPLY_GMAIL_<PK|IN|BD>_USER` / `_PASS`），再设 `REPLY_SYNC_ENABLED=true`。
+回复同步默认关闭：在 `.env` 里填好发件 Gmail 的应用专用密码（`REPLY_GMAIL_USER` / `_PASS`，三个市场可以共用一个），再设 `REPLY_SYNC_ENABLED=true`。
 
 ### 结构
 

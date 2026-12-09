@@ -104,7 +104,8 @@ KOL Agent 运行到"AI 打分"这一步时，如果模型不可用（HTTP 402 �
 ## 新的回复同步
 
 - 默认关闭，`.env` 里设 `REPLY_SYNC_ENABLED=true` 才开。
-- 每个国家的 Gmail 可以只为读回复而配置：`REPLY_GMAIL_<PK|IN|BD>_USER` / `_PASS`（应用专用密码）。它负责该国所有博主的邮件，不管发件标记是什么。和 `SMTP_USER` 是同一个 Gmail 时只读一次。发信不受影响。
+- 读回复的 Gmail 配在 `REPLY_GMAIL_USER` / `_PASS`（应用专用密码），三个市场可以共用这一个：它读所有市场发出的邮件，按博主的地址匹配，同一个 Message-ID 只算一次。这个地址必须就是发件地址，博主的回复才会回到这里。和 `SMTP_USER` 是同一个 Gmail 时只读一次。发信不受影响。
+- 某个国家如果用自己的 Gmail 发信，可以另配 `REPLY_GMAIL_<PK|IN|BD>_USER` / `_PASS`，它只负责该国的邮件。
 - 读所有邮件：按 IMAP SPECIAL-USE 找到标记为 `All` 的邮箱（Gmail 的"所有邮件"），被归档的回复也能读到。找不到这个邮箱就报错，不会悄悄退回只读收件箱。垃圾箱不读，也不按 In-Reply-To 匹配。
 - 没有回溯天数上限：每次从最早一封发信的前一天开始读，发信后任何时间到的回复都能匹配上。
 - 只读：用 EXAMINE 打开邮箱、用 BODY.PEEK 取正文，不标记已读、不移动、不删除；同一个 Message-ID 只算一次。
