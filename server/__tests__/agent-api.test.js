@@ -148,3 +148,18 @@ test('sending paused for the market: the draft step is skipped and writes nothin
     await t.call('PUT', '/outreach/settings', { send_markets: ['PK', 'IN', 'BD'] });
   }
 });
+
+test('schedule: a manual run that finished today counts as the day\'s run; a failed one does not', async () => {
+  const db = t.deps.db;
+  await t.call('PUT', '/agent/settings', { schedule_enabled: true, schedule_hour_utc: 4 });
+  const day = '2026-12-20';
+  const ins = (id, market, status) => db.exec(
+    "INSERT INTO agent_runs (id, status, trigger_type, market, keywords, max_new, steps, created_at) VALUES (?, ?, 'manual', ?, '[]', 5, '[]', ?)",
+    [id, status, market, `${day}T02:00:00Z`]);
+  await ins('m-pk', 'PK', 'done');
+  await ins('m-in', 'IN', 'llm_unavailable');
+  const run = await agent.scheduleTick(t.deps, new Date(`${day}T05:00:00Z`));
+  assert.ok(run?.id);
+  await run.done;
+  assert.equal((await db.queryOne('SELECT market FROM agent_runs WHERE id = ?', [run.id])).market, 'IN', 'PK ran by hand today: skipped; IN failed: run');
+});

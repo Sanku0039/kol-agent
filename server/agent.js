@@ -518,7 +518,8 @@ async function markInterrupted(db) {
 /**
  * One check of the daily schedule: each market once a day, in order
  * (PK, IN, BD). Runs never overlap, so the markets go one after another
- * across ticks.
+ * across ticks. A manual run of a market that finished today counts as
+ * that day's run: the schedule does not run the market again the same day.
  */
 async function scheduleTick(deps, now = new Date()) {
   const { db } = deps;
@@ -526,7 +527,10 @@ async function scheduleTick(deps, now = new Date()) {
   if (!settings.schedule_enabled) return null;
   const running = !!(await db.queryOne("SELECT id FROM agent_runs WHERE status = 'running'"));
   for (const market of kolAgent.MARKETS) {
-    const last = await db.queryOne("SELECT MAX(created_at) AS at FROM agent_runs WHERE trigger_type = 'scheduled' AND market = ?", [market]);
+    const last = await db.queryOne(
+      `SELECT MAX(created_at) AS at FROM agent_runs
+       WHERE market = ? AND substr(created_at, 1, 10) = ? AND (trigger_type = 'scheduled' OR status = 'done')`,
+      [market, now.toISOString().slice(0, 10)]);
     if (kolAgent.scheduleDue({ settings, lastScheduledAt: last?.at || null, running, now })) return startRun(deps, 'scheduled', market);
   }
   return null;
