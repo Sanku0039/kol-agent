@@ -180,3 +180,24 @@ test('reply sync: no look-back cap, country inboxes read every email of their co
   const m = await rv.loadVerification(db);
   assert.equal(m.live.IN.length, 1);
 });
+
+test('reply sync keeps reply text and analysis already stored (history is not overwritten, not re-read by the model)', async () => {
+  const db = openDb(':memory:');
+  const at = '2026-09-01T00:00:00Z';
+  await db.exec("INSERT INTO channels (id, url, name, country, created_at) VALUES ('h1', 'uh1', 'H1', 'PK', ?)", [at]);
+  await db.exec(`INSERT INTO emails (id, channel_id, to_email, status, sender_key, sent_at, reply_at, reply_text, reply_analysis, created_at)
+    VALUES ('eh1', 'h1', 'old@example.com', 'replied', 'env', '2026-09-02 10:00:00', '2026-09-03 10:00:00', 'old text', '{"intent":"interested"}', ?)`, [at]);
+  let calls = 0;
+  const llm = { isConfigured: () => true, complete: async () => { calls++; return { text: '{}' }; } };
+  const openInbox = async () => ({
+    fetchSince: async () => [{ messageId: 'mh1', from: 'old@example.com', subject: 'Re', date: '2026-09-03T10:00:00Z', text: 'new text' }],
+    close: async () => {},
+  });
+  const config = { replyInbox: { user: 'one@gmail.com', pass: 'x' }, replySync: { enabled: true } };
+  const r = await rs.syncReplies({ db, config, secrets: { decrypt: () => ({}) }, llm, openInbox, now: new Date('2026-12-01T00:00:00Z'), log: { warn() {}, info() {} } });
+  assert.equal(r.replies, 1);
+  const e = await db.queryOne("SELECT reply_text, reply_at, reply_analysis FROM emails WHERE id = 'eh1'");
+  assert.deepEqual([e.reply_text, e.reply_at, e.reply_analysis], ['old text', '2026-09-03 10:00:00', '{"intent":"interested"}']);
+  assert.equal(calls, 0);
+  assert.equal((await db.queryOne("SELECT COUNT(*) AS n FROM replies WHERE message_id = 'mh1'")).n, 1, 'the message itself is stored');
+});

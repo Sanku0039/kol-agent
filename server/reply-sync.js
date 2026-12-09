@@ -285,12 +285,16 @@ async function syncReplies({ db, config, secrets, llm, openInbox = openGmailInbo
            VALUES (?, ?, 'inbound', ?, ?, ?, ?, ?, ?)`,
           [newId(), c.id, r.message.from, acct.user, r.message.subject, body, r.message.messageId, at]
         );
+        // The first reply's text stays: a later message (or one recorded
+        // before this sync, e.g. migrated history) is never overwritten.
         await db.exec(
-          "UPDATE emails SET status = 'replied', reply_text = ?, reply_at = COALESCE(reply_at, ?), updated_at = ? WHERE id = ?",
+          "UPDATE emails SET status = 'replied', reply_text = COALESCE(reply_text, ?), reply_at = COALESCE(reply_at, ?), updated_at = ? WHERE id = ?",
           [body.slice(0, 2000), at, now.toISOString(), c.id]
         );
         result.replies++;
-        if (llm?.isConfigured?.()) {
+        // Read by the model once per email: an analysis already stored is kept (and costs nothing).
+        const analysed = await db.queryOne('SELECT reply_analysis FROM emails WHERE id = ?', [c.id]);
+        if (llm?.isConfigured?.() && !analysed?.reply_analysis) {
           try {
             const { analyzeReply } = require('./reply-analysis');
             const pr = require('./priority').priorityOf(c).priority;
