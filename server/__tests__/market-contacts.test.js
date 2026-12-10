@@ -89,3 +89,22 @@ test('a reviewed draft is not rewritten; taking the review back holds it again',
   await t.call('PUT', '/outreach/emails/e-a/review', { approved: false });
   assert.deepEqual(out.draftBlocks(await out.getOutreachSettings(t.deps.db), { country: 'IN', body: draft(BRIEF), approved_at: null }), ['wrong_contact', 'not_reviewed']);
 });
+
+test('a shared mailbox is labelled, gets no draft and is never scheduled, unless the operator typed it', async () => {
+  const { db } = t.deps;
+  const body = draft(o.briefForMarket(BRIEF, CONTACTS, 'IN'));
+  for (const id of ['g1', 'g2']) await db.exec("INSERT INTO channels (id, url, name, country, created_at) VALUES (?, ?, ?, 'IN', '2026-12-01T00:00:00Z')", [id, `u-${id}`, id]);
+  await out.saveContacts(db, 'g1', { about: 'mail support@brand.test' });
+  // A draft written before the rule existed.
+  await db.exec("INSERT INTO emails (id, channel_id, to_email, subject, body, status, created_at) VALUES ('e-g2', 'g2', 'info@brand.test', 'S', ?, 'draft', '2026-12-01T00:00:00Z')", [body]);
+  await db.exec("INSERT INTO drafts (channel_id, status, issues, approved_at, updated_at) VALUES ('g2', 'done', '[]', '2026-12-02T00:00:00Z', '2026-12-01T00:00:00Z')");
+  const get = async (id) => (await t.call('GET', '/outreach/overview')).body.items.find(i => i.channel_id === id);
+  const g1 = await get('g1');
+  assert.deepEqual([g1.email, g1.generic_email], [null, 'support@brand.test']);
+  assert.equal((await t.call('POST', '/outreach/drafts', { channel_ids: ['g1'] })).body.queued, 0);
+  assert.deepEqual((await get('g2')).draft_issues, ['generic_email']);
+  const r = await t.call('POST', '/outreach/send', { email_ids: ['e-g2'] });
+  assert.deepEqual([r.body.scheduled, r.body.skipped[0].reason], [0, 'generic_email']);
+  await t.call('POST', '/outreach/channels/g2/manual-email', { email: 'info@brand.test' });
+  assert.deepEqual((await get('g2')).draft_issues, []);
+});

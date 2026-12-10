@@ -82,3 +82,13 @@ test('a dash in front of an email is punctuation, not part of the address', () =
   assert.deepEqual(of('for promotion contact:-creator.one@creators.test'), ['creator.one@creators.test']);
   assert.deepEqual(of('mail _a-b@creators.test or c+d@creators.test'), ['_a-b@creators.test', 'c+d@creators.test']);
 });
+
+test('shared mailboxes are kept apart from the creator\'s own address', () => {
+  const { extractContacts, isGenericEmail } = require('../contact-extract');
+  for (const a of ['customercare', 'customer.support', 'support', 'info', 'Help', 'helpdesk', 'noreply', 'no-reply', 'do-not-reply']) assert.equal(isGenericEmail(`${a}@brand.test`), true, a);
+  for (const a of ['info.creator', 'infotech', 'helpful', 'supportrahul', 'contact', 'norep']) assert.equal(isGenericEmail(`${a}@brand.test`), false, a);
+  const only = extractContacts([{ where: 'about', text: 'Contact: customercare@brand.test' }]);
+  assert.deepEqual([only.emails, only.generic_emails.map(e => e.value), only.primary.channel], [[], ['customercare@brand.test'], 'none']);
+  const both = extractContacts([{ where: 'about', text: 'info@brand.test' }, { where: 'video', text: 'me: creator@mail.test' }]);
+  assert.deepEqual([both.emails.map(e => e.value), both.primary.value], [['creator@mail.test'], 'creator@mail.test']);
+});

@@ -34,6 +34,8 @@ function itemOf(r, e) {
     email,
     email_source: source,
     contacts_checked: !!contacts,
+    // Only a shared mailbox (info@, support@…) was found: a person has to look for the creator's own.
+    generic_email: email ? null : contacts?.generic_emails?.[0]?.value || null,
     primary_channel: contacts?.primary?.channel || null,
     whatsapp: contacts?.whatsapp?.find(w => w.how !== 'phone')?.value || null,
     whatsapp_draft: r.whatsapp_draft,
@@ -83,7 +85,7 @@ module.exports = function outreachRoutes(deps) {
     const sentTo = await out.sentAddresses(db);
     const items = priority.rankCandidates(await listCandidates(db)).map(row => {
       const item = itemOf(row, emails.get(row.id));
-      if (item.contact?.status === 'draft') item.draft_issues = [...item.draft_issues, ...out.draftBlocks(settings, { country: row.country, body: item.contact.body, approved_at: item.draft_approved_at })];
+      if (item.contact?.status === 'draft') item.draft_issues = [...item.draft_issues, ...out.draftBlocks(settings, { country: row.country, body: item.contact.body, approved_at: item.draft_approved_at, to_email: item.contact.to_email, manual_email: row.manual_email })];
       const at = item.contact?.status === 'draft' ? sentTo.get(String(item.contact.to_email || '').trim().toLowerCase()) : undefined;
       if (at !== undefined) Object.assign(item, { draft_issues: [...item.draft_issues, 'already_emailed'], already_emailed_at: at });
       return item;

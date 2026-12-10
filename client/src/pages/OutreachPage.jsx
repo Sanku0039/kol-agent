@@ -334,7 +334,9 @@ function ManualRow({ item, t, onSaved }) {
       <td><CountryTag country={item.country} t={t} /></td>
       <td>
         <a href={item.channel_url} target="_blank" rel="noopener noreferrer" style={{ color: 'var(--accent)' }}>{item.channel_name}</a>
-        <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{hint}</div>
+        {item.generic_email
+          ? <div style={{ fontSize: 11 }}><span className="badge badge-orange">{t('outreach.generic_email')}</span> {item.generic_email}</div>
+          : <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{hint}</div>}
       </td>
       <td>
         <a href={`${item.channel_url}/about`} target="_blank" rel="noopener noreferrer" className="btn btn-secondary btn-sm" style={{ whiteSpace: 'nowrap' }}>

@@ -10,7 +10,7 @@
 const o = require('./outreach-email');
 const priority = require('./priority');
 const { mapLimit } = require('./llm-fit-review');
-const { extractContacts } = require('./contact-extract');
+const { extractContacts, isGenericEmail } = require('./contact-extract');
 const { getSetting, patchSetting } = require('./settings');
 const { listCandidates } = require('./channels');
 const { completeFor } = require('./channel-work');
@@ -62,11 +62,14 @@ async function saveContacts(db, channelId, ev) {
   return contacts;
 }
 
-/** The address we would write to: one the operator typed, else the first public one. */
+/**
+ * The address we would write to: one the operator typed, else the first public
+ * one that is the creator's own. A shared mailbox (info@, support@…) is not.
+ */
 function outreachEmailOf(row) {
   if (row.manual_email) return { email: row.manual_email, source: 'manual' };
   const c = typeof row.contacts === 'string' ? parseJson(row.contacts, null) : row.contacts;
-  const e = c?.emails?.[0]?.value;
+  const e = c?.emails?.find(x => !isGenericEmail(x.value))?.value;
   return e ? { email: e, source: 'public' } : { email: null, source: null };
 }
 
@@ -133,8 +136,10 @@ async function sentAddresses(db) {
 }
 
 /** Why this draft may not be sent yet, beyond the checks stored with it. */
-function draftBlocks(settings, { country, body, approved_at }) {
+function draftBlocks(settings, { country, body, approved_at, to_email, manual_email }) {
   return [
+    // An address the operator typed in is their decision.
+    ...(isGenericEmail(to_email) && addr(to_email) !== addr(manual_email) ? ['generic_email'] : []),
     ...(o.wrongContact(body, settings.brief, settings.contacts_by_market, o.marketOf(country)) ? ['wrong_contact'] : []),
     ...(settings.require_review && !approved_at ? ['not_reviewed'] : []),
   ];
@@ -146,7 +151,8 @@ function draftBlocks(settings, { country, body, approved_at }) {
  * and countries without a Gmail stay drafts. One email per address: a draft
  * to an address already sent to, or already on the schedule (or picked
  * earlier in this batch), is skipped and stays a draft. So is one that does
- * not carry its market's own contact, or (require_review) is not reviewed.
+ * not carry its market's own contact, goes to a shared mailbox, or
+ * (require_review) is not reviewed.
  * @returns {Array<{email_id, at, sender}>} with .skipped: [{ email_id, reason }]
  */
 async function scheduleOutreach(deps, emailIds, { limit, now = new Date() } = {}) {
@@ -175,7 +181,7 @@ async function scheduleOutreach(deps, emailIds, { limit, now = new Date() } = {}
   const rows = [];
   for (const r of priority.rankCandidates(drafts)) {
     const a = addr(r.to_email);
-    const blocks = draftBlocks(settings, { country: r.country, body: bodies.get(r.email_id), approved_at: r.draft_approved_at });
+    const blocks = draftBlocks(settings, { country: r.country, body: bodies.get(r.email_id), approved_at: r.draft_approved_at, to_email: r.to_email, manual_email: r.manual_email });
     if (blocks.length) { skipped.push({ email_id: r.email_id, reason: blocks[0] }); continue; }
     if (a && sent.has(a)) { skipped.push({ email_id: r.email_id, reason: 'already_emailed' }); continue; }
     if (a && taken.has(a)) { skipped.push({ email_id: r.email_id, reason: 'already_queued' }); continue; }

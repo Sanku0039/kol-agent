@@ -29,7 +29,13 @@ const TG_RE = /\bt\.me\/(\+?[A-Za-z0-9_]{3,64})/gi;
 const IG_RE = /\binstagram\.com\/([A-Za-z0-9_.]{2,30})/gi;
 
 // Addresses that are never the creator.
-const EMAIL_BLOCK = /^(?:no-?reply|support|help|privacy|abuse|legal)@|@(?:example\.|youtube\.com$|google\.com$)/i;
+const EMAIL_BLOCK = /@(?:example\.|youtube\.com$|google\.com$)/i;
+
+// A company's shared mailbox (customer care, support, info…), not the
+// creator's own: kept apart and never written to. Only the whole name in
+// front of the @ counts: "info.creator@" is somebody's own address.
+const GENERIC_EMAIL = /^(?:customer[._-]?(?:care|support|service|services)|support|info|help|help[._-]?desk|(?:do[._-]?not|no)[._-]?reply|privacy|abuse|legal)(?:\+[^@]*)?@/i;
+const isGenericEmail = (email) => GENERIC_EMAIL.test(String(email || '').trim());
 
 /** Normalise a South Asian mobile to +E.164, or null if it isn't one. */
 function normalizePhone(raw) {
@@ -51,7 +57,8 @@ function pushUnique(list, value, where, extra = {}) {
 /**
  * @param {Array<{where:'about'|'video', text:string}>} sources
  * @returns {{
- *   emails: Array<{value,where}>,
+ *   emails: Array<{value,where}>,          // the creator's own
+ *   generic_emails: Array<{value,where}>,  // shared mailboxes, never written to
  *   whatsapp: Array<{value,where,how:'link'|'labeled'|'phone'}>,
  *   whatsapp_groups: Array<{value,where}>,
  *   telegram: Array<{value,where}>,
@@ -66,7 +73,7 @@ function extractContacts(sources) {
     .filter(s => s && s.text)
     .sort((a, b) => (a.where === 'about' ? 0 : 1) - (b.where === 'about' ? 0 : 1));
 
-  const out = { emails: [], whatsapp: [], whatsapp_groups: [], telegram: [], instagram: [] };
+  const out = { emails: [], generic_emails: [], whatsapp: [], whatsapp_groups: [], telegram: [], instagram: [] };
 
   for (const { where, text } of ordered) {
     const s = String(text);
@@ -79,7 +86,7 @@ function extractContacts(sources) {
     }
     for (const m of s.matchAll(EMAIL_RE)) {
       const e = m[0].toLowerCase().replace(/\.$/, '');
-      if (!EMAIL_BLOCK.test(e)) pushUnique(out.emails, e, where);
+      if (!EMAIL_BLOCK.test(e)) pushUnique(isGenericEmail(e) ? out.generic_emails : out.emails, e, where);
     }
 
     // Phone numbers: drop URLs first so referral codes and IDs inside links
@@ -123,4 +130,4 @@ function waLink(e164, text) {
   return `https://wa.me/${digits}${text ? `?text=${encodeURIComponent(text)}` : ''}`;
 }
 
-module.exports = { extractContacts, normalizePhone, waLink };
+module.exports = { isGenericEmail, extractContacts, normalizePhone, waLink };
