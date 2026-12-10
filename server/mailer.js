@@ -33,14 +33,16 @@ function createMailer({ config, db, secrets, createTransport = nodemailer.create
   const transportFor = (s) => createTransport({ host: s.host, port: s.port, secure: Number(s.port) === 465, auth: { user: s.user, pass: s.pass } });
 
   /** @returns {{ messageId: string, from: string }} */
-  async function send({ senderKey, to, subject, text }) {
+  async function send({ senderKey, to, subject, text, fromName = null }) {
     const s = await resolve(senderKey);
+    // The name shown in From may differ per market; the address never does.
+    const name = fromName || s.fromName;
     if (config.emailDryRun) {
       log.info?.(`[mailer] dry run: ${s.from} → ${to}: ${subject}`);
       return { messageId: `dry-run-${Date.now()}@kol-agent`, from: s.from };
     }
     const info = await transportFor(s).sendMail({
-      from: s.fromName ? { name: s.fromName, address: s.from } : s.from,
+      from: name ? { name, address: s.from } : s.from,
       to,
       subject,
       text,

@@ -41,6 +41,7 @@ function itemOf(r, e) {
     draft_status: r.draft_status,
     draft_error: r.draft_error,
     draft_issues: r.draft_issues || [],
+    draft_approved_at: r.draft_approved_at || null,
     contact: e ? {
       id: e.id,
       status: e.status,
@@ -70,7 +71,7 @@ module.exports = function outreachRoutes(deps) {
     const rows = channelIds ? await candidatesByIds(db, channelIds) : await listCandidates(db);
     return rows.filter(x => out.outreachEmailOf(x).email && o.marketOf(x.country)
       && x.draft_status !== 'pending'
-      && (!x.email_id || (x.email_status === 'draft' && (regenerate || x.draft_status === 'error'))));
+      && (!x.email_id || (x.email_status === 'draft' && ((regenerate && !x.draft_approved_at) || x.draft_status === 'error'))));
   }
 
   r.get('/overview', handle(async () => {
@@ -82,6 +83,7 @@ module.exports = function outreachRoutes(deps) {
     const sentTo = await out.sentAddresses(db);
     const items = priority.rankCandidates(await listCandidates(db)).map(row => {
       const item = itemOf(row, emails.get(row.id));
+      if (item.contact?.status === 'draft') item.draft_issues = [...item.draft_issues, ...out.draftBlocks(settings, { country: row.country, body: item.contact.body, approved_at: item.draft_approved_at })];
       const at = item.contact?.status === 'draft' ? sentTo.get(String(item.contact.to_email || '').trim().toLowerCase()) : undefined;
       if (at !== undefined) Object.assign(item, { draft_issues: [...item.draft_issues, 'already_emailed'], already_emailed_at: at });
       return item;
@@ -119,6 +121,8 @@ module.exports = function outreachRoutes(deps) {
     const before = await out.getOutreachSettings(db);
     const patch = {};
     if (b.brief && typeof b.brief === 'object') patch.brief = o.cleanBrief(b.brief);
+    if (b.contacts_by_market && typeof b.contacts_by_market === 'object') patch.contacts_by_market = o.cleanContacts({ ...before.contacts_by_market, ...b.contacts_by_market });
+    if (typeof b.require_review === 'boolean') patch.require_review = b.require_review;
     if (typeof b.auto_send === 'boolean') patch.auto_send = b.auto_send;
     if (b.daily_cap !== undefined) patch.daily_cap = b.daily_cap;
     if (b.batch_size !== undefined) patch.batch_size = b.batch_size;
@@ -165,7 +169,7 @@ module.exports = function outreachRoutes(deps) {
     return { queued: rows.length };
   }));
 
-  // A person edited the draft: it is no longer held back by the checks.
+  // A person edited the draft: it is no longer held back by the checks, and counts as reviewed.
   r.patch('/emails/:id', handle(async (req) => {
     const subject = String(req.body?.subject || '').trim();
     const body = String(req.body?.body || '').trim();
@@ -175,8 +179,18 @@ module.exports = function outreachRoutes(deps) {
       [subject.slice(0, 200), body.slice(0, 5000), nowIso(), req.params.id]
     );
     if (!res.changes) throw fail('NOT_DRAFT', 'Only drafts can be edited', 409);
-    await db.exec("UPDATE drafts SET issues = '[]' WHERE channel_id = (SELECT channel_id FROM emails WHERE id = ?)", [req.params.id]);
+    await db.exec("UPDATE drafts SET issues = '[]', approved_at = ? WHERE channel_id = (SELECT channel_id FROM emails WHERE id = ?)", [nowIso(), req.params.id]);
     return { ok: true };
+  }));
+
+  // A person read the draft and marks it as fine to send (or takes that back). Sends nothing.
+  r.put('/emails/:id/review', handle(async (req) => {
+    if (typeof req.body?.approved !== 'boolean') throw fail('BAD_REVIEW', 'approved (boolean) required');
+    const e = await db.queryOne("SELECT channel_id FROM emails WHERE id = ? AND status = 'draft'", [req.params.id]);
+    if (!e) throw fail('NOT_DRAFT', 'Only drafts can be reviewed', 409);
+    const at = req.body.approved ? nowIso() : null;
+    await out.setDraftState(db, e.channel_id, { approved_at: at });
+    return { id: req.params.id, approved_at: at };
   }));
 
   // The operator approves a batch (the first one after reading it) and may

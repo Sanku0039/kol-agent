@@ -68,6 +68,79 @@ function contactLines(brief) {
   return lines.join('\n');
 }
 
+const CONTACT_FIELDS = ['sender_name', 'sender_title', 'contact_whatsapp', 'contact_telegram'];
+
+/**
+ * A market's own contact: { sender_name, sender_title, contact_whatsapp,
+ * contact_telegram, from_name }, or null when the market has none and uses
+ * the default one in the brief. It is used as a whole: a field left blank
+ * here is left out of the email, never filled from the default contact.
+ */
+function cleanContacts(raw) {
+  const out = { PK: null, IN: null, BD: null };
+  for (const m of Object.keys(out)) {
+    const c = raw && typeof raw === 'object' ? raw[m] : null;
+    if (!c || typeof c !== 'object') continue;
+    out[m] = Object.fromEntries([...CONTACT_FIELDS, 'from_name'].map(k => [k, typeof c[k] === 'string' ? c[k].replace(/[\r\n]+/g, ' ').trim().slice(0, 100) : '']));
+  }
+  return out;
+}
+
+/** The brief as used for one market: its own contact in place of the default one. */
+function briefForMarket(brief, contacts, market) {
+  const b = cleanBrief(brief);
+  const c = market ? cleanContacts(contacts)[market] : null;
+  return c ? { ...b, ...Object.fromEntries(CONTACT_FIELDS.map(k => [k, c[k]])) } : b;
+}
+
+const SIGN_OFF = 'Best regards,';
+
+/** A draft split into what the model wrote and what code added after it. */
+function splitBody(body) {
+  const s = String(body || '').replace(/\r\n/g, '\n').trim();
+  const at = s.lastIndexOf(`\n${SIGN_OFF}\n`);
+  return at < 0 ? null : { main: s.slice(0, at).trim(), tail: s.slice(at + 1) };
+}
+
+/**
+ * Does this email carry exactly the market's own contact? Only checked for a
+ * market that has one. Any other WhatsApp number or Telegram name, a missing
+ * one, or the default contact's name anywhere means it does not.
+ */
+function wrongContact(body, brief, contacts, market) {
+  const c = market ? cleanContacts(contacts)[market] : null;
+  if (!c) return false;
+  const digits = (v) => String(v || '').replace(/\D/g, '');
+  const tgOf = (v) => String(v || '').replace(/^(https?:\/\/)?(t\.me\/)?@?/i, '').toLowerCase();
+  const s = String(body || '');
+  const was = [...s.matchAll(/wa\.me\/\+?(\d+)/gi)].map(m => m[1]);
+  const tgs = [...s.matchAll(/t\.me\/(\w+)/gi)].map(m => m[1].toLowerCase());
+  const wa = digits(c.contact_whatsapp);
+  const tg = tgOf(c.contact_telegram);
+  if (wa ? !was.length || was.some(x => x !== wa) : was.length) return true;
+  if (tg ? !tgs.length || tgs.some(x => x !== tg) : tgs.length) return true;
+  const other = cleanBrief(brief).sender_name;
+  if (!other || other.toLowerCase() === c.sender_name.toLowerCase()) return false;
+  return new RegExp(`(^|[^\\p{L}])${other.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}($|[^\\p{L}])`, 'iu').test(s);
+}
+
+/**
+ * Put a market's contact into a draft already written, without the model:
+ * the signature block is replaced, and "WhatsApp or Telegram" in the text
+ * names only the chats that are set. The rest is kept letter for letter.
+ * Throws when the draft does not end the way code ends one.
+ */
+function replaceContact(body, brief) {
+  const parts = splitBody(body);
+  if (!parts || !parts.tail.endsWith(OPT_OUT)) throw new Error('the draft does not end with our signature and opt-out line');
+  const wa = !!brief.contact_whatsapp;
+  const tg = !!brief.contact_telegram;
+  let { main } = parts;
+  if (wa !== tg) main = main.replace(/\b(?:WhatsApp or Telegram|Telegram or WhatsApp)\b/g, wa ? 'WhatsApp' : 'Telegram');
+  if (!tg && /\btelegram\b/i.test(main)) throw new Error('the text still mentions Telegram');
+  return `${main}\n\n${signature(brief)}\n\n${OPT_OUT}`;
+}
+
 const MARKET = { PK: 'Pakistan', IN: 'India', BD: 'Bangladesh' };
 
 /** How users get paid, as told to a creator in this country ('' = don't say). */
@@ -87,9 +160,9 @@ function buildMessages(candidate, brief) {
   const payoutLine = payout
     ? `${payout}.`
     : 'Do not name any payout method or wallet (no JazzCash, Easypaisa, UPI, Paytm, bKash or Nagad); just say users earn real money.';
-  const hasChat = !!contactLines(b);
-  const askLine = hasChat
-    ? 'Then the ask, then invite them, if they are interested, to message us on WhatsApp or Telegram (our details are printed under the signature; do not write any number or handle yourself) or simply reply to this email.'
+  const chats = [b.contact_whatsapp && 'WhatsApp', b.contact_telegram && 'Telegram'].filter(Boolean).join(' or ');
+  const askLine = chats
+    ? `Then the ask, then invite them, if they are interested, to message us on ${chats} (our details are printed under the signature; do not write any number or handle yourself) or simply reply to this email.`
     : 'Then the ask, then invite them to simply reply to this email if they are interested.';
   // The fixed instructions come first and the per-creator parts (market,
   // payout, tone) last, so calls share one long prompt prefix (DeepSeek's
@@ -164,7 +237,7 @@ function lintDraft({ subject, body, whatsapp }, { country } = {}) {
 
 function signature(brief) {
   const b = cleanBrief(brief);
-  return ['Best regards,', b.sender_name, b.sender_title, contactLines(b)].filter(Boolean).join('\n');
+  return [SIGN_OFF, b.sender_name, b.sender_title, contactLines(b)].filter(Boolean).join('\n');
 }
 
 /** The first balanced {...} in the text, skipping braces inside strings. */
@@ -345,4 +418,4 @@ function groupBySender(rankedRows, keyOf, { limit = Infinity } = {}) {
   return { groups, held_sender: heldSender, held_batch: heldBatch };
 }
 
-module.exports = { cleanSenderMap, duplicateSenders, groupBySender, contactLines, MARKETS, marketOf, pickBatch, payoutFor, firstJsonObject, DEFAULT_BRIEF, OPT_OUT, cleanBrief, buildMessages, lintDraft, parseDraft, signature, writeOutreach, planSendTimes, utcDay };
+module.exports = { cleanContacts, briefForMarket, wrongContact, replaceContact, cleanSenderMap, duplicateSenders, groupBySender, contactLines, MARKETS, marketOf, pickBatch, payoutFor, firstJsonObject, DEFAULT_BRIEF, OPT_OUT, cleanBrief, buildMessages, lintDraft, parseDraft, signature, writeOutreach, planSendTimes, utcDay };

@@ -32,7 +32,7 @@ async function processDue({ db, mailer, log = console }, { now = new Date(), max
     const claim = await db.exec("UPDATE emails SET status = 'sending', last_attempt_at = ?, attempts = attempts + 1 WHERE id = ? AND status = 'scheduled'", [nowIso(), e.id]);
     if (!claim.changes) continue;
     try {
-      const r = await mailer.send({ senderKey: e.sender_key, to: e.to_email, subject: e.subject, text: e.body });
+      const r = await mailer.send({ senderKey: e.sender_key, to: e.to_email, subject: e.subject, text: e.body, fromName: settings.contacts_by_market[marketOf(e.country)]?.from_name || null });
       await db.exec(
         "UPDATE emails SET status = 'sent', sent_at = ?, smtp_message_id = ?, error = NULL, updated_at = ? WHERE id = ?",
         [nowIso(), r.messageId, nowIso(), e.id]

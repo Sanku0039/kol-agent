@@ -79,6 +79,7 @@ export const api = {
   findContacts: (channelIds) => request('/outreach/contacts', { method: 'POST', body: channelIds ? { channel_ids: channelIds } : {} }),
   getOutreachEmail: (emailId) => request(`/outreach/emails/${encodeURIComponent(emailId)}`),
   updateOutreachDraft: (emailId, data) => request(`/outreach/emails/${encodeURIComponent(emailId)}`, { method: 'PATCH', body: data }),
+  reviewOutreachDraft: (emailId, approved) => request(`/outreach/emails/${encodeURIComponent(emailId)}/review`, { method: 'PUT', body: { approved } }),
   setOutreachStage: (emailId, data) => request(`/outreach/emails/${encodeURIComponent(emailId)}/stage`, { method: 'PUT', body: data }),
   sendOutreach: (emailIds, enableAuto) => request('/outreach/send', { method: 'POST', body: { email_ids: emailIds, enable_auto: !!enableAuto } }),
   setOutreachManualEmail: (channelId, email) => request(`/outreach/channels/${encodeURIComponent(channelId)}/manual-email`, { method: 'POST', body: { email } }),

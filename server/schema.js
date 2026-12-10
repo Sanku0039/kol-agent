@@ -294,7 +294,7 @@ SELECT
   s.prompt_version AS llm_prompt_version, s.input_tokens AS llm_input_tokens, s.output_tokens AS llm_output_tokens,
   s.error AS llm_error,
   cc.data AS contacts, cc.primary_channel, cc.checked_at AS contacts_at,
-  d.status AS draft_status, d.issues AS draft_issues, d.whatsapp AS whatsapp_draft, d.error AS draft_error,
+  d.status AS draft_status, d.issues AS draft_issues, d.whatsapp AS whatsapp_draft, d.error AS draft_error, d.approved_at AS draft_approved_at,
   e.id AS email_id, e.to_email, e.status AS email_status
 FROM channels c
 LEFT JOIN scores s ON s.channel_id = c.id

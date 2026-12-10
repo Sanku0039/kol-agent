@@ -23,6 +23,10 @@ function cleanOutreachSettings(raw = {}) {
   const s = raw && typeof raw === 'object' ? raw : {};
   return {
     brief: o.cleanBrief(s.brief),
+    // A market's own contact (name, title, WhatsApp, Telegram, From name); null = the one in the brief.
+    contacts_by_market: o.cleanContacts(s.contacts_by_market),
+    // On: a draft is only sent after a person marked it as reviewed.
+    require_review: !!s.require_review,
     auto_send: !!s.auto_send,
     daily_cap: Math.max(1, Math.min(200, parseInt(s.daily_cap, 10) || 40)),
     // How many the "send" button releases at a time, per Gmail.
@@ -128,12 +132,21 @@ async function sentAddresses(db) {
   return new Map(rows.map(r => [r.addr, r.sent_at]));
 }
 
+/** Why this draft may not be sent yet, beyond the checks stored with it. */
+function draftBlocks(settings, { country, body, approved_at }) {
+  return [
+    ...(o.wrongContact(body, settings.brief, settings.contacts_by_market, o.marketOf(country)) ? ['wrong_contact'] : []),
+    ...(settings.require_review && !approved_at ? ['not_reviewed'] : []),
+  ];
+}
+
 /**
  * Put draft emails on the schedule, highest priority first, each under its
  * country's Gmail and that Gmail's daily cap. Flagged drafts, paused markets
  * and countries without a Gmail stay drafts. One email per address: a draft
  * to an address already sent to, or already on the schedule (or picked
- * earlier in this batch), is skipped and stays a draft.
+ * earlier in this batch), is skipped and stays a draft. So is one that does
+ * not carry its market's own contact, or (require_review) is not reviewed.
  * @returns {Array<{email_id, at, sender}>} with .skipped: [{ email_id, reason }]
  */
 async function scheduleOutreach(deps, emailIds, { limit, now = new Date() } = {}) {
@@ -156,11 +169,14 @@ async function scheduleOutreach(deps, emailIds, { limit, now = new Date() } = {}
   const drafts = (await listCandidates(db, `email_id IN (${inList(emailIds)}) AND email_status = 'draft'`, emailIds))
     .filter(r => !(r.draft_issues || []).length);
   const sent = await sentAddresses(db);
+  const bodies = new Map((await db.query(`SELECT id, body FROM emails WHERE id IN (${inList(emailIds)})`, emailIds)).rows.map(r => [r.id, r.body]));
   const taken = new Set((await db.query("SELECT to_email FROM emails WHERE status IN ('scheduled', 'sending')")).rows.map(r => addr(r.to_email)));
   const skipped = [];
   const rows = [];
   for (const r of priority.rankCandidates(drafts)) {
     const a = addr(r.to_email);
+    const blocks = draftBlocks(settings, { country: r.country, body: bodies.get(r.email_id), approved_at: r.draft_approved_at });
+    if (blocks.length) { skipped.push({ email_id: r.email_id, reason: blocks[0] }); continue; }
     if (a && sent.has(a)) { skipped.push({ email_id: r.email_id, reason: 'already_emailed' }); continue; }
     if (a && taken.has(a)) { skipped.push({ email_id: r.email_id, reason: 'already_queued' }); continue; }
     if (a) taken.add(a);
@@ -227,7 +243,7 @@ async function draftOutreach(deps, rows) {
       const { email } = outreachEmailOf(row);
       if (!email) throw new Error('no email');
       const pr = priority.priorityOf(row);
-      const r = await o.writeOutreach({ ...row, ...pr }, settings.brief, { complete: completeFor(llm, 'draft') });
+      const r = await o.writeOutreach({ ...row, ...pr }, o.briefForMarket(settings.brief, settings.contacts_by_market, o.marketOf(row.country)), { complete: completeFor(llm, 'draft') });
       usage.input_tokens += r.input_tokens || 0;
       usage.output_tokens += r.output_tokens || 0;
       usage.cache_hit_tokens += r.cache_hit_tokens || 0;
@@ -248,7 +264,7 @@ async function draftOutreach(deps, rows) {
         throw new Error(`already ${existing.status}`);
       }
       await setDraftState(db, row.id, {
-        status: 'done', error: null, issues: JSON.stringify(r.issues), whatsapp: r.whatsapp || null,
+        status: 'done', error: null, approved_at: null, issues: JSON.stringify(r.issues), whatsapp: r.whatsapp || null,
         model: r.model || null, input_tokens: r.input_tokens || 0, output_tokens: r.output_tokens || 0,
       });
       usage.drafted++;
@@ -266,5 +282,5 @@ async function draftOutreach(deps, rows) {
 
 module.exports = {
   cleanOutreachSettings, getOutreachSettings, saveOutreachSettings, saveContacts, outreachEmailOf, marketSenders,
-  sendsTodayBySender, outreachToday, scheduleOutreach, sentAddresses, draftOutreach, markDrafting, setDraftState, todayUtc,
+  sendsTodayBySender, outreachToday, scheduleOutreach, draftBlocks, sentAddresses, draftOutreach, markDrafting, setDraftState, todayUtc,
 };

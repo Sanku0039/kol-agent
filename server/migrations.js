@@ -338,12 +338,23 @@ function v6(raw) {
   addColumn(raw, 'llm_ledger', 'cache_miss_tokens INTEGER');
 }
 
+/**
+ * v7: which drafts a person has reviewed.
+ *   drafts.approved_at  when a person marked the draft as fine to send;
+ *                       NULL = not reviewed. Cleared when it is rewritten.
+ * Checked only when the outreach setting require_review is on.
+ */
+function v7(raw) {
+  addColumn(raw, 'drafts', 'approved_at TEXT');
+}
+
 const MIGRATIONS = [
   { version: 2, name: 'roi-feedback lineage and ledgers', up: v2 },
   { version: 3, name: 'channel queue and quota key', up: v3 },
   { version: 4, name: 'search page cursors', up: v4 },
   { version: 5, name: 'scoring proposals', up: v5 },
   { version: 6, name: 'llm prefix-cache tokens', up: v6 },
+  { version: 7, name: 'reviewed drafts', up: v7 },
 ];
 const LATEST = MIGRATIONS[MIGRATIONS.length - 1].version;
 

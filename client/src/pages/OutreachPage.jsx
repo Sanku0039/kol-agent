@@ -257,6 +257,17 @@ function DraftCard({ item, t, onSaved }) {
     setSaving(false);
   }
 
+  async function approve(approved) {
+    setSaving(true);
+    try {
+      await api.reviewOutreachDraft(item.contact.id, approved);
+      await onSaved();
+    } catch (e) {
+      toast.error(e.message);
+    }
+    setSaving(false);
+  }
+
   return (
     <div className="card" style={{ marginBottom: 12, padding: 16 }}>
       <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 8 }}>
@@ -265,8 +276,9 @@ function DraftCard({ item, t, onSaved }) {
         <a href={item.channel_url} target="_blank" rel="noopener noreferrer" style={{ color: 'var(--accent)', fontWeight: 600 }}>{item.channel_name}</a>
         <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>→ {item.email}{item.email_source === 'manual' ? ` (${t('outreach.manual_tag')})` : ''}</span>
         {item.draft_issues.map(i => (
-          <span key={i} className="badge badge-red">{t(`outreach.issue_${i}`, { date: fmtTime(item.already_emailed_at) })}</span>
+          <span key={i} className={`badge ${i === 'not_reviewed' ? 'badge-orange' : 'badge-red'}`}>{t(`outreach.issue_${i}`, { date: fmtTime(item.already_emailed_at) })}</span>
         ))}
+        {item.draft_approved_at && <span className="badge badge-green">{t('outreach.reviewed')}</span>}
         {waHref && (
           <a href={waHref} target="_blank" rel="noopener noreferrer" style={{ marginLeft: 'auto', fontSize: 12, color: 'var(--text-secondary)' }}>
             {t('outreach.whatsapp_demo')}
@@ -284,6 +296,11 @@ function DraftCard({ item, t, onSaved }) {
       {dirty && (
         <button type="button" className="btn btn-secondary btn-sm" onClick={save} disabled={saving}>
           {saving ? t('common.loading') : t('outreach.save_edit')}
+        </button>
+      )}
+      {!dirty && (item.draft_approved_at || item.draft_issues.includes('not_reviewed')) && (
+        <button type="button" className="btn btn-secondary btn-sm" onClick={() => approve(!item.draft_approved_at)} disabled={saving}>
+          {t(item.draft_approved_at ? 'outreach.review_undo' : 'outreach.review_ok')}
         </button>
       )}
     </div>
@@ -463,6 +480,8 @@ export default function OutreachPage() {
     pausedHere, noSenderHere, anySender, manual, sentLog, replied, draftErrors,
   } = view;
   const drafting = data.stats.drafting > 0;
+  // A draft a person reviewed is never rewritten by the model.
+  const rewritable = drafts.filter(i => !i.draft_approved_at);
 
   async function generate() {
     setBusy(true);
@@ -495,7 +514,7 @@ export default function OutreachPage() {
   async function rewriteDrafts() {
     setBusy(true);
     try {
-      const r = await api.generateOutreachDrafts({ regenerate: true, channel_ids: drafts.map(i => i.channel_id) });
+      const r = await api.generateOutreachDrafts({ regenerate: true, channel_ids: rewritable.map(i => i.channel_id) });
       toast.info(t('outreach.drafting_started', { count: r.queued }));
       await load();
       pollWhileDrafting();
@@ -673,8 +692,8 @@ export default function OutreachPage() {
             <section style={{ marginBottom: 24 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}>
                 <h3 className="section-title" style={{ margin: 0 }}>{t('outreach.drafts_title', { count: drafts.length })}</h3>
-                <button type="button" className="btn btn-secondary btn-sm" style={{ marginLeft: 'auto' }} disabled={busy || drafting} onClick={rewriteDrafts}>
-                  {t('outreach.rewrite_drafts', { count: drafts.length })}
+                <button type="button" className="btn btn-secondary btn-sm" style={{ marginLeft: 'auto' }} disabled={busy || drafting || !rewritable.length} onClick={rewriteDrafts}>
+                  {t('outreach.rewrite_drafts', { count: rewritable.length })}
                 </button>
               </div>
               {!settings.brief.contact_whatsapp && !settings.brief.contact_telegram && (

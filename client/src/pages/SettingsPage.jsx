@@ -8,6 +8,42 @@ import { useI18n } from '../i18n';
 // The facts the AI writes the first email from. Order = order on screen.
 const BRIEF_FIELDS = ['app_name', 'product', 'payout', 'payout_in', 'payout_bd', 'ask', 'contact_whatsapp', 'contact_telegram', 'sender_name', 'sender_title'];
 const MARKETS = ['PK', 'IN', 'BD'];
+const CONTACT_FIELDS = ['sender_name', 'sender_title', 'contact_whatsapp', 'contact_telegram', 'from_name'];
+const NO_CONTACT = Object.fromEntries(CONTACT_FIELDS.map(f => [f, '']));
+
+// Who signs the emails of each country. A country without its own contact
+// uses the default one above; its own is used as a whole, blanks included.
+function MarketContacts({ settings, saving, onSave, t }) {
+  const [contacts, setContacts] = useState(settings.contacts_by_market);
+  const set = (m, f, v) => setContacts(c => ({ ...c, [m]: { ...c[m], [f]: v } }));
+  return (
+    <section className="card" style={{ marginBottom: 16 }}>
+      <h3 className="section-title">{t('settings_page.contacts_title')}</h3>
+      <p className="section-hint">{t('settings_page.contacts_hint')}</p>
+      {MARKETS.map(m => (
+        <fieldset key={m} className="form-group" style={{ border: 0, padding: 0, margin: '0 0 16px' }}>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
+            <input type="checkbox" checked={!!contacts[m]} onChange={e => setContacts(c => ({ ...c, [m]: e.target.checked ? { ...NO_CONTACT } : null }))} />
+            {t('settings_page.contacts_own', { market: t(`outreach.country_${m}`) })}
+          </label>
+          {contacts[m] && (
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 12, marginTop: 8 }}>
+              {CONTACT_FIELDS.map(f => (
+                <div key={f}>
+                  <label className="form-label" htmlFor={`contact-${m}-${f}`}>{t(`settings_page.contact_${f}`)}</label>
+                  <input id={`contact-${m}-${f}`} className="form-input" value={contacts[m][f] || ''} onChange={e => set(m, f, e.target.value)} />
+                </div>
+              ))}
+            </div>
+          )}
+        </fieldset>
+      ))}
+      <button type="button" className="btn btn-primary" disabled={saving === 'contacts'} onClick={() => onSave('contacts', { contacts_by_market: contacts })}>
+        {saving === 'contacts' ? t('common.loading') : t('common.save')}
+      </button>
+    </section>
+  );
+}
 
 // Yes / no for what the server has in .env. The values never leave the server.
 function ServerStatus({ t }) {
@@ -122,6 +158,8 @@ export default function SettingsPage() {
         </button>
       </section>
 
+      <MarketContacts settings={settings} saving={saving} onSave={save} t={t} />
+
       <section className="card" style={{ marginBottom: 16 }}>
         <h3 className="section-title" style={{ marginBottom: 14 }}>{t('settings_page.sending_title')}</h3>
 
@@ -160,6 +198,10 @@ export default function SettingsPage() {
         </button>
 
         <div className="form-group" style={{ marginTop: 16, marginBottom: 0 }}>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, marginBottom: 8 }}>
+            <input type="checkbox" checked={!!settings.require_review} disabled={saving === 'review'} onChange={e => save('review', { require_review: e.target.checked })} />
+            {t('settings_page.require_review')}
+          </label>
           <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
             <input type="checkbox" checked={!!settings.auto_send} disabled={saving === 'auto'} onChange={e => save('auto', { auto_send: e.target.checked })} />
             {t('outreach.auto_toggle')}
