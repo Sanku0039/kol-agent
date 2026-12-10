@@ -9,6 +9,7 @@ const kolStats = require('../kol-stats');
 const { runRow } = require('../agent');
 const { roiFeedback } = require('../roi-analysis');
 const snapshots = require('../roi-snapshots');
+const { sourceSummary } = require('../reply-verification');
 const { fail } = require('../util');
 
 module.exports = function analyticsRoutes({ db, llm, quota }) {
@@ -35,6 +36,7 @@ module.exports = function analyticsRoutes({ db, llm, quota }) {
       },
       runs,
       daily: kolStats.dailySeries(emails, { days }),
+      reply_sources: await sourceSummary(db),
       quota: quota.history(days),
       quota_limit: quota.status().dailyLimit,
       llm: {

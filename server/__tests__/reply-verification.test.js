@@ -1,5 +1,6 @@
-// Reply data: history is reply_unverified; rates come on all emails with
-// "sent before the comparison date" and "verified by our own sync" alongside.
+// Reply data: history is legacy_mailbox (the old mailbox's records), what our
+// sync read is synced; both count in every rate, with "sent before the
+// comparison date" alongside.
 // Reply sync reads All Mail (SPECIAL-USE \All) with no look-back cap, one
 // message per Message-ID, records each inbox's first and last pass, is off
 // by default, and warns after 24 hours without a full pass.
@@ -16,19 +17,21 @@ const { demoConfig, demoDeps, seed } = require('../demo');
 
 const model = (live = {}, compareBefore = rv.DEFAULT_COMPARE_BEFORE) => ({ live: { PK: [], IN: [], BD: [], ...live }, compare_before: compareBefore });
 
-test('verified only when our own sync read the mailbox over the whole window; history never is', () => {
-  const m = model({ BD: [{ key: 'inbox-BD', first_ok_at: '2026-12-10T00:00:00Z', ok_at: '2026-12-20T00:00:00Z' }] });
-  const v = (market, sent_at) => rv.replyVerified(m, { market, sent_at }, 7);
-  assert.equal(v('BD', '2026-12-11T00:00:00Z'), true);
-  assert.equal(v('BD', '2026-12-14T00:00:00Z'), false, 'window ends after the last full pass');
-  assert.equal(v('BD', '2026-12-09T00:00:00Z'), false, 'sent before the sync started');
-  assert.equal(v('PK', '2026-12-11T00:00:00Z'), false, 'another mailbox');
-  assert.equal(v('BD', '2026-10-10 10:00:00'), false, 'history');
+test('reply source: the old mailbox\'s records, read by our sync, or still waiting for it', () => {
+  const m = model({ BD: [{ key: 'env', since: '2026-10-05T00:00:00Z', ok_at: '2026-12-20T00:00:00Z' }] });
+  const src = (market, sent_at, extra = {}) => rv.replySource(m, { market, sent_at, smtp_message_id: '<a@gmail.com>', ...extra }, 7);
+  assert.equal(src('BD', '2026-10-10 10:00:00', { smtp_message_id: null }), 'legacy_mailbox');
+  assert.equal(src('BD', '2026-10-10 10:00:00', { smtp_message_id: null, reply_at: '2026-10-11 10:00:00' }), 'legacy_mailbox', 'its replies too');
+  assert.equal(src('BD', '2026-12-11T00:00:00Z'), 'synced');
+  assert.equal(src('BD', '2026-12-14T00:00:00Z'), 'awaiting_sync', 'window ends after the last full pass');
+  assert.equal(src('BD', '2026-12-14T00:00:00Z', { reply_at: '2026-12-15T00:00:00Z' }), 'synced', 'the sync already found the reply');
+  assert.equal(src('PK', '2026-12-11T00:00:00Z'), 'awaiting_sync', 'no sync for that market');
+  assert.deepEqual(rv.countSources(m, [{ sent_at: '2026-10-10', market: 'BD' }, { sent_at: null, market: 'BD' }]), { legacy_mailbox: 1, synced: 0, awaiting_sync: 0 });
   assert.equal(rv.sentBefore(m, '2026-10-27 23:59:59'), true);
   assert.equal(rv.sentBefore(m, '2026-10-28T00:00:00Z'), false);
 });
 
-test('analysis: reply rate on all emails, with "before the comparison date" and "verified" alongside', async () => {
+test('analysis: reply rate on all emails, whatever their source, with "before the comparison date" alongside', async () => {
   const deps = demoDeps(demoConfig({ PORT: '0' }));
   try {
     await seed(deps);
@@ -38,12 +41,18 @@ test('analysis: reply rate on all emails, with "before the comparison date" and 
     const a = ra.analyze(await ra.loadData(db), params);
     const all = sum(a, f => f.reply.n);
     assert.ok(all > 0);
-    assert.equal(sum(a, f => f.reply_unverified), all, 'no sync of ours yet: every email unverified, and still counted');
-    assert.equal(sum(a, f => f.reply_verified.n), 0);
+    const src = (x, k) => sum(x, f => f.reply_sources[k]);
+    assert.equal(src(a, 'legacy_mailbox') + src(a, 'synced') + src(a, 'awaiting_sync'), all, 'every email has a source');
+    // The same emails as records of the old mailbox: the rate does not move.
+    const rate = JSON.stringify(a.markets.all.tiers.P1.funnel.reply);
+    await db.exec('UPDATE emails SET smtp_message_id = NULL');
+    const l = ra.analyze(await ra.loadData(db), params);
+    assert.equal(src(l, 'legacy_mailbox'), all);
+    assert.equal(JSON.stringify(l.markets.all.tiers.P1.funnel.reply), rate, 'legacy records count like any other');
     assert.ok(sum(a, f => f.reply_before.n) <= all);
-    assert.deepEqual(a.reply_verification.history, 'reply_unverified');
+    assert.deepEqual(a.reply_verification.history, 'legacy_mailbox');
     assert.equal(a.reply_verification.drop_cause, 'not_found');
-    assert.ok(a.notes.includes('history_replies_unverified'));
+    assert.ok(a.notes.includes('history_replies_from_legacy_mailbox_confirmed_by_operator'));
     // The comparison date is a setting: far in the future, every email is "before".
     await setSetting(db, 'analysis', { reply_compare_before: '2100-01-01' });
     const b = ra.analyze(await ra.loadData(db), params);
@@ -59,11 +68,11 @@ test('backtest: reply rates and P1 − P3 gaps on all emails and before the comp
     const b = v4.backtest;
     assert.equal(b.reply_verification.compare_before, rv.DEFAULT_COMPARE_BEFORE);
     for (const half of Object.values(b.halves)) {
-      assert.ok(half.sent_before <= half.sent && half.sent_verified === 0);
+      assert.ok(half.sent_before <= half.sent && half.sent_legacy + half.sent_synced <= half.sent);
       for (const s of Object.values(half.scorers)) assert.ok(s.reply_by_tier && s.reply_by_tier_before && s.tier_gap && s.tier_gap_before);
       assert.ok('diff' in half.gap_vs_current && 'diff' in half.gap_vs_current_before);
     }
-    assert.ok(b.notes.some(n => n.startsWith('reply_unverified')));
+    assert.ok(b.notes.some(n => n.startsWith('reply_sources')));
     assert.equal(Object.keys(b.channel_scores).length, b.population.channels);
   } finally { deps.db.close(); }
 });

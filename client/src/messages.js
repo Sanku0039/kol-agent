@@ -193,6 +193,11 @@ export const MESSAGES = {
       "subtitle": "Finds YouTube creators in Pakistan, India and Bangladesh, writes the first email, and tracks who answers",
       "title": "Sign in"
     },
+    "reply_sources": {
+      "line": "Reply data: {{legacy}} emails from the old mailbox's records (it can no longer be opened; confirmed by the operator), {{synced}} read by our own reply sync. Both count.",
+      "awaiting": "{{count}} more wait for the sync to cover their 7 days.",
+      "drop": "Reply rates fell for emails sent after {{date}}; cause not found."
+    },
     "common": {
       "cancel": "Cancel",
       "close": "Close",
@@ -596,7 +601,7 @@ export const MESSAGES = {
       "incomplete": "incomplete: {{a}} + {{b}} failed scoring calls",
       "incomplete_hint": "The backtest is incomplete: run it again before approving",
       "incomplete_unavailable": "incomplete: the model was unavailable ({{code}}), calls stopped",
-      "unverified": "Reply data source not verified (reply_unverified): rates are on all emails, with emails sent before {{date}} alongside ({{before}} of them; rates fell after it, cause not found). Verified by our own reply sync: {{verified}}.",
+      "reply_sources": "Reply data: {{legacy}} emails from the old mailbox's records (it can no longer be opened; confirmed by the operator), {{synced}} read by our own reply sync. Both count. Emails sent before {{date}} ({{before}}) are given alongside: rates fell after it, cause not found.",
       "gap": "P1 − P3 reply rate [95% CI]",
       "gap_diff": "Proposal's P1 − P3 gap minus the version in force's, all data: {{diff}} [{{lo}}, {{hi}}], same {{n}} emails.",
       "gap_before": "P1 − P3, sent before {{date}}",
@@ -744,6 +749,7 @@ export const MESSAGES = {
       "retry_toast": "{{count}} emails back in the queue",
       "rewrite_drafts": "Rewrite these {{count}} with current settings",
       "save_edit": "Save changes",
+      "next_up": "The button sends: {{list}}",
       "scheduled_toast": "{{count}} emails queued, {{first}} → {{last}}",
       "send_btn": "Send {{count}} drafts",
       "send_first_btn": "Looks good, send these {{count}}",
@@ -1013,6 +1019,11 @@ export const MESSAGES = {
       "signing_in": "正在登录…",
       "subtitle": "找巴基斯坦 / 印度 / 孟加拉的 YouTube 达人，写第一封邮件，跟踪谁回复了",
       "title": "登录"
+    },
+    "reply_sources": {
+      "line": "回复数据来源：旧邮箱记录 {{legacy}} 封（邮箱已无法访问，经本人确认），已同步核实 {{synced}} 封，两类都计入。",
+      "awaiting": "另有 {{count}} 封还在等回复同步读满 7 天。",
+      "drop": "{{date}} 之后发出的邮件回复率下滑，原因未查明。"
     },
     "common": {
       "cancel": "取消",
@@ -1417,7 +1428,7 @@ export const MESSAGES = {
       "incomplete": "不完整：{{a}} + {{b}} 次打分调用失败",
       "incomplete_hint": "回测不完整：重新回测后才能批准",
       "incomplete_unavailable": "不完整：模型不可用（{{code}}），已停止调用",
-      "unverified": "回复数据来源未核实（reply_unverified）：回复率用全部邮件，同时给出 {{date}} 之前发出的邮件（{{before}} 封；之后回复率下滑，原因未查明）。经我们自己的回复同步核实的：{{verified}} 封。",
+      "reply_sources": "回复数据来源：旧邮箱记录 {{legacy}} 封（邮箱已无法访问，经本人确认），已同步核实 {{synced}} 封，两类都计入。同时给出 {{date}} 之前发出的邮件（{{before}} 封）：之后回复率下滑，原因未查明。",
       "gap": "P1 − P3 回复率差距 [95% CI]",
       "gap_diff": "提案的 P1−P3 差距减当前版本的，全部数据：{{diff}} [{{lo}}, {{hi}}]，同一批 {{n}} 封。",
       "gap_before": "P1 − P3，{{date}} 之前发出",
@@ -1565,6 +1576,7 @@ export const MESSAGES = {
       "retry_toast": "{{count}} 封已重新排队",
       "rewrite_drafts": "按最新设置重写这 {{count}} 封",
       "save_edit": "保存修改",
+      "next_up": "点按钮发送的是：{{list}}",
       "scheduled_toast": "{{count}} 封已排队，{{first}} → {{last}}",
       "send_btn": "发送 {{count}} 封草稿",
       "send_first_btn": "没问题，发送这 {{count}} 封",

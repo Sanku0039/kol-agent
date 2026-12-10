@@ -61,13 +61,13 @@ function markdown(p, complete) {
     ...(b.replies_observed_until ? [`- 回复记录截止：${b.replies_observed_until.slice(0, 16).replace('T', ' ')}（UTC），${b.replies_observed_source === 'reply_sync' ? '来自每个发件邮箱最后一次同步成功的时间（取最早的）' : '没有每个发件邮箱的同步记录，用库里最新的一条发信或回复时间代替'}。`] : []),
     `- 频道 ${b.population.channels} 个：打分时保存的输入 ${b.population.inputs_saved} 个，用频道表里存的文本 ${b.population.inputs_from_channel_row} 个；没有视频标题 ${b.population.inputs_without_titles} 个。`,
     ...(b.population.inputs_refresh_unknown != null ? [`- 文本在结果之后有没有被刷新：可能刷新过 ${b.population.inputs_maybe_refreshed} 个（updated_at 晚于结果日期；分不出改的是简介还是只补了标题），没刷新 ${b.population.inputs_not_refreshed} 个，无法判断 ${b.population.inputs_refresh_unknown} 个（从旧应用迁移、之后没被写过的行没有 updated_at）。`] : [`- 结果之后可能被刷新 ${b.population.inputs_maybe_refreshed} 个。`]),
-    ...(b.reply_verification ? [`- **回复数据来源未核实**（reply_unverified）：历史回复数据的来源没有核实过（没有同步记录，旧邮件已经找不到）。回复率和 P1−P3 差距并列给出两个版本：全部数据，以及 ${b.reply_verification.compare_before} 之前发出的邮件。之后回复率明显下滑，原因没有查明。`] : []),
+    ...(b.reply_verification ? [`- **回复数据来源**：旧邮箱记录（legacy_mailbox：来自以前的发信邮箱，邮箱已无法访问，经本人确认）和已同步核实（synced：本应用的回复同步读到的），两类都计入。回复率和 P1−P3 差距并列给出两个版本：全部数据，以及 ${b.reply_verification.compare_before} 之前发出的邮件。之后回复率明显下滑，原因未查明。`] : []),
     `- 回测没有调用 YouTube。模型 ${b.model || '—'}，花费 $${n2(b.cost_usd)}（预估 $${n2(b.estimate_usd)}），失败调用：提案 ${b.errors.candidate}、当前版本 ${b.errors.current}${b.errors.noise != null ? `、噪声重跑 ${b.errors.noise}` : ''}。所有打分调用都关闭缓存。`,
     '',
   ];
   for (const half of ['test', 'analysis']) {
     const h = b.halves[half];
-    lines.push(`## ${half === 'test' ? '检验集' : '分析集（参考）'}：${h.deals} 个已结算合作，${h.sent} 封首封邮件${h.sent_before != null ? `（${b.reply_verification?.compare_before || ''} 之前发出 ${h.sent_before}，经回复同步核实 ${h.sent_verified}）` : ''}，${h.channels} 个频道`, '');
+    lines.push(`## ${half === 'test' ? '检验集' : '分析集（参考）'}：${h.deals} 个已结算合作，${h.sent} 封首封邮件${h.sent_before != null ? `（${b.reply_verification?.compare_before || ''} 之前发出 ${h.sent_before}，旧邮箱记录 ${h.sent_legacy ?? h.sent - (h.sent_verified || 0)}，已同步核实 ${h.sent_synced ?? h.sent_verified ?? 0}）` : ''}，${h.channels} 个频道`, '');
 
     lines.push('| 打分方式 | Spearman（分数 vs 每 ¥100 用户）[95% CI] | P1 回复率 | P2 回复率 | P3 回复率 | 档位分布 P1 / P2 / P3 |', '|---|---|---|---|---|---|');
     for (const [k, s] of Object.entries(h.scorers)) {
@@ -82,7 +82,7 @@ function markdown(p, complete) {
     const gapTxt = (g) => (g?.gap == null ? `—（P1 ${g?.p1?.sent ?? 0} 封、P3 ${g?.p3?.sent ?? 0} 封）` : `${pp(g.gap)} [${pp(g.ci?.[0])}, ${pp(g.ci?.[1])}]（P1 ${g.p1.replied}/${g.p1.sent}，P3 ${g.p3.replied}/${g.p3.sent}）`);
     if (h.scorers.candidate?.tier_gap) {
       const cut = b.reply_verification?.compare_before;
-      lines.push(`### P1 回复率 − P3 回复率（bootstrap 95% CI；回复数据来源未核实）`, '', `| 打分方式 | 全部数据 | ${cut} 之前 |`, '|---|---|---|');
+      lines.push(`### P1 回复率 − P3 回复率（bootstrap 95% CI）`, '', `| 打分方式 | 全部数据 | ${cut} 之前 |`, '|---|---|---|');
       for (const [k, sc] of Object.entries(h.scorers)) lines.push(`| ${NAMES[k]} | ${gapTxt(sc.tier_gap)} | ${gapTxt(sc.tier_gap_before)} |`);
       const diff = (d, what) => (d?.diff == null ? `${what}：样本不够，算不出。` : `${what}：${pp(d.diff)} [${pp(d.diff_ci?.[0])}, ${pp(d.diff_ci?.[1])}]（同一批 ${d.n} 封，配对 bootstrap）。`);
       lines.push('', diff(h.gap_vs_current, '提案的差距减当前版本的差距，全部数据'), '', diff(h.gap_vs_current_before, `同上，${cut} 之前`), '');

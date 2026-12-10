@@ -7,6 +7,7 @@ import {
 import { api } from '../api/client';
 import { useI18n } from '../i18n';
 import ErrorCard from '../components/ErrorCard';
+import ReplySources from '../components/ReplySources';
 import { token, tooltipStyle } from '../utils/chartTokens';
 import { countryKey } from '../utils/kolStage';
 
@@ -91,6 +92,7 @@ export default function AnalyticsPage() {
         <p className="section-hint">
           {t('agent_stats.trend_hint', { sent, replied, rate: sent ? `${Math.round((replied / sent) * 100)}%` : '-' })}
         </p>
+        <ReplySources sources={data.reply_sources} t={t} />
         <Chart height={240}>
           <LineChart data={daily.map(d => ({ ...d, day: mmdd(d.day) }))} margin={{ left: 0, right: 16 }}>
             <CartesianGrid strokeDasharray="3 3" stroke={token('--border')} vertical={false} />

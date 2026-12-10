@@ -3,6 +3,7 @@
  * operator ticks after the email, and the sending Gmails.
  */
 const express = require('express');
+const { sourceSummary } = require('../reply-verification');
 const { handle } = require('./http');
 const { fail, newId, nowIso, parseJson, EMAIL_SHAPE } = require('../util');
 const { inList } = require('../db');
@@ -107,6 +108,7 @@ module.exports = function outreachRoutes(deps) {
       today: await out.sendsTodayBySender(db),
       // Reply reading: on or off, and inboxes over 24 hours without a full pass.
       reply_sync: await syncHealth(deps),
+      reply_sources: await sourceSummary(db),
       items,
       stats,
     };

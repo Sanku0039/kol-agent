@@ -28,7 +28,6 @@ function statsFor(items) {
     with_email: items.filter(i => i.email).length,
     need_manual: items.filter(i => !i.email && i.contacts_checked).length,
     unchecked: items.filter(i => !i.contacts_checked).length,
-    to_draft: items.filter(i => i.email && !i.contact && i.draft_status !== 'pending').length,
     drafting: items.filter(i => i.draft_status === 'pending').length,
     drafts: st('draft'),
     scheduled: st('scheduled') + st('pending') + st('sending'),
@@ -419,6 +418,8 @@ export default function OutreachPage() {
       perSender[k] = (perSender[k] || 0) + 1;
       if (perSender[k] <= (settings.batch_size || 5)) batch.push(i);
     }
+    // Emails still to write, in switched-on markets only: a paused market's would only pile up.
+    const toDraft = items.filter(i => i.email && !i.contact && i.draft_status !== 'pending' && liveMarkets.includes(marketOf(i.country)));
     const hasMarket = new Set(allItems.map(i => marketOf(i.country)));
     const here = country === 'all' ? MARKETS : [country];
     return {
@@ -430,6 +431,7 @@ export default function OutreachPage() {
       marketSenders,
       sendable,
       batch,
+      toDraft,
       pausedHere: here.filter(m => !liveMarkets.includes(m) && hasMarket.has(m)),
       // Countries with creators but no Gmail of their own: their drafts wait.
       noSenderHere: here.filter(m => !marketSenders[m]?.key && hasMarket.has(m)),
@@ -457,7 +459,7 @@ export default function OutreachPage() {
   const { settings } = data;
   const job = data.items.length ? true : null;
   const {
-    items, stats, countryCounts, drafts, liveMarkets, marketSenders, sendable, batch,
+    items, stats, countryCounts, drafts, liveMarkets, marketSenders, sendable, batch, toDraft,
     pausedHere, noSenderHere, anySender, manual, sentLog, replied, draftErrors,
   } = view;
   const drafting = data.stats.drafting > 0;
@@ -465,8 +467,7 @@ export default function OutreachPage() {
   async function generate() {
     setBusy(true);
     try {
-      const ids = country === 'all' ? undefined : items.filter(i => i.email && !i.contact).map(i => i.channel_id);
-      const r = await api.generateOutreachDrafts(ids ? { channel_ids: ids } : {});
+      const r = await api.generateOutreachDrafts({ channel_ids: toDraft.map(i => i.channel_id) });
       toast.info(t('outreach.drafting_started', { count: r.queued }));
       await load();
       pollWhileDrafting();
@@ -532,21 +533,22 @@ export default function OutreachPage() {
     }
   }
 
-  // The one primary action on screen depends on where the flow is.
-  let primary = null;
-  if (stats.to_draft > 0 && !drafting) {
-    primary = (
-      <button className="btn btn-primary" onClick={generate} disabled={busy || !job}>
-        {t('outreach.generate_btn', { count: stats.to_draft })}
-      </button>
-    );
-  } else if (batch.length > 0) {
-    primary = (
-      <button className="btn btn-primary" onClick={sendBatch} disabled={busy}>
-        {t(settings.first_batch_sent ? 'outreach.send_btn' : 'outreach.send_first_btn', { count: batch.length })}
-      </button>
-    );
-  }
+  // Sending what is ready comes first; writing more never hides it (the
+  // daily run keeps finding creators whose emails are still to be written).
+  const primary = (
+    <>
+      {batch.length > 0 && (
+        <button className="btn btn-primary" onClick={sendBatch} disabled={busy}>
+          {t(settings.first_batch_sent ? 'outreach.send_btn' : 'outreach.send_first_btn', { count: batch.length })}
+        </button>
+      )}
+      {toDraft.length > 0 && !drafting && (
+        <button className={`btn ${batch.length ? 'btn-secondary' : 'btn-primary'}`} onClick={generate} disabled={busy || !job}>
+          {t('outreach.generate_btn', { count: toDraft.length })}
+        </button>
+      )}
+    </>
+  );
 
   return (
     <div className="page-container fade-in">
@@ -642,10 +644,10 @@ export default function OutreachPage() {
             <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
               {primary}
               {drafting && <span style={{ fontSize: 13, color: 'var(--info)' }}>{t('outreach.drafting', { count: stats.drafting })}</span>}
-              {batch.length > 0 && sendable.length > batch.length && !(stats.to_draft > 0 && !drafting) && (
+              {batch.length > 0 && sendable.length > batch.length && (
                 <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>{t('outreach.batch_rest', { rest: sendable.length - batch.length })}</span>
               )}
-              {batch.length > 0 && !(stats.to_draft > 0 && !drafting) && !settings.auto_send && (
+              {batch.length > 0 && !settings.auto_send && (
                 <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, color: 'var(--text-secondary)' }}>
                   <input type="checkbox" checked={enableAuto} onChange={e => setEnableAuto(e.target.checked)} />
                   {t('outreach.enable_auto')}
@@ -655,6 +657,11 @@ export default function OutreachPage() {
                 <span style={{ fontSize: 12, color: 'var(--warning)' }}>{t('outreach.unchecked_hint', { count: stats.unchecked })}</span>
               )}
             </div>
+            {batch.length > 0 && batch.length <= 3 && (
+              <p style={{ fontSize: 13, color: 'var(--text-secondary)', margin: '8px 0 0' }}>
+                {t('outreach.next_up', { list: batch.map(i => `${i.channel_name} → ${i.contact.to_email}`).join('; ') })}
+              </p>
+            )}
             {!settings.first_batch_sent && drafts.length > 0 && (
               <p style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 8 }}>{t('outreach.first_batch_hint')}</p>
             )}

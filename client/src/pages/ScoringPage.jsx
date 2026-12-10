@@ -57,7 +57,7 @@ function BacktestReport({ b, complete, t }) {
         saved: b.population.inputs_saved, row: b.population.inputs_from_channel_row, notitles: b.population.inputs_without_titles, refreshed: b.population.inputs_maybe_refreshed,
       })}{b.population.inputs_refresh_unknown != null && ` ${t('scoring.refresh_states', { yes: b.population.inputs_maybe_refreshed, no: b.population.inputs_not_refreshed, unknown: b.population.inputs_refresh_unknown })}`}</div>
       {h && h.sent_before != null && (
-        <div style={{ color: 'var(--warning)' }}>{t('scoring.unverified', { date: b.reply_verification?.compare_before, before: h.sent_before, verified: h.sent_verified })}</div>
+        <div style={{ color: 'var(--text-secondary)' }}>{t('scoring.reply_sources', { date: b.reply_verification?.compare_before, before: h.sent_before, legacy: h.sent_legacy ?? h.sent - (h.sent_verified || 0), synced: h.sent_synced ?? h.sent_verified ?? 0 })}</div>
       )}
       {b.replies_observed_until && (
         <div style={{ color: 'var(--text-secondary)' }}>{t(b.replies_observed_source === 'reply_sync' ? 'scoring.observed_sync' : 'scoring.observed_inferred', { at: b.replies_observed_until.slice(0, 16).replace('T', ' ') })}</div>

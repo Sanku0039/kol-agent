@@ -521,7 +521,7 @@ async function backtestData(db, { splitAt = null, now = new Date() } = {}) {
   const observed = await replyObservation(db, now);
   const cutoff = new Date(Date.parse(observed.at) - LIMITS.reply_days * 86400000).toISOString();
   const sends = (await db.query(
-    'SELECT e.channel_id, e.sent_at, e.reply_at, c.country FROM emails e LEFT JOIN channels c ON c.id = e.channel_id WHERE e.sent_at IS NOT NULL AND e.channel_id IS NOT NULL ORDER BY e.sent_at'
+    'SELECT e.channel_id, e.sent_at, e.reply_at, e.smtp_message_id, c.country FROM emails e LEFT JOIN channels c ON c.id = e.channel_id WHERE e.sent_at IS NOT NULL AND e.channel_id IS NOT NULL ORDER BY e.sent_at'
   )).rows;
   const model = await verification.loadVerification(db);
   const split = splitAt
@@ -540,10 +540,10 @@ async function backtestData(db, { splitAt = null, now = new Date() } = {}) {
     if (first.has(e.channel_id) || e.sent_at > cutoff) continue;
     const replied = !!e.reply_at && Date.parse(e.reply_at) - Date.parse(e.sent_at) <= LIMITS.reply_days * 86400000;
     const market = marketOf(e.country) || null;
-    // Read by our own reply sync over the whole window? History is not (reply_unverified).
-    const verified = verification.replyVerified(model, { market, sent_at: e.sent_at }, LIMITS.reply_days);
+    // legacy_mailbox (the old mailbox's records) | synced (read by our reply sync): stated, never left out.
+    const source = verification.replySource(model, { ...e, market }, LIMITS.reply_days);
     const before = verification.sentBefore(model, e.sent_at);
-    first.set(e.channel_id, { channel_id: e.channel_id, sent_at: e.sent_at, market, replied, verified, before, half: e.sent_at.slice(0, 10) < split ? 'analysis' : 'test' });
+    first.set(e.channel_id, { channel_id: e.channel_id, sent_at: e.sent_at, market, replied, source, before, half: e.sent_at.slice(0, 10) < split ? 'analysis' : 'test' });
   }
   return { split_at: split, deals, sent: [...first.values()], reply_verification: verification.describe(model), replies_observed_until: observed.at, replies_observed_source: observed.source, replies_observed_per_sender: observed.per_sender };
 }
@@ -703,7 +703,7 @@ async function runBacktest(deps, id, { splitAt = null, maxUsd = null, now = new 
     const sent = data.sent.filter(e => e.half === half);
     const chans = [...new Set([...deals.map(d => d.channel_id), ...sent.map(e => e.channel_id)])];
     const before = sent.filter(e => e.before);
-    const out = { deals: deals.length, sent: sent.length, sent_before: before.length, sent_verified: sent.filter(e => e.verified).length, channels: chans.length, scorers: {} };
+    const out = { deals: deals.length, sent: sent.length, sent_before: before.length, sent_legacy: sent.filter(e => e.source === 'legacy_mailbox').length, sent_synced: sent.filter(e => e.source === 'synced').length, channels: chans.length, scorers: {} };
     const byTierOf = (list, scoreOf) => {
       const byTier = {};
       for (const t of ['P1', 'P2', 'P3']) {
@@ -717,7 +717,7 @@ async function runBacktest(deps, id, { splitAt = null, maxUsd = null, now = new 
       const pairs = deals.map(d => [scoreOf(d.channel_id), d.value]).filter(([s]) => s != null);
       out.scorers[name] = {
         spearman_value: spearmanCi(pairs, { seed: seedOf(`${p.version}|${name}|${half}`, LIMITS.seed) }),
-        // All emails (history is reply_unverified), and those sent before the comparison date alongside.
+        // All emails, whatever their reply source, and those sent before the comparison date alongside.
         reply_by_tier: byTierOf(sent, scoreOf),
         reply_by_tier_before: byTierOf(before, scoreOf),
         tier_gap: tierGap(sent, scoreOf, { seed: seedOf(`${p.version}|${name}|${half}|gap`, LIMITS.seed) }),
@@ -780,7 +780,7 @@ async function runBacktest(deps, id, { splitAt = null, maxUsd = null, now = new 
       ...(flags.some(f => !f.refresh_known) ? ['refresh_unknown: channels migrated from the old app have no updated_at, so whether their text changed after the outcome cannot be told'] : []),
       ...(data.replies_observed_source !== 'reply_sync' ? ['replies_observed_until_inferred: no reply sync recorded for every sender; the latest send or reply stored stands in'] : []),
       'every scoring call has cache off; noise = the version in force scored twice on the same inputs (the first run is the current arm)',
-      `reply_unverified: reply data before our own reply sync is unverified (source not checked); reply rates and P1-P3 gaps are given on all emails and on emails sent before ${data.reply_verification.compare_before}, since rates fell after it and the cause is not found`,
+      `reply_sources: legacy_mailbox = records of the old mailbox, which can no longer be opened, confirmed by the operator; synced = read by our own reply sync. Both count. Reply rates and P1-P3 gaps are given on all emails and on emails sent before ${data.reply_verification.compare_before}, since rates fell after it and the cause is not found`,
     ],
   };
   report.complete = backtestComplete(report);

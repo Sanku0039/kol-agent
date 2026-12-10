@@ -6,6 +6,7 @@ import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContaine
 import { api } from '../api/client';
 import { useI18n } from '../i18n';
 import ErrorCard from '../components/ErrorCard';
+import ReplySources from '../components/ReplySources';
 import DealResults from '../components/DealResults';
 import { token, tooltipStyle } from '../utils/chartTokens';
 import { MARKETS, TIERS, marketOf, funnelOf } from '../utils/kolStage';
@@ -51,12 +52,14 @@ export default function RoiPage() {
   const { t } = useI18n();
   const [items, setItems] = useState(null);
   const [loadError, setLoadError] = useState(null);
+  const [sources, setSources] = useState(null);
   const [market, setMarket] = useState('all');
 
   async function load() {
     try {
       const ov = await api.getOutreachOverview();
       setItems(ov.items || []);
+      setSources(ov.reply_sources || null);
       setLoadError(null);
     } catch (e) {
       setLoadError(e);
@@ -92,6 +95,7 @@ export default function RoiPage() {
       <section className="card" style={{ marginBottom: 16 }}>
         <h3 className="section-title">{t('roi_agent.funnel_title')}</h3>
         <p className="section-hint">{t('roi_agent.funnel_hint')}</p>
+        <ReplySources sources={sources} t={t} />
         <div style={{ width: '100%', height: 260, marginBottom: 12 }}>
           <ResponsiveContainer>
             <BarChart data={bars} layout="vertical" margin={{ left: 16, right: 24 }}>

@@ -17,10 +17,11 @@
  *     split into fee per deal and users per deal, so "chose better" (more
  *     users per deal) and "paid less" (lower fee) can be told apart;
  *   - reply rate: replies within `reply_days` of sending, over emails sent
- *     at least `reply_days` ago, all of them. History is reply_unverified
- *     (its source could not be checked: reply-verification.js); alongside
- *     come the rate on emails sent before `compare_before` (2026-10-28:
- *     replies fell after it, cause not found) and on verified emails only;
+ *     at least `reply_days` ago, all of them, whatever the source of the
+ *     reply data (legacy_mailbox | synced | awaiting_sync, counted in
+ *     reply_sources: reply-verification.js); alongside comes the rate on
+ *     emails sent before `compare_before` (2026-10-28: replies fell after
+ *     it, cause not found);
  *   - deal tier: the channel's tier when the deal was signed
  *     (tier_at_signing); channel tiers in the email funnel: the tier now.
  *
@@ -99,7 +100,7 @@ async function loadData(db) {
     .map(b => ({ market: b.options.market || 'PK', currency: b.options.currency || 'PKR', rate: b.options.drop.rate, deals: b.options.drop.deals.map(d => ({ cost: d.cost_pkr, users: d.users })) }));
   return {
     channels,
-    emails: (await db.query('SELECT channel_id, sent_at, reply_at, cooperated_at FROM emails')).rows,
+    emails: (await db.query('SELECT channel_id, sent_at, reply_at, cooperated_at, smtp_message_id FROM emails')).rows,
     verification: await verification.loadVerification(db),
     deals: (await db.query(`SELECT id, market, currency, prepay_pkr, paid_pkr, users, estimated, excluded, excluded_reason,
       deal_date, tier_at_signing, priority_source_at_signing, channel_id FROM deals`)).rows,
@@ -224,10 +225,9 @@ function analyze(data, params) {
     const matured = sent.filter(e => now - Date.parse(e.sent_at) >= replyMs);
     const repliedIn = (e) => e.reply_at && Date.parse(e.reply_at) - Date.parse(e.sent_at) <= replyMs;
     const replied = matured.filter(repliedIn);
-    // Alongside the rate on all emails: sent before the comparison date, and verified by our own reply sync.
+    // Alongside the rate on all emails: the one before the comparison date, and where the reply data comes from.
     const v = data.verification;
     const before = v ? matured.filter(e => verification.sentBefore(v, e.sent_at)) : [];
-    const verified = v ? matured.filter(e => verification.replyVerified(v, { market: channelById.get(e.channel_id)?.market, sent_at: e.sent_at }, p.reply_days)) : [];
     const coop = sent.filter(e => e.cooperated_at);
     const w = (x) => ({ ...x, rate: round(x.rate), lo: round(x.lo), hi: round(x.hi) });
     return {
@@ -237,8 +237,7 @@ function analyze(data, params) {
       reply: w(wilson(replied.length, matured.length)),
       ...(v ? {
         reply_before: w(wilson(before.filter(repliedIn).length, before.length)),
-        reply_verified: w(wilson(verified.filter(repliedIn).length, verified.length)),
-        reply_unverified: matured.length - verified.length,
+        reply_sources: verification.countSources(v, matured.map(e => ({ ...e, market: channelById.get(e.channel_id)?.market })), p.reply_days),
       } : {}),
       cooperated: w(wilson(coop.length, sent.length)),
     };
@@ -434,9 +433,9 @@ function analyze(data, params) {
       'history_scoring_input_may_have_been_refreshed',
       'fx_history_uses_rate_at_migration',
       'money_in_whole_cents',
-      ...(data.verification ? ['history_replies_unverified', 'reply_rate_drop_after_compare_before_cause_not_found'] : []),
+      ...(data.verification ? ['history_replies_from_legacy_mailbox_confirmed_by_operator', 'reply_rate_drop_after_compare_before_cause_not_found'] : []),
     ],
-    // Reply data provenance: history unverified, the comparison date, our own syncs.
+    // Reply data provenance: the old mailbox's records, our own syncs, the comparison date.
     reply_verification: data.verification ? verification.describe(data.verification) : null,
     markets,
     versions,
