@@ -58,6 +58,9 @@ function stripQuoted(text) {
   return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
+/** A connection error may have no message (AggregateError): then its code. */
+const errText = (e) => String(e?.message || e?.code || e?.name || e || 'unknown error').slice(0, 300);
+
 const isBounce = (from, subject) => BOUNCE_FROM.test(from || '') || BOUNCE_SUBJECT.test(subject || '');
 
 /** Which of our recipients a bounce is about (they appear in its body). */
@@ -125,10 +128,13 @@ function allMailPath(mailboxes) {
  * EXAMINE (readOnly), bodies fetched with BODY.PEEK, so no flag changes and
  * nothing is moved or deleted. One message per Message-ID.
  */
-async function openGmailInbox({ user, pass, host = 'imap.gmail.com', port = 993 }) {
-  const { ImapFlow } = require('imapflow');
+async function openGmailInbox({ user, pass, host = 'imap.gmail.com', port = 993, createClient = (o) => new (require('imapflow').ImapFlow)(o) }) {
   const { simpleParser } = require('mailparser');
-  const client = new ImapFlow({ host, port, secure: true, auth: { user, pass }, logger: false });
+  const client = createClient({ host, port, secure: true, auth: { user, pass }, logger: false });
+  // A dropped connection is also emitted as 'error'; without a listener that
+  // ends the whole server. The call in progress still rejects, so the pass
+  // is recorded as failed and the next one reads everything again.
+  client.on('error', () => {});
   await client.connect();
   return {
     /** Messages since `since` whose sender passes `want(from, subject)`, parsed. */
@@ -329,9 +335,9 @@ async function syncReplies({ db, config, secrets, llm, openInbox = openGmailInbo
         markets: acct.markets, checked: messages.length, replies: replies.length, bounces: bounces.length,
       });
     } catch (e) {
-      result.errors.push({ account: acct.user, error: e.message });
-      log.warn('[reply-sync]', acct.user, e.message);
-      await recordSync(db, acct.key, { error_at: now.toISOString(), error: String(e.message).slice(0, 300) }).catch(() => {});
+      result.errors.push({ account: acct.user, error: errText(e) });
+      log.warn('[reply-sync]', acct.user, errText(e));
+      await recordSync(db, acct.key, { error_at: now.toISOString(), error: errText(e) }).catch(() => {});
     } finally {
       if (inbox) await inbox.close();
     }

@@ -75,3 +75,10 @@ test('waLink builds a wa.me URL with an encoded prefilled message', () => {
   assert.equal(waLink('+919876543210', 'Hi Ali, quick collab?'), 'https://wa.me/919876543210?text=Hi%20Ali%2C%20quick%20collab%3F');
   assert.equal(waLink(null), null);
 });
+
+test('a dash in front of an email is punctuation, not part of the address', () => {
+  const ex = require('../contact-extract').extractContacts;
+  const of = (text) => ex([{ where: 'about', text }]).emails.map(e => e.value);
+  assert.deepEqual(of('for promotion contact:-creator.one@creators.test'), ['creator.one@creators.test']);
+  assert.deepEqual(of('mail _a-b@creators.test or c+d@creators.test'), ['_a-b@creators.test', 'c+d@creators.test']);
+});

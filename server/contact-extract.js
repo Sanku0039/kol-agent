@@ -23,7 +23,8 @@ const WA_WORD_RE = /whats\s?app|watsapp|whatsap|\bwa\b|\bw\/a\b|واٹس ایپ|
 // PK mobiles: 03xx xxxxxxx / +92 3xx xxxxxxx. IN mobiles: [6-9]xxxxxxxxx / +91 ...
 const PHONE_RE = /(?<![\d\w])(?:(?:\+|00)?(92|91)[\s.-]?)?(0?3\d{2}[\s.-]?\d{7}|[6-9]\d{4}[\s.-]?\d{5})(?![\d])/g;
 
-const EMAIL_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
+// Starts with a letter, digit or underscore: in "contact:-name@gmail.com" the dash is punctuation.
+const EMAIL_RE = /[A-Z0-9_][A-Z0-9._%+-]*@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
 const TG_RE = /\bt\.me\/(\+?[A-Za-z0-9_]{3,64})/gi;
 const IG_RE = /\binstagram\.com\/([A-Za-z0-9_.]{2,30})/gi;
 

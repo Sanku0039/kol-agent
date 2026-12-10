@@ -210,3 +210,18 @@ test('reply sync keeps reply text and analysis already stored (history is not ov
   assert.equal(calls, 0);
   assert.equal((await db.queryOne("SELECT COUNT(*) AS n FROM replies WHERE message_id = 'mh1'")).n, 1, 'the message itself is stored');
 });
+
+test('a dropped IMAP connection fails the pass, not the server, and says why', async () => {
+  const { EventEmitter } = require('node:events');
+  const client = Object.assign(new EventEmitter(), {
+    connect: async () => {}, logout: async () => {},
+    list: async () => { client.emit('error', Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' })); throw Object.assign(new AggregateError([]), { code: 'ETIMEDOUT' }); },
+  });
+  const db = openDb(':memory:');
+  await db.exec("INSERT INTO channels (id, url, name, country, created_at) VALUES ('x1', 'ux1', 'X1', 'IN', '2026-12-01T00:00:00Z')");
+  await db.exec("INSERT INTO emails (id, channel_id, to_email, status, sent_at, created_at) VALUES ('ex1', 'x1', 'x@example.com', 'sent', '2026-12-02T00:00:00Z', '2026-12-01T00:00:00Z')");
+  const config = { replyInbox: { user: 'one@gmail.com', pass: 'x' }, replySync: { enabled: true } };
+  const r = await rs.syncReplies({ db, config, secrets: { decrypt: () => ({}) }, llm: null, openInbox: (a) => rs.openGmailInbox({ ...a, createClient: () => client }), log: { warn() {}, info() {} } });
+  assert.deepEqual(r.errors.map(e => e.error), ['ETIMEDOUT']);
+  assert.equal((await rs.syncStatus(db)).inbox.error, 'ETIMEDOUT');
+});
