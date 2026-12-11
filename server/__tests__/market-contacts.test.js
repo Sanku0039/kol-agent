@@ -67,7 +67,7 @@ before(async () => {
 after(async () => { await t.close(); });
 
 test('only a reviewed draft with the right contact is scheduled, and From carries the market name', async () => {
-  const s = await t.call('PUT', '/outreach/settings', { brief: BRIEF, contacts_by_market: CONTACTS, require_review: true, sender_by_market: { IN: 'env' }, send_markets: ['IN'] });
+  const s = await t.call('PUT', '/outreach/settings', { brief: BRIEF, contacts_by_market: CONTACTS, require_review_by_market: { IN: true }, sender_by_market: { IN: 'env' }, send_markets: ['IN'] });
   assert.equal(s.body.contacts_by_market.IN.contact_telegram, '');
   assert.equal(s.body.contacts_by_market.PK, null);
   assert.equal((await t.call('PUT', '/outreach/emails/e-a/review', { approved: true })).status, 200);

@@ -77,7 +77,7 @@ test('a run goes through all five steps and logs each one', async () => {
 });
 
 test('the next run takes the queue first: channels left over are not found as new again', async () => {
-  await t.call('PUT', '/outreach/settings', { auto_send: true });
+  await t.call('PUT', '/outreach/settings', { auto_send_by_market: { PK: true } });
   const r = await t.call('POST', '/agent/runs', {});
   await t.deps.tasks.idle();
   const run = (await t.call('GET', `/agent/runs/${r.body.id}`)).body;

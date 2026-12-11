@@ -112,3 +112,9 @@ export function fmtMoney(n, currency) {
   const v = Number(n);
   return `${currency || ''} ${v.toLocaleString(undefined, { maximumFractionDigits: v < 10 ? 2 : 0 })}`.trim();
 }
+
+/** "Auto-send on: India", or that it is off everywhere. */
+export function autoSendText(settings, t) {
+  const on = MARKETS.filter(m => settings.auto_send_by_market?.[m]);
+  return on.length ? t('outreach.auto_on', { list: on.map(m => t(`outreach.country_${m}`)).join('、') }) : t('outreach.auto_off');
+}

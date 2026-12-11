@@ -163,18 +163,36 @@ export default function SettingsPage() {
       <section className="card" style={{ marginBottom: 16 }}>
         <h3 className="section-title" style={{ marginBottom: 14 }}>{t('settings_page.sending_title')}</h3>
 
-        <fieldset className="form-group" style={{ border: 0, padding: 0, margin: '0 0 16px' }}>
-          <legend className="form-label">{t('settings_page.markets')}</legend>
-          <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap' }}>
-            {MARKETS.map(m => (
-              <label key={m} style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
-                <input type="checkbox" checked={liveMarkets.includes(m)} disabled={saving === 'markets'} onChange={e => toggleMarket(m, e.target.checked)} />
-                {t(`outreach.country_${m}`)}
-              </label>
-            ))}
-          </div>
-          <p style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 4 }}>{t('settings_page.markets_hint')}</p>
-        </fieldset>
+        <div className="table-container">
+          <table>
+            <thead>
+              <tr>
+                <th>{t('outreach.col_country')}</th>
+                <th>{t('settings_page.rule_send')}</th>
+                <th>{t('settings_page.rule_auto')}</th>
+                <th>{t('settings_page.rule_review')}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {MARKETS.map(m => {
+                const box = (label, checked, onChange) => (
+                  <td>
+                    <input type="checkbox" aria-label={`${t(`outreach.country_${m}`)}: ${label}`} checked={checked} disabled={saving === 'markets'} onChange={e => onChange(e.target.checked)} />
+                  </td>
+                );
+                return (
+                  <tr key={m}>
+                    <td>{t(`outreach.country_${m}`)}</td>
+                    {box(t('settings_page.rule_send'), liveMarkets.includes(m), on => toggleMarket(m, on))}
+                    {box(t('settings_page.rule_auto'), !!settings.auto_send_by_market?.[m], on => save('markets', { auto_send_by_market: { [m]: on } }))}
+                    {box(t('settings_page.rule_review'), !!settings.require_review_by_market?.[m], on => save('markets', { require_review_by_market: { [m]: on } }))}
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+        <p style={{ fontSize: 12, color: 'var(--text-muted)', margin: '6px 0 16px' }}>{t('settings_page.markets_hint')}</p>
 
         <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap' }}>
           <div className="form-group" style={{ minWidth: 200, flex: 1 }}>
@@ -196,17 +214,6 @@ export default function SettingsPage() {
         >
           {saving === 'limits' ? t('common.loading') : t('common.save')}
         </button>
-
-        <div className="form-group" style={{ marginTop: 16, marginBottom: 0 }}>
-          <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, marginBottom: 8 }}>
-            <input type="checkbox" checked={!!settings.require_review} disabled={saving === 'review'} onChange={e => save('review', { require_review: e.target.checked })} />
-            {t('settings_page.require_review')}
-          </label>
-          <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
-            <input type="checkbox" checked={!!settings.auto_send} disabled={saving === 'auto'} onChange={e => save('auto', { auto_send: e.target.checked })} />
-            {t('outreach.auto_toggle')}
-          </label>
-        </div>
       </section>
     </div>
   );

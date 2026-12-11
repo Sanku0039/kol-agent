@@ -5,6 +5,7 @@ import { Link } from 'react-router-dom';
 import { useI18n } from '../i18n';
 import DealForm from '../components/DealForm';
 import ShowMore, { useShown } from '../components/ShowMore';
+import { autoSendText } from '../utils/kolStage';
 
 const NONE = [];
 
@@ -334,7 +335,9 @@ function ManualRow({ item, t, onSaved }) {
       <td><CountryTag country={item.country} t={t} /></td>
       <td>
         <a href={item.channel_url} target="_blank" rel="noopener noreferrer" style={{ color: 'var(--accent)' }}>{item.channel_name}</a>
-        {item.generic_email
+        {item.typo_email
+          ? <div style={{ fontSize: 11 }}><span className="badge badge-orange">{t('outreach.typo_email')}</span> {item.typo_email}</div>
+          : item.generic_email
           ? <div style={{ fontSize: 11 }}><span className="badge badge-orange">{t('outreach.generic_email')}</span> {item.generic_email}</div>
           : <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{hint}</div>}
       </td>
@@ -484,6 +487,8 @@ export default function OutreachPage() {
     pausedHere, noSenderHere, anySender, manual, sentLog, replied, draftErrors,
   } = view;
   const drafting = data.stats.drafting > 0;
+  // Countries in this batch that still wait for a person each time.
+  const manualMarkets = MARKETS.filter(m => !settings.auto_send_by_market?.[m] && batch.some(i => marketOf(i.country) === m));
   // A draft a person reviewed is never rewritten by the model.
   const rewritable = drafts.filter(i => !i.draft_approved_at);
 
@@ -584,7 +589,7 @@ export default function OutreachPage() {
         <span style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
           {t('outreach.sender_line_per_gmail', { cap: settings.daily_cap })}
           {' · '}
-          {settings.auto_send ? t('outreach.auto_on') : t('outreach.auto_off')}
+          {autoSendText(settings, t)}
           <span style={{ display: 'block', marginTop: 4, fontSize: 12 }}>
             {MARKETS.map(m => {
               const ms = marketSenders[m];
@@ -672,10 +677,10 @@ export default function OutreachPage() {
               {batch.length > 0 && sendable.length > batch.length && (
                 <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>{t('outreach.batch_rest', { rest: sendable.length - batch.length })}</span>
               )}
-              {batch.length > 0 && !settings.auto_send && (
+              {manualMarkets.length > 0 && (
                 <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, color: 'var(--text-secondary)' }}>
                   <input type="checkbox" checked={enableAuto} onChange={e => setEnableAuto(e.target.checked)} />
-                  {t('outreach.enable_auto')}
+                  {t('outreach.enable_auto', { list: manualMarkets.map(m => t(`outreach.country_${m}`)).join('、') })}
                 </label>
               )}
               {stats.unchecked > 0 && (

@@ -22,7 +22,7 @@ async function main() {
   if (!file || !o.MARKETS.includes(market)) throw new Error('Usage: --db <file> --market <PK|IN|BD> [--apply]');
   const db = openDb(file, { migrate: false });
   try {
-    const settings = { ...(await out.getOutreachSettings(db)), require_review: false };
+    const settings = { ...(await out.getOutreachSettings(db)), require_review_by_market: {} };
     const sent = await out.sentAddresses(db);
     let held = 0;
     for (const d of await out.recheckDrafts(db, market)) {

@@ -46,7 +46,7 @@ module.exports = function agentRoutes(deps) {
       today: {
         ...(await out.outreachToday(db)),
         daily_cap: outreach.daily_cap,
-        auto_send: outreach.auto_send,
+        auto_send: !!outreach.auto_send_by_market[settings.market],
         senders: per.senders,
         no_sender: per.no_sender,
       },

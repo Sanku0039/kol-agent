@@ -90,7 +90,7 @@ test('send needs a Gmail for the country; PK gets one, IN has none and stays a d
 
   const r = await t.call('POST', '/outreach/send', { email_ids: ids, enable_auto: true });
   assert.equal(r.body.scheduled, 1, 'only the clean PK draft; the flagged one and IN wait');
-  assert.equal(r.body.settings.auto_send, true);
+  assert.deepEqual(r.body.settings.auto_send_by_market, { PK: true, IN: false, BD: false }, 'only the market just sent');
   assert.equal(r.body.settings.first_batch_sent, true);
   const after1 = await overview();
   assert.equal(item(after1, 'PK Earning One').contact.status, 'scheduled');

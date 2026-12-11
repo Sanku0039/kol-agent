@@ -114,8 +114,9 @@ function share(key, rate) {
 async function playOutEmails(db, ids, at, market, senderKey, r) {
   if (!ids.length) return;
   const tier = new Map(priority.rankCandidates(await listCandidates(db)).map(c => [c.id, c.priority]));
+  // By address: ids are random, and the odds below are dealt out in this order.
   const rows = (await db.query(
-    `SELECT id, channel_id, to_email, subject FROM emails WHERE channel_id IN (${ids.map(() => '?').join(',')}) AND status IN ('draft', 'scheduled')`,
+    `SELECT id, channel_id, to_email, subject FROM emails WHERE channel_id IN (${ids.map(() => '?').join(',')}) AND status IN ('draft', 'scheduled') ORDER BY to_email`,
     ids
   )).rows;
   for (const e of rows) {
@@ -235,7 +236,7 @@ async function seed(deps, now = Date.now()) {
       contact_telegram: 'demoearn_team',
     },
     sender_by_market: senderKey,
-    auto_send: true,
+    auto_send_by_market: { PK: true, IN: true, BD: true },
     first_batch_sent: true,
   });
 
@@ -252,7 +253,7 @@ async function seed(deps, now = Date.now()) {
   ];
   for (const [i, p] of plan.entries()) {
     const last = i === plan.length - 1;
-    if (last) await out.saveOutreachSettings(db, { auto_send: false });
+    if (last) await out.saveOutreachSettings(db, { auto_send_by_market: { PK: false, IN: false, BD: false } });
     await agent.saveAgentSettings(db, { market: p.market, keywords: null, max_new: 12, keyword_agent_enabled: i >= 3 });
     const ledgerFrom = (await db.queryOne('SELECT COALESCE(MAX(id), 0) AS id FROM llm_ledger')).id;
     const snapFrom = (await db.queryOne('SELECT COALESCE(MAX(id), 0) AS id FROM roi_snapshots')).id;

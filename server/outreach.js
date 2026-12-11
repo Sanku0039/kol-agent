@@ -10,7 +10,7 @@
 const o = require('./outreach-email');
 const priority = require('./priority');
 const { mapLimit } = require('./llm-fit-review');
-const { extractContacts, isGenericEmail } = require('./contact-extract');
+const { extractContacts, isGenericEmail, isTypoEmail } = require('./contact-extract');
 const { getSetting, patchSetting } = require('./settings');
 const { listCandidates } = require('./channels');
 const { completeFor } = require('./channel-work');
@@ -31,20 +31,35 @@ function cleanAutoPaused(raw) {
   return out;
 }
 
+/**
+ * One switch per market. Before, each was one switch for all of them: an old
+ * value counts for the markets that were sending under it, and the others
+ * get the careful position, so switching one on later sends nothing unseen.
+ */
+function marketSwitch(byMarket, old, careful, sending) {
+  const given = byMarket && typeof byMarket === 'object' ? byMarket : null;
+  return Object.fromEntries(o.MARKETS.map(m => [m,
+    given ? (typeof given[m] === 'boolean' ? given[m] : careful)
+      : typeof old === 'boolean' ? (sending.includes(m) ? old : careful)
+        : false]));
+}
+
 function cleanOutreachSettings(raw = {}) {
   const s = raw && typeof raw === 'object' ? raw : {};
+  const sending = Array.isArray(s.send_markets) ? o.MARKETS.filter(m => s.send_markets.includes(m)) : [...o.MARKETS];
   return {
     brief: o.cleanBrief(s.brief),
     // A market's own contact (name, title, WhatsApp, Telegram, From name); null = the one in the brief.
     contacts_by_market: o.cleanContacts(s.contacts_by_market),
-    // On: a draft is only sent after a person marked it as reviewed.
-    require_review: !!s.require_review,
-    auto_send: !!s.auto_send,
+    // { IN: true }: a draft of this market is only sent after a person marked it as reviewed.
+    require_review_by_market: marketSwitch(s.require_review_by_market, s.require_review, true, sending),
+    // { IN: true }: new clean drafts of this market go on the schedule by themselves.
+    auto_send_by_market: marketSwitch(s.auto_send_by_market, s.auto_send, false, sending),
     daily_cap: Math.max(1, Math.min(200, parseInt(s.daily_cap, 10) || 40)),
     // How many the "send" button releases at a time, per Gmail.
     batch_size: Math.max(1, Math.min(50, parseInt(s.batch_size, 10) || 5)),
     // Paused markets keep their drafts; nothing of theirs is sent.
-    send_markets: Array.isArray(s.send_markets) ? o.MARKETS.filter(m => s.send_markets.includes(m)) : [...o.MARKETS],
+    send_markets: sending,
     first_batch_sent: !!s.first_batch_sent,
     // Markets the bounce rule switched off: { IN: { at, day, count, names } }. Gone once a person switches the market on again.
     auto_paused: cleanAutoPaused(s.auto_paused),
@@ -58,7 +73,17 @@ async function getOutreachSettings(db) {
 }
 
 async function saveOutreachSettings(db, patch) {
-  await patchSetting(db, 'outreach', patch);
+  const raw = await getSetting(db, 'outreach', {});
+  const keep = {};
+  // Still the old switch for all markets: settle what it means per market
+  // now, before send_markets changes. The old one is left in the careful
+  // position, for code from before this change.
+  for (const [k, careful] of [['auto_send', false], ['require_review', true]]) {
+    if (typeof raw?.[k] !== 'boolean' || raw[`${k}_by_market`]) continue;
+    keep[`${k}_by_market`] = cleanOutreachSettings(raw)[`${k}_by_market`];
+    keep[k] = careful;
+  }
+  await patchSetting(db, 'outreach', { ...keep, ...patch });
   return getOutreachSettings(db);
 }
 
@@ -78,13 +103,22 @@ async function saveContacts(db, channelId, ev) {
 
 /**
  * The address we would write to: one the operator typed, else the first public
- * one that is the creator's own. A shared mailbox (info@, support@…) is not.
+ * one that is the creator's own. A shared mailbox (info@, support@…) is not,
+ * and one with a misspelt mail service (gmail.co) waits for a person.
  */
 function outreachEmailOf(row) {
   if (row.manual_email) return { email: row.manual_email, source: 'manual' };
   const c = typeof row.contacts === 'string' ? parseJson(row.contacts, null) : row.contacts;
-  const e = c?.emails?.find(x => !isGenericEmail(x.value))?.value;
+  const e = c?.emails?.find(x => !isGenericEmail(x.value) && !isTypoEmail(x.value))?.value;
   return e ? { email: e, source: 'public' } : { email: null, source: null };
+}
+
+/** The address with a misspelt mail service, when that is all that was found. */
+function typoEmailOf(row) {
+  if (outreachEmailOf(row).email) return null;
+  const c = typeof row.contacts === 'string' ? parseJson(row.contacts, null) : row.contacts;
+  // Contacts stored before this check have it among the others.
+  return [...(c?.typo_emails || []), ...(c?.emails || [])].find(x => isTypoEmail(x.value))?.value || null;
 }
 
 /**
@@ -156,9 +190,9 @@ async function sentAddresses(db) {
 function draftBlocks(settings, { country, body, approved_at, to_email, manual_email }) {
   return [
     // An address the operator typed in is their decision.
-    ...(isGenericEmail(to_email) && addr(to_email) !== addr(manual_email) ? ['generic_email'] : []),
+    ...(addr(to_email) === addr(manual_email) ? [] : isTypoEmail(to_email) ? ['typo_email'] : isGenericEmail(to_email) ? ['generic_email'] : []),
     ...(o.wrongContact(body, settings.brief, settings.contacts_by_market, o.marketOf(country)) ? ['wrong_contact'] : []),
-    ...(settings.require_review && !approved_at ? ['not_reviewed'] : []),
+    ...(settings.require_review_by_market?.[o.marketOf(country)] && !approved_at ? ['not_reviewed'] : []),
   ];
 }
 
@@ -168,8 +202,8 @@ function draftBlocks(settings, { country, body, approved_at, to_email, manual_em
  * and countries without a Gmail stay drafts. One email per address: a draft
  * to an address already sent to, or already on the schedule (or picked
  * earlier in this batch), is skipped and stays a draft. So is one that does
- * not carry its market's own contact, goes to a shared mailbox, or
- * (require_review) is not reviewed.
+ * not carry its market's own contact, goes to a shared mailbox or a
+ * misspelt address, or (require_review_by_market) is not reviewed.
  * @returns {Array<{email_id, at, sender}>} with .skipped: [{ email_id, reason }]
  */
 async function scheduleOutreach(deps, emailIds, { limit, now = new Date() } = {}) {
@@ -365,18 +399,20 @@ async function draftOutreach(deps, rows) {
       });
       usage.drafted++;
       if (r.issues.length) usage.flagged++;
-      else ready.push(emailId);
+      else ready.push({ id: emailId, market: o.marketOf(row.country) });
     } catch (e) {
       usage.errors++;
       await setDraftState(db, row.id, { status: 'error', error: String(e.message || e).slice(0, 500) });
     }
   });
-  // Once a person has checked the first batch, new clean drafts go straight on.
-  const scheduled = settings.auto_send ? await scheduleOutreach(deps, ready) : [];
+  // In a market with auto-send on, new clean drafts go straight on. Read
+  // again: writing takes minutes, and it may have been switched off since.
+  const { auto_send_by_market: auto } = await getOutreachSettings(db);
+  const scheduled = await scheduleOutreach(deps, ready.filter(x => auto[x.market]).map(x => x.id));
   return { ...usage, ready: ready.length, scheduled: scheduled.length };
 }
 
 module.exports = {
-  cleanOutreachSettings, getOutreachSettings, saveOutreachSettings, saveContacts, outreachEmailOf, marketSenders,
+  cleanOutreachSettings, getOutreachSettings, saveOutreachSettings, saveContacts, outreachEmailOf, typoEmailOf, marketSenders,
   unscheduleMarkets, pauseForBounces, recheckDrafts, dailySummaries, sendsTodayBySender, outreachToday, scheduleOutreach, draftBlocks, sentAddresses, draftOutreach, markDrafting, setDraftState, todayUtc,
 };

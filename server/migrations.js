@@ -342,7 +342,7 @@ function v6(raw) {
  * v7: which drafts a person has reviewed.
  *   drafts.approved_at  when a person marked the draft as fine to send;
  *                       NULL = not reviewed. Cleared when it is rewritten.
- * Checked only when the outreach setting require_review is on.
+ * Checked only when the outreach setting require_review_by_market is on for the market.
  */
 function v7(raw) {
   addColumn(raw, 'drafts', 'approved_at TEXT');

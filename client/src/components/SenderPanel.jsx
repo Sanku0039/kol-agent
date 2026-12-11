@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { api } from '../api/client';
 import { useToast } from './Toast';
-import { MARKETS } from '../utils/kolStage';
+import { MARKETS, autoSendText } from '../utils/kolStage';
 
 // Sending Gmails. Each country sends only from the Gmail assigned to it, and
 // a Gmail belongs to one country: a country without one keeps its emails as
@@ -70,7 +70,7 @@ export default function SenderPanel({ data, t, onChanged }) {
         <span style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
           {t('outreach.sender_line_per_gmail', { cap: settings.daily_cap })}
           {' · '}
-          {settings.auto_send ? t('outreach.auto_on') : t('outreach.auto_off')}
+          {autoSendText(settings, t)}
         </span>
       </div>
 

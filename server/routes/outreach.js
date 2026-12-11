@@ -36,6 +36,8 @@ function itemOf(r, e) {
     contacts_checked: !!contacts,
     // Only a shared mailbox (info@, support@…) was found: a person has to look for the creator's own.
     generic_email: email ? null : contacts?.generic_emails?.[0]?.value || null,
+    // Only an address with a misspelt mail service (gmail.co): a person decides what it should be.
+    typo_email: out.typoEmailOf(r),
     primary_channel: contacts?.primary?.channel || null,
     whatsapp: contacts?.whatsapp?.find(w => w.how !== 'phone')?.value || null,
     whatsapp_draft: r.whatsapp_draft,
@@ -125,8 +127,11 @@ module.exports = function outreachRoutes(deps) {
     const patch = {};
     if (b.brief && typeof b.brief === 'object') patch.brief = o.cleanBrief(b.brief);
     if (b.contacts_by_market && typeof b.contacts_by_market === 'object') patch.contacts_by_market = o.cleanContacts({ ...before.contacts_by_market, ...b.contacts_by_market });
-    if (typeof b.require_review === 'boolean') patch.require_review = b.require_review;
-    if (typeof b.auto_send === 'boolean') patch.auto_send = b.auto_send;
+    // Per market only: one switch for all would cover markets nobody meant.
+    if (b.require_review !== undefined || b.auto_send !== undefined) throw fail('PER_MARKET_ONLY', 'Use auto_send_by_market / require_review_by_market; reload the page');
+    for (const k of ['require_review_by_market', 'auto_send_by_market']) {
+      if (b[k] && typeof b[k] === 'object') patch[k] = { ...before[k], ...Object.fromEntries(o.MARKETS.filter(m => typeof b[k][m] === 'boolean').map(m => [m, b[k][m]])) };
+    }
     if (b.daily_cap !== undefined) patch.daily_cap = b.daily_cap;
     if (b.batch_size !== undefined) patch.batch_size = b.batch_size;
     if (Array.isArray(b.send_markets)) {
@@ -151,7 +156,9 @@ module.exports = function outreachRoutes(deps) {
     // Queued emails of a market that was paused, or whose Gmail changed, go
     // back to draft; the changed ones are planned again under the new Gmail.
     const paused = before.send_markets.filter(m => !saved.send_markets.includes(m));
-    const affected = [...new Set([...paused, ...changed])];
+    // So do those of a market that now asks for a review; the reviewed ones are planned again.
+    const nowReviewed = o.MARKETS.filter(m => saved.require_review_by_market[m] && !before.require_review_by_market[m]);
+    const affected = [...new Set([...paused, ...changed, ...nowReviewed])];
     let replanned = 0;
     if (affected.length) {
       const ids = await out.unscheduleMarkets(db, affected);
@@ -211,7 +218,7 @@ module.exports = function outreachRoutes(deps) {
   }));
 
   // The operator approves a batch (the first one after reading it) and may
-  // switch on auto-send for everything drafted afterwards.
+  // switch on auto-send for what is drafted afterwards in the markets just sent.
   r.post('/send', handle(async (req) => {
     const settings = await out.getOutreachSettings(db);
     if (!(await out.marketSenders(deps, settings)).any) throw fail('NO_SENDER', 'No country has a sending Gmail yet');
@@ -220,7 +227,10 @@ module.exports = function outreachRoutes(deps) {
     const scheduled = await out.scheduleOutreach(deps, ids, { limit: settings.batch_size });
     const patch = { first_batch_sent: true };
     const skipped = scheduled.skipped || [];
-    if (req.body?.enable_auto === true) patch.auto_send = true;
+    if (req.body?.enable_auto === true && scheduled.length) {
+      const sentNow = (await db.query(`SELECT DISTINCT c.country FROM emails e JOIN channels c ON c.id = e.channel_id WHERE e.id IN (${inList(scheduled)})`, scheduled.map(x => x.email_id))).rows.map(x => o.marketOf(x.country));
+      patch.auto_send_by_market = { ...settings.auto_send_by_market, ...Object.fromEntries(sentNow.map(m => [m, true])) };
+    }
     return {
       scheduled: scheduled.length,
       skipped_duplicates: skipped.length,
@@ -297,7 +307,7 @@ module.exports = function outreachRoutes(deps) {
     if (row.email_id && row.email_status === 'draft') await db.exec('UPDATE emails SET to_email = ? WHERE id = ?', [email, row.email_id]);
     const settings = await out.getOutreachSettings(db);
     let drafting = false;
-    if (settings.auto_send && llm.isConfigured() && !row.email_id && o.marketOf(row.country)) {
+    if (settings.auto_send_by_market[o.marketOf(row.country)] && llm.isConfigured() && !row.email_id && o.marketOf(row.country)) {
       await out.markDrafting(db, [row.id]);
       tasks.run('manual-email draft', () => out.draftOutreach(deps, [{ ...row, manual_email: email }]));
       drafting = true;

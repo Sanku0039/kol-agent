@@ -37,6 +37,32 @@ const EMAIL_BLOCK = /@(?:example\.|youtube\.com$|google\.com$)/i;
 const GENERIC_EMAIL = /^(?:customer[._-]?(?:care|support|service|services)|support|info|help|help[._-]?desk|(?:do[._-]?not|no)[._-]?reply|privacy|abuse|legal)(?:\+[^@]*)?@/i;
 const isGenericEmail = (email) => GENERIC_EMAIL.test(String(email || '').trim());
 
+// The mail services creators use, and real services whose name is one letter away.
+const MAIL_DOMAINS = ['gmail.com', 'yahoo.com', 'hotmail.com', 'outlook.com', 'icloud.com'];
+const REAL_LOOKALIKES = new Set(['mail.com', 'email.com', 'ymail.com', 'cloud.com']);
+
+/** One letter added, left out, changed, or two neighbours swapped. */
+function oneSlipApart(a, b) {
+  let i = 0;
+  while (i < a.length && i < b.length && a[i] === b[i]) i++;
+  const x = a.slice(i);
+  const y = b.slice(i);
+  return x.slice(1) === y || x === y.slice(1) || x.slice(1) === y.slice(1)
+    || (x.length > 1 && x[0] === y[1] && x[1] === y[0] && x.slice(2) === y.slice(2));
+}
+
+/**
+ * An address whose mail service is almost certainly misspelt (gmail.co,
+ * gmial.com, gmai.com). Never corrected here and never written to: a person
+ * decides what the creator meant.
+ */
+function isTypoEmail(email) {
+  const domain = String(email || '').trim().toLowerCase().split('@')[1] || '';
+  if (!domain || MAIL_DOMAINS.includes(domain) || REAL_LOOKALIKES.has(domain)) return false;
+  // Gmail has no other ending: gmail.in, gmail.con, gmail.com.pk…
+  return domain.startsWith('gmail.') || MAIL_DOMAINS.some(d => oneSlipApart(domain, d));
+}
+
 /** Normalise a South Asian mobile to +E.164, or null if it isn't one. */
 function normalizePhone(raw) {
   let d = String(raw || '').replace(/\D/g, '');
@@ -59,6 +85,7 @@ function pushUnique(list, value, where, extra = {}) {
  * @returns {{
  *   emails: Array<{value,where}>,          // the creator's own
  *   generic_emails: Array<{value,where}>,  // shared mailboxes, never written to
+ *   typo_emails: Array<{value,where}>,     // misspelt mail service, for a person to check
  *   whatsapp: Array<{value,where,how:'link'|'labeled'|'phone'}>,
  *   whatsapp_groups: Array<{value,where}>,
  *   telegram: Array<{value,where}>,
@@ -73,7 +100,7 @@ function extractContacts(sources) {
     .filter(s => s && s.text)
     .sort((a, b) => (a.where === 'about' ? 0 : 1) - (b.where === 'about' ? 0 : 1));
 
-  const out = { emails: [], generic_emails: [], whatsapp: [], whatsapp_groups: [], telegram: [], instagram: [] };
+  const out = { emails: [], generic_emails: [], typo_emails: [], whatsapp: [], whatsapp_groups: [], telegram: [], instagram: [] };
 
   for (const { where, text } of ordered) {
     const s = String(text);
@@ -86,7 +113,7 @@ function extractContacts(sources) {
     }
     for (const m of s.matchAll(EMAIL_RE)) {
       const e = m[0].toLowerCase().replace(/\.$/, '');
-      if (!EMAIL_BLOCK.test(e)) pushUnique(isGenericEmail(e) ? out.generic_emails : out.emails, e, where);
+      if (!EMAIL_BLOCK.test(e)) pushUnique(isTypoEmail(e) ? out.typo_emails : isGenericEmail(e) ? out.generic_emails : out.emails, e, where);
     }
 
     // Phone numbers: drop URLs first so referral codes and IDs inside links
@@ -130,4 +157,4 @@ function waLink(e164, text) {
   return `https://wa.me/${digits}${text ? `?text=${encodeURIComponent(text)}` : ''}`;
 }
 
-module.exports = { isGenericEmail, extractContacts, normalizePhone, waLink };
+module.exports = { isGenericEmail, isTypoEmail, extractContacts, normalizePhone, waLink };

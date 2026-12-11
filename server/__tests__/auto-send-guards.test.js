@@ -13,6 +13,9 @@ const { createSecrets } = require('../secrets');
 const { createMailer } = require('../mailer');
 const { processDue, recoverStuck } = require('../send-queue');
 const rs = require('../reply-sync');
+const { isTypoEmail, extractContacts } = require('../contact-extract');
+const { getSetting, patchSetting } = require('../settings');
+const { candidatesByIds } = require('../channels');
 const o = require('../outreach-email');
 const out = require('../outreach');
 
@@ -67,7 +70,7 @@ after(async () => { await t.close(); });
 beforeEach(async () => {
   mails = [];
   for (const tb of ['replies', 'drafts', 'emails', 'channels', 'settings']) await db.exec(`DELETE FROM ${tb}`);
-  await out.saveOutreachSettings(db, { send_markets: ['IN', 'PK'], sender_by_market: { IN: 'env' }, auto_send: true });
+  await out.saveOutreachSettings(db, { send_markets: ['IN', 'PK'], sender_by_market: { IN: 'env' }, auto_send_by_market: { IN: true } });
 });
 const add = async (id, { status = 'draft', country = 'IN', ...x } = {}) => {
   await db.exec('INSERT INTO channels (id, url, name, country, recent_titles, created_at) VALUES (?, ?, ?, ?, ?, ?)', [id, `u-${id}`, `Creator ${id}`, country, JSON.stringify(TITLES), '2026-12-01T00:00:00Z']);
@@ -128,6 +131,66 @@ test('a reply to an email of unclear status settles that it went out', async () 
   await sync([{ messageId: '<r1>', from: 'a@creators.test', subject: 'Re', date: '2026-12-11T06:00:00.000Z', text: 'Yes' }], '2026-12-11T06:05:00Z');
   const e = await db.queryOne("SELECT status, sent_at FROM emails WHERE id = 'e-a'");
   assert.deepEqual({ ...e }, { status: 'replied', sent_at: '2026-12-11T05:00:00.000Z' });
+});
+
+test('the old switches for all markets count only for the markets sending under them', async () => {
+  const old = { send_markets: ['IN'], auto_send: true, require_review: false };
+  const want = [{ PK: false, IN: true, BD: false }, { PK: true, IN: false, BD: true }];
+  const s = out.cleanOutreachSettings(old);
+  assert.deepEqual([s.auto_send_by_market, s.require_review_by_market], want);
+  // Switching a market on later must not hand it the old switch.
+  await db.exec('DELETE FROM settings');
+  await patchSetting(db, 'outreach', old);
+  const after = (await t.call('PUT', '/outreach/settings', { send_markets: ['IN', 'PK'] })).body;
+  assert.deepEqual([after.send_markets, after.auto_send_by_market, after.require_review_by_market], [['PK', 'IN'], ...want]);
+  const raw = await getSetting(db, 'outreach');
+  assert.deepEqual([raw.auto_send, raw.require_review], [false, true], 'code from before reads the careful position');
+  // A new install: nothing goes out by itself.
+  assert.deepEqual(out.cleanOutreachSettings({}).auto_send_by_market, { PK: false, IN: false, BD: false });
+  for (const b of [{ auto_send: true }, { require_review: false }]) assert.equal((await t.call('PUT', '/outreach/settings', b)).body.code, 'PER_MARKET_ONLY');
+});
+
+test('new drafts go out by themselves only in the markets switched to that', async () => {
+  const body = `Hi there, I liked your earning videos.${WORDS}`;
+  const llm = fakeLlm(() => JSON.stringify({ subject: 'A video idea', body, whatsapp: 'Hi' }));
+  await out.saveOutreachSettings(db, { send_markets: ['IN', 'PK'], sender_by_market: { IN: 'env', PK: 'env' }, auto_send_by_market: { IN: true, PK: false }, require_review_by_market: { IN: false, PK: true } });
+  for (const [id, country] of [['i', 'IN'], ['p', 'PK']]) {
+    await add(id, { country });
+    await db.exec('DELETE FROM emails WHERE channel_id = ?', [id]);
+    await db.exec('UPDATE channels SET manual_email = ? WHERE id = ?', [`${id}@creators.test`, id]);
+  }
+  const r = await out.draftOutreach({ ...t.deps, llm }, await candidatesByIds(db, ['i', 'p']));
+  assert.deepEqual([r.drafted, r.flagged, r.scheduled], [2, 0, 1]);
+  const now = Object.fromEntries((await db.query('SELECT channel_id, status FROM emails')).rows.map(e => [e.channel_id, e.status]));
+  assert.deepEqual(now, { i: 'scheduled', p: 'draft' });
+  // Asked for by hand, the unreviewed Pakistan draft still waits.
+  const pk = await db.queryOne("SELECT id FROM emails WHERE channel_id = 'p'");
+  assert.deepEqual((await out.scheduleOutreach(t.deps, [pk.id])).skipped.map(x => x.reason), ['not_reviewed']);
+  // India asks for a review from now on: what was queued unseen comes back.
+  await t.call('PUT', '/outreach/settings', { require_review_by_market: { IN: true } });
+  assert.equal((await db.queryOne("SELECT status FROM emails WHERE channel_id = 'i'")).status, 'draft');
+});
+
+test('a misspelt mail service is never written to or corrected; the operator decides', async () => {
+  for (const e of ['a@gmail.co', 'a@gmial.com', 'a@gmai.com', 'a@gmail.con', 'a@gmail.in', 'a@yaho.com', 'a@hotmial.com', 'a@outlok.com', 'A@GMAIL.CO ']) assert.ok(isTypoEmail(e), e);
+  for (const e of ['a@gmail.com', 'a@ymail.com', 'a@mail.com', 'a@email.com', 'a@yahoo.co.in', 'a@yahoo.in', 'a@hotmail.co.uk', 'a@live.com', 'a@gmx.com', 'a@creator.in', '', null]) assert.ok(!isTypoEmail(e), String(e));
+  const c = extractContacts([{ where: 'about', text: 'Business: creator@gmail.co' }]);
+  assert.deepEqual([c.emails, c.typo_emails.map(x => x.value), c.primary.channel], [[], ['creator@gmail.co'], 'none']);
+
+  await add('a', { to_email: 'creator@gmail.co' });
+  await add('n');
+  await db.exec("DELETE FROM emails WHERE channel_id = 'n'");
+  // Stored before this check: the address is still in the ordinary list.
+  for (const id of ['a', 'n']) await db.exec('INSERT OR REPLACE INTO channel_contacts (channel_id, data, primary_channel, checked_at) VALUES (?, ?, ?, ?)', [id, JSON.stringify({ emails: [{ value: 'creator@gmail.co', where: 'about' }] }), 'email', '2026-12-01T00:00:00Z']);
+  const items = (await t.call('GET', '/outreach/overview')).body.items;
+  const get = (id) => items.find(i => i.channel_id === id);
+  assert.deepEqual([get('n').email, get('n').typo_email], [null, 'creator@gmail.co']);
+  assert.deepEqual(get('a').draft_issues, ['typo_email']);
+  assert.deepEqual((await out.scheduleOutreach(t.deps, ['e-a'])).skipped.map(x => x.reason), ['typo_email']);
+  await t.call('POST', '/outreach/channels/a/manual-email', { email: 'creator@gmail.com' });
+  const r = await out.scheduleOutreach(t.deps, ['e-a']);
+  assert.equal(r.length, 1);
+  assert.equal((await db.queryOne("SELECT to_email FROM emails WHERE id = 'e-a'")).to_email, 'creator@gmail.com');
 });
 
 test('daily summary: per UTC day, newest first, with what is still to go today', async () => {

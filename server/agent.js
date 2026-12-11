@@ -439,7 +439,7 @@ function agentSteps(deps, settings, runId) {
       const waiting = rows.filter(r => r.email_status === 'draft').length;
       const reason = !sender.configured ? 'no_sender'
         : !settingsOut.send_markets.includes(settings.market) ? 'market_paused'
-          : !settingsOut.auto_send ? 'needs_confirmation'
+          : !settingsOut.auto_send_by_market[settings.market] || settingsOut.require_review_by_market[settings.market] ? 'needs_confirmation'
             : waiting ? 'flagged_or_other_market' : null;
       return {
         count: queued,
