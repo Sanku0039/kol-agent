@@ -19,6 +19,18 @@ const { newId, nowIso, parseJson } = require('./util');
 
 const DRAFT_CONCURRENCY = 4;
 
+// This many bounced emails of one market in one UTC day stop its sending.
+const BOUNCES_TO_PAUSE = 2;
+
+function cleanAutoPaused(raw) {
+  const out = {};
+  for (const m of o.MARKETS) {
+    const p = raw && typeof raw === 'object' ? raw[m] : null;
+    if (p && typeof p === 'object' && p.day) out[m] = { at: p.at || null, day: String(p.day), count: Number(p.count) || 0, names: (Array.isArray(p.names) ? p.names : []).map(String).slice(0, 10) };
+  }
+  return out;
+}
+
 function cleanOutreachSettings(raw = {}) {
   const s = raw && typeof raw === 'object' ? raw : {};
   return {
@@ -34,6 +46,8 @@ function cleanOutreachSettings(raw = {}) {
     // Paused markets keep their drafts; nothing of theirs is sent.
     send_markets: Array.isArray(s.send_markets) ? o.MARKETS.filter(m => s.send_markets.includes(m)) : [...o.MARKETS],
     first_batch_sent: !!s.first_batch_sent,
+    // Markets the bounce rule switched off: { IN: { at, day, count, names } }. Gone once a person switches the market on again.
+    auto_paused: cleanAutoPaused(s.auto_paused),
     // Each country's Gmail: a mailbox id or 'env'. null = that country does not send.
     sender_by_market: o.cleanSenderMap(s.sender_by_market),
   };
@@ -97,8 +111,11 @@ const todayUtc = (now = new Date()) => now.toISOString().slice(0, 10);
 async function bookedSince(db, day) {
   return (await db.query(
     `SELECT sender_key, status, scheduled_at, sent_at FROM emails
-     WHERE status IN ('scheduled', 'sending') OR sent_at >= ?`,
-    [day]
+     WHERE status IN ('scheduled', 'sending') OR sent_at >= ?
+     UNION ALL
+     -- May have gone out: counts toward the cap of the day it was tried.
+     SELECT sender_key, status, scheduled_at, last_attempt_at AS sent_at FROM emails WHERE status = 'needs_check' AND last_attempt_at >= ?`,
+    [day, day]
   )).rows;
 }
 
@@ -122,14 +139,14 @@ async function outreachToday(db, now = new Date()) {
 const addr = (s) => String(s || '').trim().toLowerCase();
 
 /**
- * Addresses that already have an email sent successfully (sent or replied):
- * lower-cased address → the first sent_at. Such an address is never emailed
+ * Addresses that already have an email sent (sent, replied, or possibly sent:
+ * needs_check): lower-cased address → the first sent_at. Such an address is never emailed
  * again, whichever channel the new draft belongs to.
  */
 async function sentAddresses(db) {
   const rows = (await db.query(
-    `SELECT lower(trim(to_email)) AS addr, MIN(sent_at) AS sent_at FROM emails
-     WHERE to_email IS NOT NULL AND (sent_at IS NOT NULL OR status IN ('sent', 'replied'))
+    `SELECT lower(trim(to_email)) AS addr, MIN(COALESCE(sent_at, last_attempt_at)) AS sent_at FROM emails
+     WHERE to_email IS NOT NULL AND (sent_at IS NOT NULL OR status IN ('sent', 'replied', 'needs_check'))
      GROUP BY lower(trim(to_email))`
   )).rows;
   return new Map(rows.map(r => [r.addr, r.sent_at]));
@@ -212,6 +229,79 @@ async function scheduleOutreach(deps, emailIds, { limit, now = new Date() } = {}
   return result;
 }
 
+/** Queued emails of these markets go back to draft. Returns their ids. */
+async function unscheduleMarkets(db, markets) {
+  const ids = (await db.query(
+    "SELECT e.id, c.country FROM emails e JOIN channels c ON c.id = e.channel_id WHERE e.status = 'scheduled'"
+  )).rows.filter(x => markets.includes(o.marketOf(x.country))).map(x => x.id);
+  if (ids.length) await db.exec(`UPDATE emails SET status = 'draft', scheduled_at = NULL WHERE status = 'scheduled' AND id IN (${inList(ids)})`, ids);
+  return ids;
+}
+
+/**
+ * Bounces hurt the sending Gmail, so a market with BOUNCES_TO_PAUSE bounced
+ * emails in one UTC day is switched off and its queue goes back to draft.
+ * Only a person switches it on again.
+ * @param {Array<{market, day}>} hits  market and UTC day of bounces just recorded
+ * @returns {string[]} markets switched off
+ */
+async function pauseForBounces(db, hits, { now = new Date() } = {}) {
+  const off = [];
+  for (const { market, day } of hits) {
+    const settings = await getOutreachSettings(db);
+    if (!settings.send_markets.includes(market)) continue;
+    const names = (await db.query(
+      `SELECT DISTINCT e.id, c.name FROM replies r JOIN emails e ON e.id = r.email_id JOIN channels c ON c.id = e.channel_id
+       WHERE r.direction = 'bounce' AND c.country = ? AND substr(r.received_at, 1, 10) = ?`, [market, day]
+    )).rows.map(r => r.name);
+    if (names.length < BOUNCES_TO_PAUSE) continue;
+    // Settings first: nothing new is queued while the old queue is cleared.
+    await saveOutreachSettings(db, {
+      send_markets: settings.send_markets.filter(m => m !== market),
+      auto_paused: { ...settings.auto_paused, [market]: { at: now.toISOString(), day, count: names.length, names } },
+    });
+    await unscheduleMarkets(db, [market]);
+    off.push(market);
+  }
+  return off;
+}
+
+/** Run the checks of today on drafts already written. Ones a person reviewed or edited are left alone. */
+async function recheckDrafts(db, market) {
+  const rows = (await listCandidates(db, "email_status = 'draft'")).filter(r => o.marketOf(r.country) === market && !r.draft_approved_at);
+  const out = [];
+  for (const r of rows) {
+    const e = await db.queryOne('SELECT subject, body FROM emails WHERE id = ?', [r.email_id]);
+    const main = o.splitBody(e.body)?.main ?? e.body;
+    const issues = o.lintDraft({ subject: e.subject, body: main, whatsapp: r.whatsapp_draft }, { country: r.country, recent_titles: r.recent_titles || [] });
+    out.push({ channel_id: r.id, email_id: r.email_id, name: r.channel_name, country: r.country, issues, text: `${e.subject}\n${main}\n${r.whatsapp_draft || ''}`, body: e.body, to_email: r.to_email, manual_email: r.manual_email, recent_titles: r.recent_titles || [] });
+  }
+  return out;
+}
+
+/**
+ * What went out, per UTC day, newest first: channel, subject and the first
+ * two sentences. `left` = emails still to go that day; 0 = the day is done.
+ */
+async function dailySummaries(db, { days = 7, now = new Date() } = {}) {
+  const today = todayUtc(now);
+  const from = o.utcDay(new Date(now.getTime() - (days - 1) * 86400000));
+  const rows = (await db.query(
+    `SELECT e.id, e.subject, e.body, e.status, e.error, COALESCE(e.sent_at, e.last_attempt_at) AS at, c.name, c.country, c.url
+     FROM emails e JOIN channels c ON c.id = e.channel_id
+     WHERE (e.sent_at >= ? OR (e.status = 'needs_check' AND e.last_attempt_at >= ?)) ORDER BY at`, [from, from]
+  )).rows;
+  const left = (await db.query("SELECT status, scheduled_at FROM emails WHERE status IN ('scheduled', 'sending')")).rows
+    .filter(r => r.status === 'sending' || o.utcDay(r.scheduled_at) <= today).length;
+  const byDay = new Map();
+  for (const r of rows) {
+    const day = o.utcDay(r.at);
+    if (!byDay.has(day)) byDay.set(day, []);
+    byDay.get(day).push({ id: r.id, channel_name: r.name, channel_url: r.url, country: r.country, subject: r.subject, opening: o.openingOf(r.body), status: r.status, error: r.error, at: r.at });
+  }
+  return [...byDay].sort((a, b) => b[0].localeCompare(a[0])).map(([day, items]) => ({ day, left: day === today ? left : 0, items }));
+}
+
 async function setDraftState(db, channelId, fields) {
   const cur = await db.queryOne('SELECT channel_id FROM drafts WHERE channel_id = ?', [channelId]);
   const at = nowIso();
@@ -288,5 +378,5 @@ async function draftOutreach(deps, rows) {
 
 module.exports = {
   cleanOutreachSettings, getOutreachSettings, saveOutreachSettings, saveContacts, outreachEmailOf, marketSenders,
-  sendsTodayBySender, outreachToday, scheduleOutreach, draftBlocks, sentAddresses, draftOutreach, markDrafting, setDraftState, todayUtc,
+  unscheduleMarkets, pauseForBounces, recheckDrafts, dailySummaries, sendsTodayBySender, outreachToday, scheduleOutreach, draftBlocks, sentAddresses, draftOutreach, markDrafting, setDraftState, todayUtc,
 };

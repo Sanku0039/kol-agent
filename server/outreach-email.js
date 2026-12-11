@@ -176,7 +176,8 @@ Rules for the email:
 - Plain, friendly English that reads well in South Asia. Plain text, no markdown, no emoji.
 - Subject: at most 8 words, specific to this creator. No ALL CAPS, no "$", no "free money", no clickbait.
 - Body: 80-130 words. Start with "Hi <channel name>,". Open with a genuine, specific observation about the creator's recent videos. Then one or two sentences on what ${b.app_name} is and how users get paid. ${askLine}
-- Never mention or ask about any price, rate, budget, fee, amount or currency; the details are discussed later on chat. This includes amounts from their own video titles: write "your withdrawal proof video", not "your Rs 460 withdrawal video".
+- Never mention or ask about any price, rate, budget, fee, amount or currency; the details are discussed later on chat. This includes amounts from their own video titles: leave the amount out when you mention such a video.
+- Only mention a video that is in recent_video_titles below. Never say they made a kind of video (a payment proof, a review, a tutorial) that none of those titles shows.
 - Only compliment videos about legitimate earning apps, online skills or tutorials. Never mention gambling, betting, casino, colour-prediction, crypto/USDT or "double your money" investment videos; if those are all they post, compliment their step-by-step teaching style in general terms.
 - Address the creator by their channel name. Never leave placeholders like [Name] or {link}.
 - Do NOT write a greeting sign-off, signature or unsubscribe line; those are added afterwards.
@@ -219,8 +220,49 @@ const WALLETS = {
   BD: /b\s?kash|\bnagad\b/i,
 };
 
-/** Problems that keep a draft out of automatic sending. */
-function lintDraft({ subject, body, whatsapp }, { country } = {}) {
+// Letters, digits and combining marks only, so case, spacing, quotes, emoji
+// and punctuation never decide whether two titles are the same.
+const titleWords = (s) => String(s || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}\p{M}]+/gu, ' ').trim();
+
+/**
+ * Text in quotation marks that reads like a video title: two words or more,
+ * or one long one. An apostrophe inside a word is not a quotation mark.
+ */
+function quotedTitles(text) {
+  const s = String(text || '');
+  const found = [
+    ...s.matchAll(/["“”„«]([^"“”„«»\n]{2,200})["“”»]/g),
+    ...s.matchAll(/(?<![\p{L}\p{N}\p{M}])['‘]([^\n"“”]{2,200}?)['’](?![\p{L}\p{N}\p{M}])/gu),
+  ].map(m => m[1].trim());
+  return [...new Set(found)].filter(q => { const w = titleWords(q); return w.includes(' ') || w.length >= 12; });
+}
+
+// The video models like to invent, without quoting it: "your withdrawal proof video".
+const PROOF_CLAIM_RE = /\b(?:live )?(?:withdraw(?:al)?|payment|payout|earnings?)s?[ -]proofs?\b/i;
+const PROOF_TITLE_RE = /proof|withdraw|payout|प्रूफ|विड्रॉ|প্রুফ|প্রমাণ|উইথড্র|پروف|ثبوت/i;
+
+/**
+ * Videos the text claims that the channel's recent titles do not show:
+ * quoted titles that are not (part of) one of them, and a payment or
+ * withdrawal proof when no title mentions one.
+ */
+function unverifiedTitles(text, recentTitles) {
+  const titles = Array.isArray(recentTitles) ? recentTitles : [];
+  const known = titles.map(t => ` ${titleWords(t)} `);
+  const proof = PROOF_CLAIM_RE.exec(String(text || ''));
+  const invented = proof && !titles.some(t => PROOF_TITLE_RE.test(t)) ? [proof[0]] : [];
+  return invented.concat(quotedTitles(text).filter((q) => {
+    // "How to earn … without investment": every part, in one and the same title.
+    const parts = q.split(/…|\.{3,}/).map(titleWords).filter(Boolean);
+    return !known.some(t => parts.every(p => t.includes(` ${p} `)));
+  }));
+}
+
+/**
+ * Problems that keep a draft out of automatic sending. With recent_titles
+ * given (an empty list too), every video the draft claims must be among them.
+ */
+function lintDraft({ subject, body, whatsapp }, { country, recent_titles } = {}) {
   const issues = [];
   const all = `${subject}\n${body}\n${whatsapp || ''}`;
   if (!subject || subject.length > 90) issues.push('subject_length');
@@ -232,7 +274,14 @@ function lintDraft({ subject, body, whatsapp }, { country } = {}) {
   // A wallet that only works in another market (JazzCash in an Indian email,
   // bKash in a Pakistani one, ...). Unknown country: every wallet is wrong.
   if (country !== undefined && Object.entries(WALLETS).some(([m, re]) => m !== country && re.test(all))) issues.push('wrong_market');
+  if (recent_titles !== undefined && unverifiedTitles(all, recent_titles).length) issues.push('unverified_title');
   return issues;
+}
+
+/** The first sentences of an email as a reader sees them: greeting and signature left out. */
+function openingOf(body, count = 2) {
+  const main = (splitBody(body)?.main ?? String(body || '')).replace(/^\s*(?:hi|hello|hey|dear)\b[^,\n]{0,100},\s*/i, '').replace(/\s+/g, ' ').trim();
+  return (main.match(/[^.!?।]*(?:[.!?।]+(?!\s|$)[^.!?।]*)*(?:[.!?।]+(?=\s|$)|$)/g) || []).map(x => x.trim()).filter(Boolean).slice(0, count).join(' ');
 }
 
 function signature(brief) {
@@ -291,7 +340,7 @@ async function writeOutreach(candidate, brief, { complete }) {
       if (attempt === 1) throw err;
       continue; // malformed output: ask once more
     }
-    issues = lintDraft(draft, { country: candidate.country });
+    issues = lintDraft(draft, { country: candidate.country, recent_titles: candidate.recent_titles || [] });
     if (!issues.length) break;
   }
   return {
@@ -418,4 +467,4 @@ function groupBySender(rankedRows, keyOf, { limit = Infinity } = {}) {
   return { groups, held_sender: heldSender, held_batch: heldBatch };
 }
 
-module.exports = { cleanContacts, briefForMarket, wrongContact, replaceContact, cleanSenderMap, duplicateSenders, groupBySender, contactLines, MARKETS, marketOf, pickBatch, payoutFor, firstJsonObject, DEFAULT_BRIEF, OPT_OUT, cleanBrief, buildMessages, lintDraft, parseDraft, signature, writeOutreach, planSendTimes, utcDay };
+module.exports = { quotedTitles, unverifiedTitles, openingOf, splitBody, cleanContacts, briefForMarket, wrongContact, replaceContact, cleanSenderMap, duplicateSenders, groupBySender, contactLines, MARKETS, marketOf, pickBatch, payoutFor, firstJsonObject, DEFAULT_BRIEF, OPT_OUT, cleanBrief, buildMessages, lintDraft, parseDraft, signature, writeOutreach, planSendTimes, utcDay };

@@ -56,10 +56,14 @@ async function processDue({ db, mailer, log = console }, { now = new Date(), max
   return out;
 }
 
-/** Emails left in 'sending' by a crash go back on the queue. */
+/**
+ * Emails left in 'sending' by a crash may or may not have gone out. A cold
+ * email sent twice does more harm than one never sent, so they are not sent
+ * again: they wait as 'needs_check' for a person to look in Gmail's Sent.
+ */
 async function recoverStuck(db, { now = new Date() } = {}) {
   const before = new Date(now.getTime() - 15 * 60 * 1000).toISOString();
-  return db.exec("UPDATE emails SET status = 'scheduled' WHERE status = 'sending' AND last_attempt_at < ?", [before]);
+  return db.exec("UPDATE emails SET status = 'needs_check' WHERE status = 'sending' AND last_attempt_at < ?", [before]);
 }
 
 function startSendQueue(deps, { everyMs = 30 * 1000, log = console } = {}) {

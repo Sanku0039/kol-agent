@@ -22,7 +22,8 @@ export const STAGE_BADGE = {
 };
 
 const SENT = ['sent', 'delivered', 'opened'];
-const QUEUED = ['scheduled', 'pending', 'sending'];
+// needs_check: the sending was cut off and a person has yet to look in Gmail.
+const QUEUED = ['scheduled', 'pending', 'sending', 'needs_check'];
 
 export function stageOf(item) {
   // A deal in the imported work log means we already work together.

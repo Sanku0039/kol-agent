@@ -11,7 +11,7 @@ const NONE = [];
 const TIER_BADGE = { P1: 'badge-green', P2: 'badge-orange', P3: 'badge-gray' };
 const STATUS_BADGE = {
   draft: 'badge-gray', scheduled: 'badge-purple', pending: 'badge-purple', sending: 'badge-purple',
-  sent: 'badge-blue', delivered: 'badge-blue', opened: 'badge-blue', replied: 'badge-green', failed: 'badge-red',
+  sent: 'badge-blue', delivered: 'badge-blue', opened: 'badge-blue', replied: 'badge-green', failed: 'badge-red', needs_check: 'badge-red',
 };
 // Markets are handled separately: each has its own wallets (JazzCash in
 // Pakistan, UPI in India, bKash in Bangladesh). Unknown-country creators
@@ -374,6 +374,7 @@ export default function OutreachPage() {
   const [loadError, setLoadError] = useState(null);
   const [busy, setBusy] = useState(false);
   const [enableAuto, setEnableAuto] = useState(false);
+  const [summary, setSummary] = useState(null);
   const [country, setCountry] = useState(() => {
     try { return localStorage.getItem('outreach_country') || 'all'; } catch { return 'all'; }
   });
@@ -389,6 +390,7 @@ export default function OutreachPage() {
       const d = await api.getOutreachOverview();
       setData(d);
       setLoadError(null);
+      api.getDailySummary().then(r => setSummary(r.days)).catch(() => { /* the rest of the page still works */ });
       return d;
     } catch (e) {
       setLoadError(e);
@@ -597,6 +599,8 @@ export default function OutreachPage() {
         <Link to="/settings" className="btn btn-secondary btn-sm" style={{ marginLeft: 'auto', textDecoration: 'none' }}>{t('outreach.open_settings')}</Link>
       </div>
 
+      <AutoPausedNotice settings={settings} t={t} />
+      <NeedsCheck items={data.items.filter(i => i.contact?.status === 'needs_check')} t={t} onChanged={load} />
       <ReplySyncNotice sync={data.reply_sync} t={t} />
 
       {!job ? (
@@ -687,6 +691,8 @@ export default function OutreachPage() {
               <p style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 8 }}>{t('outreach.first_batch_hint')}</p>
             )}
           </div>
+
+          <DailySummary days={summary} t={t} />
 
           <Funnel items={items} t={t} />
 
@@ -780,6 +786,86 @@ export default function OutreachPage() {
       )}
 
     </div>
+  );
+}
+
+// Markets the bounce rule switched off, and why.
+function AutoPausedNotice({ settings, t }) {
+  const list = Object.entries(settings.auto_paused || {}).filter(([m]) => !(settings.send_markets || []).includes(m));
+  if (!list.length) return null;
+  return (
+    <div role="alert" className="card" style={{ borderColor: 'var(--danger)', marginBottom: 12, fontSize: 13 }}>
+      {list.map(([m, p]) => (
+        <p key={m} style={{ margin: 0 }}>
+          <strong style={{ color: 'var(--danger)' }}>{t('outreach.auto_paused_title', { market: t(`outreach.country_${m}`) })}</strong>{' '}
+          {t('outreach.auto_paused_why', { day: p.day, count: p.count, names: p.names.join('、') })}
+        </p>
+      ))}
+    </div>
+  );
+}
+
+// Emails whose sending was cut off: only a look in Gmail's Sent tells.
+function NeedsCheck({ items, t, onChanged }) {
+  const toast = useToast();
+  const [busy, setBusy] = useState(false);
+  if (!items.length) return null;
+  async function resolve(i, sent) {
+    setBusy(true);
+    try {
+      await api.resolveOutreachCheck(i.contact.id, sent);
+      await onChanged();
+    } catch (e) {
+      toast.error(e.message);
+    }
+    setBusy(false);
+  }
+  return (
+    <section role="alert" className="card" style={{ borderColor: 'var(--danger)', marginBottom: 12, fontSize: 13 }}>
+      <strong style={{ color: 'var(--danger)' }}>{t('outreach.needs_check_title', { count: items.length })}</strong>
+      <p style={{ margin: '4px 0 8px', color: 'var(--text-secondary)' }}>{t('outreach.needs_check_hint')}</p>
+      {items.map(i => (
+        <div key={i.channel_id} style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '4px 0' }}>
+          <span>{i.channel_name} → {i.contact.to_email} · {i.contact.subject}</span>
+          <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => resolve(i, true)}>{t('outreach.needs_check_sent')}</button>
+          <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => resolve(i, false)}>{t('outreach.needs_check_not_sent')}</button>
+        </div>
+      ))}
+    </section>
+  );
+}
+
+// The day's emails once the day's queue is empty; earlier days stay selectable.
+function DailySummary({ days, t }) {
+  const [picked, setPicked] = useState(null);
+  const running = (days || []).find(d => d.left > 0);
+  const done = (days || []).filter(d => !d.left);
+  const day = done.find(d => d.day === picked) || done[0];
+  if (!running && !day) return null;
+  return (
+    <section className="card" style={{ marginBottom: 16 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
+        <h3 className="section-title" style={{ margin: 0 }}>{t('outreach.daily_title')}</h3>
+        {done.length > 0 && (
+          <select className="form-input" style={{ width: 'auto', marginLeft: 'auto' }} aria-label={t('outreach.daily_pick')} value={day.day} onChange={e => setPicked(e.target.value)}>
+            {done.map(d => <option key={d.day} value={d.day}>{t('outreach.daily_option', { day: d.day, count: d.items.length })}</option>)}
+          </select>
+        )}
+      </div>
+      {running && <p style={{ fontSize: 13, color: 'var(--text-secondary)', margin: '0 0 8px' }}>{t('outreach.daily_running', { sent: running.items.length, left: running.left })}</p>}
+      {day && (
+        <ol style={{ margin: 0, paddingLeft: 20, fontSize: 13 }}>
+          {day.items.map(i => (
+            <li key={i.id} style={{ marginBottom: 8 }}>
+              <a href={i.channel_url} target="_blank" rel="noopener noreferrer" style={{ color: 'var(--accent)', fontWeight: 600 }}>{i.channel_name}</a>
+              {i.status !== 'sent' && <> <span className={`badge ${STATUS_BADGE[i.status] || 'badge-gray'}`}>{t(`outreach.status_${i.status}`)}</span></>}
+              <div>{i.subject}</div>
+              <div style={{ color: 'var(--text-secondary)' }}>{i.opening}</div>
+            </li>
+          ))}
+        </ol>
+      )}
+    </section>
   );
 }
 

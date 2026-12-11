@@ -5,10 +5,12 @@
  * see replies. The same app password also opens Gmail over IMAP, so every
  * few minutes we read each Gmail, match messages to the creators we emailed
  * (by their address), and:
- *   - a reply  → contact becomes 'replied' (stops the automatic follow-up),
- *                the text is stored, and the LLM reads it (reply-analysis.js);
+ *   - a reply  → contact becomes 'replied', the text is stored, and the LLM
+ *                reads it (reply-analysis.js). There is no automatic
+ *                follow-up: a creator gets one email from us, ever;
  *   - a bounce → contact becomes 'failed' with "Bounced: …", so the address
- *                isn't retried and shows up for a manual fix.
+ *                isn't retried and shows up for a manual fix. Two in one UTC
+ *                day switch the market's sending off (pauseForBounces).
  *
  * Every pass reads each Gmail's All Mail (the mailbox flagged \All by IMAP
  * SPECIAL-USE, so archived replies count; spam and trash are not read), from
@@ -257,10 +259,10 @@ async function syncReplies({ db, config, secrets, llm, openInbox = openGmailInbo
 
   for (const acct of accounts) {
     const all = (await db.query(
-      `SELECT e.id, e.sent_at, e.status, e.sender_key, e.to_email AS email, c.name AS channel_name, c.country,
+      `SELECT e.id, COALESCE(e.sent_at, e.last_attempt_at) AS sent_at, e.status, e.sender_key, e.to_email AS email, c.name AS channel_name, c.country,
               s.score AS llm_score, s.status AS llm_status, c.rule_score AS relevance_score
        FROM emails e JOIN channels c ON c.id = e.channel_id LEFT JOIN scores s ON s.channel_id = c.id
-       WHERE e.sent_at IS NOT NULL`
+       WHERE e.sent_at IS NOT NULL OR e.status = 'needs_check'`
     )).rows;
     const contacts = all.filter(c => c.email && (acct.senderKeys.includes(c.sender_key) || acct.marketWide.includes(c.country)));
     if (!contacts.length) continue;
@@ -294,7 +296,7 @@ async function syncReplies({ db, config, secrets, llm, openInbox = openGmailInbo
         // The first reply's text stays: a later message (or one recorded
         // before this sync, e.g. migrated history) is never overwritten.
         await db.exec(
-          "UPDATE emails SET status = 'replied', reply_text = COALESCE(reply_text, ?), reply_at = COALESCE(reply_at, ?), updated_at = ? WHERE id = ?",
+          "UPDATE emails SET status = 'replied', sent_at = COALESCE(sent_at, last_attempt_at), reply_text = COALESCE(reply_text, ?), reply_at = COALESCE(reply_at, ?), updated_at = ? WHERE id = ?",
           [body.slice(0, 2000), at, now.toISOString(), c.id]
         );
         result.replies++;
@@ -314,8 +316,11 @@ async function syncReplies({ db, config, secrets, llm, openInbox = openGmailInbo
         }
       }
 
+      const bounced = new Map();
       for (const b of bounces) {
         const c = b.contact;
+        const day = (b.message.date || now.toISOString()).slice(0, 10);
+        if (c.country) bounced.set(`${c.country} ${day}`, { market: c.country, day });
         await db.exec(
           `INSERT OR IGNORE INTO replies (id, email_id, direction, from_email, to_email, subject, body, message_id, received_at)
            VALUES (?, ?, 'bounce', ?, ?, ?, ?, ?, ?)`,
@@ -323,10 +328,14 @@ async function syncReplies({ db, config, secrets, llm, openInbox = openGmailInbo
         );
         // A real reply wins over a bounce for the same person.
         await db.exec(
-          "UPDATE emails SET status = 'failed', error = ?, updated_at = ? WHERE id = ? AND status != 'replied'",
+          "UPDATE emails SET status = 'failed', sent_at = COALESCE(sent_at, last_attempt_at), error = ?, updated_at = ? WHERE id = ? AND status != 'replied'",
           [`Bounced: ${b.email} does not accept mail`, now.toISOString(), c.id]
         );
         result.bounces++;
+      }
+      if (bounced.size) {
+        const off = await require('./outreach').pauseForBounces(db, [...bounced.values()], { now });
+        if (off.length) { result.paused = [...(result.paused || []), ...off]; log.warn('[reply-sync] sending switched off after bounces:', off.join(', ')); }
       }
       // The last pass that read this inbox to the end: replies after it can't be in the database yet.
       const prev = (await syncStatus(db))[acct.key] || {};

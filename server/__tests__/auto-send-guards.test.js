@@ -1,0 +1,159 @@
+// What must hold before emails go out without a person: no invented video
+// titles, nothing sent twice after a crash, bounces stop a market, and a
+// summary of what went out.
+const { test, before, after, beforeEach } = require('node:test');
+const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
+const http = require('node:http');
+const path = require('node:path');
+const { startTestApp, fakeYouTube, fakeLlm, testConfig } = require('./helpers');
+const { openDb } = require('../db');
+const { createQuota } = require('../youtube-quota');
+const { createSecrets } = require('../secrets');
+const { createMailer } = require('../mailer');
+const { processDue, recoverStuck } = require('../send-queue');
+const rs = require('../reply-sync');
+const o = require('../outreach-email');
+const out = require('../outreach');
+
+const TITLES = ['Best Earning App 2026 | Live Payment Proof 🔥', 'How to Earn Money Online Without Investment', 'पैसे कैसे कमाए मोबाइल से'];
+const WORDS = ' We make a simple task app and would like one dedicated video with our link in the description.'.repeat(3);
+const lint = (quote, recent_titles) => o.lintDraft({ subject: 'A video idea', body: `Hi there, ${quote}${WORDS}`, whatsapp: '' }, { country: 'IN', recent_titles });
+
+test('unverified_title: a quoted title must be one of the channel\'s own', () => {
+  for (const ok of ['I liked "Best  earning APP 2026".', 'I liked “How to earn … without investment”.', "Your 'Live payment proof' part helped.", 'मुझे "पैसे कैसे कमाए" अच्छा लगा.', 'It\'s "free" and the creators\' tips help.']) assert.deepEqual(lint(ok, TITLES), [], ok);
+  for (const bad of ['I liked "Earn daily with AI bots".', 'I liked ‘Top five apps of the year’.', 'I liked "Best Earning App 2026 for students".']) assert.deepEqual(lint(bad, TITLES), ['unverified_title'], bad);
+  assert.deepEqual(lint('I liked "How to earn … live payment proof".', TITLES), ['unverified_title'], 'parts of two different titles');
+  assert.deepEqual(lint('I liked "Best Earning App 2026".', []), ['unverified_title'], 'no titles known: none may be quoted');
+  assert.deepEqual(lint('I liked your earning videos.', []), []);
+});
+
+test('unverified_title: a payment proof video nobody made, though it is not quoted', () => {
+  const none = ['Best Earning App 2026', 'Refer and earn app'];
+  for (const s of ['I liked your withdrawal proof video.', 'Your payment-proof videos stand out.']) {
+    assert.deepEqual(lint(s, none), ['unverified_title'], s);
+    assert.deepEqual(lint(s, TITLES), [], s);
+    assert.deepEqual(lint(s, []), ['unverified_title'], s);
+  }
+  const { system } = o.buildMessages({ channel_name: 'x', country: 'IN' }, {});
+  assert.doesNotMatch(system, /your withdrawal proof video/, 'the prompt gives no example to copy');
+});
+
+test('writeOutreach checks against the channel\'s titles, and a channel without any', async () => {
+  const reply = JSON.stringify({ subject: 'A video idea', body: `Hi there, I liked "Earn daily with AI bots".${WORDS}`, whatsapp: 'Hi' });
+  const complete = async () => ({ text: reply, usage: {}, model: 'm' });
+  for (const recent_titles of [TITLES, null]) {
+    const r = await o.writeOutreach({ channel_name: 'x', country: 'IN', recent_titles }, {}, { complete });
+    assert.deepEqual(r.issues, ['unverified_title']);
+  }
+});
+
+test('openingOf: two sentences, without greeting and signature', () => {
+  const body = `Hi Tech Guru. 2M,\n\nI watched your v2.5 review. It was clear!\nA third one.\n\n${o.signature({ sender_title: 'Staff' })}\n\n${o.OPT_OUT}`;
+  assert.equal(o.openingOf(body), 'I watched your v2.5 review. It was clear!');
+});
+
+let t; let db; let mails;
+const CFG = { smtp: { host: 'smtp.gmail.com', port: 465, user: 'sender@example.com', pass: 'abcdabcdabcdabcd' }, replyInbox: { user: 'sender@example.com', pass: 'x' }, replySync: { enabled: true } };
+before(async () => {
+  db = openDb(':memory:');
+  const quota = createQuota({ db });
+  const config = testConfig(CFG);
+  const secrets = createSecrets(config.mailboxKey);
+  const mailer = createMailer({ config, db, secrets, log: { info() {}, warn() {} }, createTransport: () => ({ sendMail: async (m) => { mails.push(m); return { messageId: `<${mails.length}@test>` }; } }) });
+  t = await startTestApp({ config, overrides: { db, quota, youtube: fakeYouTube([], { quota }), llm: fakeLlm(() => '{}'), mailer, secrets } });
+});
+after(async () => { await t.close(); });
+beforeEach(async () => {
+  mails = [];
+  for (const tb of ['replies', 'drafts', 'emails', 'channels', 'settings']) await db.exec(`DELETE FROM ${tb}`);
+  await out.saveOutreachSettings(db, { send_markets: ['IN', 'PK'], sender_by_market: { IN: 'env' }, auto_send: true });
+});
+const add = async (id, { status = 'draft', country = 'IN', ...x } = {}) => {
+  await db.exec('INSERT INTO channels (id, url, name, country, recent_titles, created_at) VALUES (?, ?, ?, ?, ?, ?)', [id, `u-${id}`, `Creator ${id}`, country, JSON.stringify(TITLES), '2026-12-01T00:00:00Z']);
+  const e = { id: `e-${id}`, channel_id: id, to_email: `${id}@creators.test`, subject: `Idea for ${id}`, body: `Hi ${id}, First one. Second one. Third one.`, status, created_at: '2026-12-01T00:00:00Z', sender_key: 'env', ...x };
+  await db.exec(`INSERT INTO emails (${Object.keys(e).join(',')}) VALUES (${Object.keys(e).map(() => '?').join(',')})`, Object.values(e));
+  await db.exec("INSERT INTO drafts (channel_id, status, issues, updated_at) VALUES (?, 'done', '[]', '2026-12-01T00:00:00Z')", [id]);
+};
+const statusOf = async (id) => (await db.queryOne('SELECT status FROM emails WHERE id = ?', [`e-${id}`])).status;
+
+test('a send cut off by a crash waits for a person and is never sent again by itself', async () => {
+  const now = new Date('2026-12-11T06:00:00Z');
+  await add('a', { status: 'sending', last_attempt_at: '2026-12-11T05:00:00.000Z', attempts: 1 });
+  await add('b', { status: 'sending', last_attempt_at: '2026-12-11T05:55:00.000Z', attempts: 1 });
+  await recoverStuck(db, { now });
+  assert.deepEqual([await statusOf('a'), await statusOf('b')], ['needs_check', 'sending'], 'only after 15 minutes');
+  await processDue(t.deps, { now: new Date('2026-12-12T06:00:00Z') });
+  assert.equal(mails.length, 0);
+  // It may have gone out: its address gets no second email, and it counts toward that day's cap.
+  assert.ok((await out.sentAddresses(db)).has('a@creators.test'));
+  assert.equal((await out.sendsTodayBySender(db, now)).env.sent, 1);
+  const o1 = (await t.call('GET', '/outreach/overview')).body;
+  assert.equal(o1.stats.needs_check, 1);
+  assert.equal((await t.call('PUT', '/outreach/emails/e-b/checked', { sent: true })).status, 409);
+  assert.equal((await t.call('PUT', '/outreach/emails/e-a/checked', { sent: true })).status, 200);
+  const a = await db.queryOne("SELECT status, sent_at FROM emails WHERE id = 'e-a'");
+  assert.deepEqual({ ...a }, { status: 'sent', sent_at: '2026-12-11T05:00:00.000Z' });
+  await db.exec("UPDATE emails SET status = 'needs_check', sent_at = NULL WHERE id = 'e-a'");
+  await t.call('PUT', '/outreach/emails/e-a/checked', { sent: false });
+  assert.equal(await statusOf('a'), 'draft');
+});
+
+const sync = (messages, now) => rs.syncReplies({ db, config: testConfig(CFG), secrets: { decrypt: () => ({}) }, llm: null, now: new Date(now), log: { warn() {}, info() {} },
+  openInbox: async () => ({ fetchSince: async () => messages, close: async () => {} }) });
+const bounce = (id, date) => ({ messageId: `<b-${id}-${date}>`, from: 'mailer-daemon@googlemail.com', subject: 'Delivery Status Notification (Failure)', date, text: `Not delivered to ${id}@creators.test` });
+
+test('two bounced emails of a market in one UTC day switch it off; its queue goes back to draft', async () => {
+  for (const id of ['a', 'b', 'c']) await add(id, { status: 'sent', sent_at: '2026-12-10T05:00:00Z' });
+  await add('q', { status: 'scheduled', scheduled_at: '2026-12-11T09:00:00Z' });
+  await add('p', { status: 'scheduled', scheduled_at: '2026-12-11T09:00:00Z', country: 'PK' });
+  const m1 = [bounce('a', '2026-12-10T23:50:00.000Z'), bounce('a', '2026-12-10T23:55:00.000Z'), bounce('b', '2026-12-11T00:10:00.000Z')];
+  await sync(m1, '2026-12-11T00:20:00Z');
+  assert.deepEqual((await out.getOutreachSettings(db)).send_markets, ['PK', 'IN'], 'one each day, and the same email twice, are not two');
+  const r = await sync([...m1, bounce('c', '2026-12-11T01:00:00.000Z')], '2026-12-11T01:05:00Z');
+  assert.deepEqual(r.paused, ['IN']);
+  const s = await out.getOutreachSettings(db);
+  assert.deepEqual(s.send_markets, ['PK']);
+  assert.deepEqual({ ...s.auto_paused.IN, names: [...s.auto_paused.IN.names].sort() }, { at: '2026-12-11T01:05:00.000Z', day: '2026-12-11', count: 2, names: ['Creator b', 'Creator c'] });
+  assert.deepEqual([await statusOf('q'), await statusOf('p'), await statusOf('a')], ['draft', 'scheduled', 'failed']);
+  // Switched on by a person: the notice goes, and the same bounces do not switch it off again.
+  const on = await t.call('PUT', '/outreach/settings', { send_markets: ['PK', 'IN'] });
+  assert.deepEqual(on.body.auto_paused, {});
+  await sync([...m1, bounce('c', '2026-12-11T01:00:00.000Z')], '2026-12-11T01:10:00Z');
+  assert.deepEqual((await out.getOutreachSettings(db)).send_markets, ['PK', 'IN']);
+});
+
+test('a reply to an email of unclear status settles that it went out', async () => {
+  await add('a', { status: 'needs_check', last_attempt_at: '2026-12-11T05:00:00.000Z' });
+  await sync([{ messageId: '<r1>', from: 'a@creators.test', subject: 'Re', date: '2026-12-11T06:00:00.000Z', text: 'Yes' }], '2026-12-11T06:05:00Z');
+  const e = await db.queryOne("SELECT status, sent_at FROM emails WHERE id = 'e-a'");
+  assert.deepEqual({ ...e }, { status: 'replied', sent_at: '2026-12-11T05:00:00.000Z' });
+});
+
+test('daily summary: per UTC day, newest first, with what is still to go today', async () => {
+  const now = new Date('2026-12-11T06:00:00Z');
+  await add('a', { status: 'sent', sent_at: '2026-12-10T05:00:00Z' });
+  await add('b', { status: 'sent', sent_at: '2026-12-11T05:00:00Z' });
+  await add('c', { status: 'scheduled', scheduled_at: '2026-12-11T07:00:00Z' });
+  await add('d', { status: 'scheduled', scheduled_at: '2026-12-12T04:00:00Z' });
+  const days = await out.dailySummaries(db, { now });
+  assert.deepEqual(days.map(d => [d.day, d.left, d.items.length]), [['2026-12-11', 1, 1], ['2026-12-10', 0, 1]]);
+  const { channel_name, subject, opening } = days[0].items[0];
+  assert.deepEqual({ channel_name, subject, opening }, { channel_name: 'Creator b', subject: 'Idea for b', opening: 'First one. Second one.' });
+  assert.equal((await t.call('GET', '/outreach/daily-summary')).status, 200);
+});
+
+test('a second copy of the server ends at once, before any background job', async () => {
+  const busy = http.createServer(() => {});
+  await new Promise(r => busy.listen(0, r));
+  const code = `const { start } = require('./server/index'); const c = { ...require('./server/demo').demoConfig({ PORT: '${busy.address().port}' }), background: true };
+    start(c, { db: require('./server/db').openDb(':memory:'), startBackground: () => console.log('JOBS STARTED') });`;
+  const child = spawn(process.execPath, ['-e', code], { cwd: path.join(__dirname, '../..') });
+  let text = '';
+  child.stdout.on('data', d => { text += d; }); child.stderr.on('data', d => { text += d; });
+  const exit = await new Promise(r => child.on('exit', r));
+  busy.close();
+  assert.equal(exit, 1, text);
+  assert.match(text, /EADDRINUSE/);
+  assert.doesNotMatch(text, /JOBS STARTED/);
+});

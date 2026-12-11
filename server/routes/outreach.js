@@ -103,6 +103,7 @@ module.exports = function outreachRoutes(deps) {
       sent: st(SENT),
       replied: st(['replied']),
       failed: st(['failed']),
+      needs_check: st(['needs_check']),
     };
     return {
       settings,
@@ -128,7 +129,11 @@ module.exports = function outreachRoutes(deps) {
     if (typeof b.auto_send === 'boolean') patch.auto_send = b.auto_send;
     if (b.daily_cap !== undefined) patch.daily_cap = b.daily_cap;
     if (b.batch_size !== undefined) patch.batch_size = b.batch_size;
-    if (Array.isArray(b.send_markets)) patch.send_markets = o.MARKETS.filter(m => b.send_markets.includes(m));
+    if (Array.isArray(b.send_markets)) {
+      patch.send_markets = o.MARKETS.filter(m => b.send_markets.includes(m));
+      // A person switched the market on again: the bounce notice has done its work.
+      patch.auto_paused = Object.fromEntries(Object.entries(before.auto_paused).filter(([m]) => !patch.send_markets.includes(m)));
+    }
     let changed = [];
     if (b.sender_by_market && typeof b.sender_by_market === 'object') {
       const next = o.cleanSenderMap({ ...before.sender_by_market, ...b.sender_by_market });
@@ -149,13 +154,8 @@ module.exports = function outreachRoutes(deps) {
     const affected = [...new Set([...paused, ...changed])];
     let replanned = 0;
     if (affected.length) {
-      const ids = (await db.query(
-        "SELECT e.id, c.country FROM emails e JOIN channels c ON c.id = e.channel_id WHERE e.status = 'scheduled'"
-      )).rows.filter(x => affected.includes(o.marketOf(x.country))).map(x => x.id);
-      if (ids.length) {
-        await db.exec(`UPDATE emails SET status = 'draft', scheduled_at = NULL WHERE status = 'scheduled' AND id IN (${inList(ids)})`, ids);
-        replanned = (await out.scheduleOutreach(deps, ids)).length;
-      }
+      const ids = await out.unscheduleMarkets(db, affected);
+      if (ids.length) replanned = (await out.scheduleOutreach(deps, ids)).length;
     }
     return { ...saved, replanned };
   }));
@@ -193,6 +193,21 @@ module.exports = function outreachRoutes(deps) {
     const at = req.body.approved ? nowIso() : null;
     await out.setDraftState(db, e.channel_id, { approved_at: at });
     return { id: req.params.id, approved_at: at };
+  }));
+
+  // What went out per day: channel, subject, first two sentences.
+  r.get('/daily-summary', handle(async () => ({ days: await out.dailySummaries(db) })));
+
+  // A person looked in Gmail's Sent for an email whose sending was cut off:
+  // it went out (sent), or it did not (back to draft, not queued by itself).
+  r.put('/emails/:id/checked', handle(async (req) => {
+    if (typeof req.body?.sent !== 'boolean') throw fail('BAD_CHECK', 'sent (boolean) required');
+    const res = await db.exec(req.body.sent
+      ? "UPDATE emails SET status = 'sent', sent_at = COALESCE(sent_at, last_attempt_at), error = NULL, updated_at = ? WHERE id = ? AND status = 'needs_check'"
+      : "UPDATE emails SET status = 'draft', scheduled_at = NULL, attempts = 0, error = NULL, updated_at = ? WHERE id = ? AND status = 'needs_check'",
+    [nowIso(), req.params.id]);
+    if (!res.changes) throw fail('NOT_WAITING', 'This email is not waiting for a check', 409);
+    return { id: req.params.id, status: req.body.sent ? 'sent' : 'draft' };
   }));
 
   // The operator approves a batch (the first one after reading it) and may
