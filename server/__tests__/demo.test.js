@@ -81,3 +81,23 @@ test('demo: health shows the demo login; a new run works without keys', async ()
     server.close();
   }
 });
+
+test('demo: never logs in to a real Gmail', async () => {
+  let tried = false;
+  const app = createApp({ ...deps, mailer: { ...deps.mailer, verifyLogin: async () => { tried = true; return { ok: true }; } } });
+  const server = await new Promise(r => { const s = app.listen(0, () => r(s)); });
+  const base = `http://127.0.0.1:${server.address().port}/api`;
+  try {
+    const token = deps.auth.issue(deps.config.admin.email);
+    const res = await fetch(`${base}/outreach/mailboxes`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'someone@gmail.com', app_password: 'abcd efgh ijkl mnop' }),
+    });
+    assert.equal(res.status, 400);
+    assert.equal((await res.json()).code, 'DEMO_NO_MAILBOX');
+    assert.equal(tried, false);
+  } finally {
+    server.close();
+  }
+});

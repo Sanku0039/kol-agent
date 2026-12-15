@@ -68,7 +68,7 @@ function itemOf(r, e) {
 }
 
 module.exports = function outreachRoutes(deps) {
-  const { db, llm, tasks, mailer, secrets } = deps;
+  const { db, llm, tasks, mailer, secrets, config } = deps;
   const r = express.Router();
 
   async function draftable(channelIds, { regenerate = false } = {}) {
@@ -320,6 +320,9 @@ module.exports = function outreachRoutes(deps) {
   // Log in before saving, so a typo never becomes a country's sender. Saved
   // only; it sends once it is assigned to a country.
   r.post('/mailboxes', handle(async (req) => {
+    // The demo is meant to be opened by anyone, so it never logs in to a
+    // real Gmail with a password someone typed into it.
+    if (config?.demo) throw fail('DEMO_NO_MAILBOX', 'The demo does not log in to real Gmail accounts');
     if (!secrets.usable) throw fail('NO_ENCRYPTION_KEY', 'Set MAILBOX_ENCRYPTION_KEY first');
     const email = String(req.body?.email || '').trim().toLowerCase();
     const pass = String(req.body?.app_password || '').replace(/\s+/g, '');

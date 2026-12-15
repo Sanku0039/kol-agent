@@ -15,7 +15,7 @@ export default function SenderPanel({ data, t, onChanged }) {
 
   async function run(key, fn) {
     setBusy(key);
-    try { await fn(); } catch (e) { toast.error(e.code === 'SENDER_TAKEN' ? t('outreach.by_market_taken_error') : e.message); }
+    try { await fn(); } catch (e) { toast.error(e.code === 'SENDER_TAKEN' ? t('outreach.by_market_taken_error') : e.code === 'DEMO_NO_MAILBOX' ? t('outreach.demo_no_mailbox') : e.message); }
     setBusy(null);
   }
   const addGmail = () => run('add', async () => {
