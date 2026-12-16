@@ -144,13 +144,50 @@ const todayUtc = (now = new Date()) => now.toISOString().slice(0, 10);
 /** Emails that count against a day's cap: queued, going out, or sent since `day`. */
 async function bookedSince(db, day) {
   return (await db.query(
-    `SELECT sender_key, status, scheduled_at, sent_at FROM emails
+    `SELECT id, sender_key, status, scheduled_at, sent_at FROM emails
      WHERE status IN ('scheduled', 'sending') OR sent_at >= ?
      UNION ALL
      -- May have gone out: counts toward the cap of the day it was tried.
-     SELECT sender_key, status, scheduled_at, last_attempt_at AS sent_at FROM emails WHERE status = 'needs_check' AND last_attempt_at >= ?`,
+     SELECT id, sender_key, status, scheduled_at, last_attempt_at AS sent_at FROM emails WHERE status = 'needs_check' AND last_attempt_at >= ?`,
     [day, day]
   )).rows;
+}
+
+/** How many of one Gmail's emails count on a UTC day, as planSendTimes asks for it. */
+const usedOnFor = (booked, key, today) => (dayStartIso) => {
+  const d = dayStartIso.slice(0, 10);
+  return booked.filter(b => {
+    if (b.sender_key !== key) return false;
+    if (b.status === 'scheduled') return o.utcDay(b.scheduled_at) === d;
+    if (b.status === 'sending') return d === today;
+    return o.utcDay(b.sent_at) === d;
+  }).length;
+};
+
+/**
+ * New times for queued emails that missed theirs (the server was off) or
+ * whose Gmail has used up today: from now on, within the cap, behind what is
+ * already planned for a day.
+ */
+async function replanSends(db, rows, { now, settings }) {
+  const today = todayUtc(now);
+  const moving = new Set(rows.map(r => r.id));
+  const booked = (await bookedSince(db, today)).filter(b => !moving.has(b.id));
+  for (const key of new Set(rows.map(r => r.sender_key))) {
+    const mine = rows.filter(r => r.sender_key === key);
+    const times = o.planSendTimes(mine.length, { now, dailyCap: settings.daily_cap, usedOn: usedOnFor(booked, key, today) });
+    for (const [i, r] of mine.entries()) {
+      await db.exec("UPDATE emails SET scheduled_at = ?, updated_at = ? WHERE id = ? AND status = 'scheduled'", [times[i], nowIso(), r.id]);
+    }
+  }
+}
+
+/** One Gmail right now: emails that count as sent today, and when it last tried one. */
+async function senderState(db, key, now) {
+  const today = todayUtc(now);
+  const gone = (await bookedSince(db, today)).filter(b => b.status !== 'scheduled');
+  const last = (await db.queryOne('SELECT MAX(last_attempt_at) AS at FROM emails WHERE sender_key = ?', [key])).at;
+  return { sentToday: usedOnFor(gone, key, today)(today), lastAt: last ? Date.parse(last) : null };
 }
 
 /** Sent / queued today per Gmail (UTC day, the day the cap counts). */
@@ -213,15 +250,6 @@ async function scheduleOutreach(deps, emailIds, { limit, now = new Date() } = {}
   const senders = await marketSenders(deps, settings);
   const today = todayUtc(now);
   const booked = await bookedSince(db, today);
-  const usedOnFor = (key) => (dayStartIso) => {
-    const d = dayStartIso.slice(0, 10);
-    return booked.filter(b => {
-      if (b.sender_key !== key) return false;
-      if (b.status === 'scheduled') return o.utcDay(b.scheduled_at) === d;
-      if (b.status === 'sending') return d === today;
-      return o.utcDay(b.sent_at) === d;
-    }).length;
-  };
 
   const drafts = (await listCandidates(db, `email_id IN (${inList(emailIds)}) AND email_status = 'draft'`, emailIds))
     .filter(r => !(r.draft_issues || []).length);
@@ -248,7 +276,7 @@ async function scheduleOutreach(deps, emailIds, { limit, now = new Date() } = {}
 
   const scheduled = [];
   for (const [key, group] of groups) {
-    const times = o.planSendTimes(group.length, { now, dailyCap: settings.daily_cap, usedOn: usedOnFor(key) });
+    const times = o.planSendTimes(group.length, { now, dailyCap: settings.daily_cap, usedOn: usedOnFor(booked, key, today) });
     for (let i = 0; i < group.length; i++) {
       const res = await db.exec(
         `UPDATE emails SET status = 'scheduled', scheduled_at = ?, sender_key = ?, error = NULL, updated_at = ?
@@ -414,5 +442,5 @@ async function draftOutreach(deps, rows) {
 
 module.exports = {
   cleanOutreachSettings, getOutreachSettings, saveOutreachSettings, saveContacts, outreachEmailOf, typoEmailOf, marketSenders,
-  unscheduleMarkets, pauseForBounces, recheckDrafts, dailySummaries, sendsTodayBySender, outreachToday, scheduleOutreach, draftBlocks, sentAddresses, draftOutreach, markDrafting, setDraftState, todayUtc,
+  replanSends, senderState, unscheduleMarkets, pauseForBounces, recheckDrafts, dailySummaries, sendsTodayBySender, outreachToday, scheduleOutreach, draftBlocks, sentAddresses, draftOutreach, markDrafting, setDraftState, todayUtc,
 };

@@ -2,6 +2,12 @@
  * The send queue: every scheduled email whose time has come goes out from
  * the Gmail it was scheduled under, one at a time.
  *
+ * The cap and the gap between two emails are planned when an email is
+ * queued, and checked again here: after the server was off for a while the
+ * plan no longer holds, and everything overdue must not go out at once.
+ * - more than OVERDUE_MIN late → planned again from now, before anything goes
+ * - the Gmail has reached today's cap → planned for a later day
+ * - the Gmail's last email was less than SPACING_MIN ago → waits for the next tick
  * - success → 'sent' with the SMTP message id
  * - the Gmail is gone / switched off → 'failed' at once, with a hint to pick
  *   another Gmail (no silent fallback to another country's account)
@@ -10,32 +16,58 @@
  *   puts them back to draft, see the outreach settings route)
  */
 const { nowIso } = require('./util');
-const { getOutreachSettings } = require('./outreach');
-const { marketOf } = require('./outreach-email');
+const { getOutreachSettings, replanSends, senderState } = require('./outreach');
+const { marketOf, SPACING_MIN } = require('./outreach-email');
 
 const MAX_ATTEMPTS = 3;
 const RETRY_MS = 10 * 60 * 1000;
+const OVERDUE_MIN = 30;
 
-async function processDue({ db, mailer, log = console }, { now = new Date(), max = 20 } = {}) {
-  const due = (await db.query(
+/** @param now  a fixed time, for tests; left out, the clock is read as it goes. */
+async function processDue({ db, mailer, log = console }, { now: fixed } = {}) {
+  const clock = () => fixed || new Date();
+  const dueNow = async () => (await db.query(
     `SELECT e.*, c.country FROM emails e JOIN channels c ON c.id = e.channel_id
-     WHERE e.status = 'scheduled' AND e.scheduled_at <= ? ORDER BY e.scheduled_at LIMIT ?`,
-    [now.toISOString(), max]
+     WHERE e.status = 'scheduled' AND e.scheduled_at <= ? ORDER BY e.scheduled_at, e.id`,
+    [clock().toISOString()]
   )).rows;
-  if (!due.length) return { sent: 0, failed: 0, retried: 0, held: 0 };
+  const out = { sent: 0, failed: 0, retried: 0, held: 0, replanned: 0 };
+  let due = await dueNow();
+  if (!due.length) return out;
   const settings = await getOutreachSettings(db);
-  const out = { sent: 0, failed: 0, retried: 0, held: 0 };
+  const live = (e) => settings.send_markets.includes(marketOf(e.country));
+  const replan = async (rows, why) => {
+    await replanSends(db, rows, { now: clock(), settings });
+    out.replanned += rows.length;
+    log.info?.(`[send-queue] ${rows.length} emails planned again: ${why}`);
+  };
 
+  const overdue = due.filter(e => live(e) && Date.parse(e.scheduled_at) < clock().getTime() - OVERDUE_MIN * 60000);
+  if (overdue.length) {
+    await replan(overdue, `more than ${OVERDUE_MIN} minutes late`);
+    due = await dueNow();
+  }
+
+  const resting = new Set(); // Gmails that send nothing more in this tick
   for (const e of due) {
-    if (!settings.send_markets.includes(marketOf(e.country))) { out.held++; continue; }
+    if (!live(e)) { out.held++; continue; }
+    if (resting.has(e.sender_key)) continue;
+    const { sentToday, lastAt } = await senderState(db, e.sender_key, clock());
+    if (sentToday >= settings.daily_cap) {
+      resting.add(e.sender_key);
+      await replan(due.filter(x => live(x) && x.sender_key === e.sender_key && !x.done), 'the daily cap is reached');
+      continue;
+    }
+    if (lastAt && clock().getTime() - lastAt < SPACING_MIN * 60000) { resting.add(e.sender_key); continue; }
+    e.done = true;
     // Claim it: a second worker (or a stuck tick) can't send it twice.
-    const claim = await db.exec("UPDATE emails SET status = 'sending', last_attempt_at = ?, attempts = attempts + 1 WHERE id = ? AND status = 'scheduled'", [nowIso(), e.id]);
+    const claim = await db.exec("UPDATE emails SET status = 'sending', last_attempt_at = ?, attempts = attempts + 1 WHERE id = ? AND status = 'scheduled'", [clock().toISOString(), e.id]);
     if (!claim.changes) continue;
     try {
       const r = await mailer.send({ senderKey: e.sender_key, to: e.to_email, subject: e.subject, text: e.body, fromName: settings.contacts_by_market[marketOf(e.country)]?.from_name || null });
       await db.exec(
         "UPDATE emails SET status = 'sent', sent_at = ?, smtp_message_id = ?, error = NULL, updated_at = ? WHERE id = ?",
-        [nowIso(), r.messageId, nowIso(), e.id]
+        [clock().toISOString(), r.messageId, nowIso(), e.id]
       );
       out.sent++;
     } catch (err) {
@@ -46,7 +78,7 @@ async function processDue({ db, mailer, log = console }, { now = new Date(), max
       }
       await db.exec(
         `UPDATE emails SET status = ?, scheduled_at = ?, error = ?, updated_at = ? WHERE id = ?`,
-        [final ? 'failed' : 'scheduled', final ? e.scheduled_at : new Date(now.getTime() + RETRY_MS).toISOString(),
+        [final ? 'failed' : 'scheduled', final ? e.scheduled_at : new Date(clock().getTime() + RETRY_MS).toISOString(),
           String(err.message || err).slice(0, 500), nowIso(), e.id]
       );
       if (final) out.failed++; else out.retried++;
@@ -86,4 +118,4 @@ function startSendQueue(deps, { everyMs = 30 * 1000, log = console } = {}) {
   return () => clearInterval(timer);
 }
 
-module.exports = { processDue, recoverStuck, startSendQueue, MAX_ATTEMPTS };
+module.exports = { processDue, recoverStuck, startSendQueue, MAX_ATTEMPTS, OVERDUE_MIN };

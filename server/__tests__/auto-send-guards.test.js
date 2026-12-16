@@ -193,6 +193,52 @@ test('a misspelt mail service is never written to or corrected; the operator dec
   assert.equal((await db.queryOne("SELECT to_email FROM emails WHERE id = 'e-a'")).to_email, 'creator@gmail.com');
 });
 
+const MIN = 60000;
+/** The queue's timer, every minute from `from` to `to`. Returns what was sent: [{ to, at }]. */
+async function runQueue(from, to) {
+  const log = [];
+  for (let at = Date.parse(from); at <= Date.parse(to); at += MIN) {
+    await processDue({ ...t.deps, log: { info() {}, warn() {} } }, { now: new Date(at) });
+    while (log.length < mails.length) log.push({ to: mails[log.length].to, at });
+  }
+  return log;
+}
+const perDay = (log) => log.reduce((a, x) => { const d = new Date(x.at).toISOString().slice(0, 10); a[d] = (a[d] || 0) + 1; return a; }, {});
+const gaps = (log) => log.slice(1).map((x, i) => (x.at - log[i].at) / MIN);
+
+test('back after two days off: the backlog goes out 3 minutes apart and within the daily cap, nothing twice', async () => {
+  await out.saveOutreachSettings(db, { daily_cap: 15 });
+  // As planned before the server stopped: 15 on the 12th, 4 on the 13th, 2 on the 14th.
+  const plan = [['2026-12-12', 15], ['2026-12-13', 4], ['2026-12-14', 2]];
+  for (const [day, n] of plan) {
+    for (let i = 0; i < n; i++) await add(`${day.slice(-2)}-${i}`, { status: 'scheduled', scheduled_at: `${day}T04:${String(i * 3).padStart(2, '0')}:00.000Z` });
+  }
+  // On again on the 14th, before that day's own two are due.
+  const log = await runQueue('2026-12-14T03:38:00Z', '2026-12-15T06:00:00Z');
+  assert.equal(log.length, 21);
+  assert.equal(new Set(log.map(x => x.to)).size, 21, 'each address once');
+  assert.deepEqual(perDay(log), { '2026-12-14': 15, '2026-12-15': 6 });
+  assert.ok(Math.min(...gaps(log)) >= 3, `gaps: ${gaps(log)}`);
+  assert.equal(new Date(log[0].at).toISOString(), '2026-12-14T03:38:00.000Z', 'starts right away');
+  assert.equal(new Date(log[15].at).toISOString().slice(0, 13), '2026-12-15T04', 'the rest waits for the next morning');
+  assert.equal((await db.queryOne("SELECT COUNT(*) AS n FROM emails WHERE status != 'sent'")).n, 0);
+});
+
+test('cap and gap are checked again at sending, whatever the plan says; a paused market is left alone', async () => {
+  await out.saveOutreachSettings(db, { daily_cap: 3, sender_by_market: { IN: 'env' } });
+  // Two went out today already; three are all planned for the same minute.
+  await add('s1', { status: 'sent', sent_at: '2026-12-14T04:00:00.000Z', last_attempt_at: '2026-12-14T04:00:00.000Z' });
+  await add('s2', { status: 'sent', sent_at: '2026-12-14T05:00:00.000Z', last_attempt_at: '2026-12-14T05:00:00.000Z' });
+  for (const id of ['a', 'b', 'c']) await add(id, { status: 'scheduled', scheduled_at: '2026-12-14T05:01:00.000Z' });
+  await add('bd', { status: 'scheduled', scheduled_at: '2026-12-12T05:01:00.000Z', country: 'BD' });
+  const log = await runQueue('2026-12-14T05:01:00Z', '2026-12-15T05:00:00Z');
+  assert.equal(new Date(log[0].at).toISOString(), '2026-12-14T05:03:00.000Z', '3 minutes after the last one');
+  assert.deepEqual(perDay(log), { '2026-12-14': 1, '2026-12-15': 2 });
+  assert.ok(Math.min(...gaps(log)) >= 3);
+  const bd = await db.queryOne("SELECT status, scheduled_at FROM emails WHERE id = 'e-bd'");
+  assert.deepEqual({ ...bd }, { status: 'scheduled', scheduled_at: '2026-12-12T05:01:00.000Z' });
+});
+
 test('daily summary: per UTC day, newest first, with what is still to go today', async () => {
   const now = new Date('2026-12-11T06:00:00Z');
   await add('a', { status: 'sent', sent_at: '2026-12-10T05:00:00Z' });

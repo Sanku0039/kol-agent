@@ -19,6 +19,9 @@
  * the checks is held back from automatic sending.
  */
 
+// Minutes between two emails from the same Gmail.
+const SPACING_MIN = 3;
+
 const DEFAULT_BRIEF = {
   app_name: 'EARN111',
   product: 'an offerwall app where users complete small tasks and earn real money',
@@ -370,7 +373,7 @@ async function writeOutreach(candidate, brief, { complete }) {
  * @param {number} [p.dayStartHourUtc=4]   04:00 UTC = 09:00 Pakistan / 09:30 India
  * @returns {string[]} ISO send times, one per item
  */
-function planSendTimes(count, { now, dailyCap, usedOn, spacingMin = 3, dayStartHourUtc = 4 }) {
+function planSendTimes(count, { now, dailyCap, usedOn, spacingMin = SPACING_MIN, dayStartHourUtc = 4 }) {
   const out = [];
   const cap = Math.max(1, dailyCap | 0);
   for (let day = 0; out.length < count && day < 365; day++) {
@@ -467,4 +470,4 @@ function groupBySender(rankedRows, keyOf, { limit = Infinity } = {}) {
   return { groups, held_sender: heldSender, held_batch: heldBatch };
 }
 
-module.exports = { quotedTitles, unverifiedTitles, openingOf, splitBody, cleanContacts, briefForMarket, wrongContact, replaceContact, cleanSenderMap, duplicateSenders, groupBySender, contactLines, MARKETS, marketOf, pickBatch, payoutFor, firstJsonObject, DEFAULT_BRIEF, OPT_OUT, cleanBrief, buildMessages, lintDraft, parseDraft, signature, writeOutreach, planSendTimes, utcDay };
+module.exports = { SPACING_MIN, quotedTitles, unverifiedTitles, openingOf, splitBody, cleanContacts, briefForMarket, wrongContact, replaceContact, cleanSenderMap, duplicateSenders, groupBySender, contactLines, MARKETS, marketOf, pickBatch, payoutFor, firstJsonObject, DEFAULT_BRIEF, OPT_OUT, cleanBrief, buildMessages, lintDraft, parseDraft, signature, writeOutreach, planSendTimes, utcDay };
