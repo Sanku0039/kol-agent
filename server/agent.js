@@ -31,6 +31,7 @@ const { fail, newId, nowIso, parseJson } = require('./util');
 const { marketOf } = require('./outreach-email');
 const kw = require('./keyword-changes');
 const kwAgent = require('./keyword-agent');
+const { trialChannelIds } = require('./adjacent');
 const cursors = require('./search-cursors');
 const crypto = require('crypto');
 
@@ -299,7 +300,7 @@ function agentSteps(deps, settings, runId) {
       if (!llm.isConfigured()) throw new Error('No LLM configured (OPENAI_API_KEY)');
       const budget = kwAgent.splitBudget({ runBudget: all.run_quota_budget, remaining: quota.status().remaining, maxNew: settings.max_new });
       const r = await kwAgent.runKeywordAgent(deps, {
-        runId, market: settings.market, budget: budget.agent,
+        runId, market: settings.market, budget: budget.agent, tryAdjacent: settings.tryAdjacent,
         getSettings: () => getAgentSettings(db),
         saveSettings: (patch, opts) => saveAgentSettings(db, patch, opts),
       });
@@ -411,9 +412,11 @@ function agentSteps(deps, settings, runId) {
       // An address already emailed is never emailed again: no draft for it either.
       const sentTo = await out.sentAddresses(db);
       const emailedBefore = (r) => sentTo.has(String(out.outreachEmailOf(r).email || '').trim().toLowerCase());
-      const rows = withEmail.filter(r => !r.email_id && marketOf(r.country) && scored(r) && !emailedBefore(r));
+      const review = trialChannelIds(db, ctx.channelIds);
+      const rows = withEmail.filter(r => !review.has(r.id) && !r.email_id && marketOf(r.country) && scored(r) && !emailedBefore(r));
       // Channels with an email that get no draft, and why.
       const notDrafted = {
+        adjacent_review: withEmail.filter(r => review.has(r.id)).length,
         unknown_country: withEmail.filter(r => !r.email_id && !marketOf(r.country)).length,
         already_has_email: withEmail.filter(r => r.email_id).length,
         not_scored: withEmail.filter(r => !r.email_id && marketOf(r.country) && !scored(r)).length,
@@ -469,13 +472,14 @@ const runRow = (r) => (r ? {
  * @param market  defaults to the market chosen in the settings
  * @returns {Promise<{ id, done: Promise }>}
  */
-async function startRun(deps, trigger = 'manual', market = null) {
+async function startRun(deps, trigger = 'manual', market = null, { tryAdjacent = false } = {}) {
   const { db, tasks, quota } = deps;
   if (await db.queryOne("SELECT id FROM agent_runs WHERE status = 'running'")) throw fail('AGENT_RUNNING', 'An agent run is already going', 409);
   const all = await getAgentSettings(db);
   if (market && !kolAgent.MARKETS.includes(market)) throw fail('BAD_MARKET', 'Unknown market');
   const m = market || all.market;
-  const settings = { market: m, keywords: kolAgent.runKeywords(all, m), max_new: all.max_new };
+  if (tryAdjacent && !all.keyword_agent_enabled) throw fail('AGENT_DISABLED', 'Enable the keyword agent to try another audience');
+  const settings = { market: m, keywords: kolAgent.runKeywords(all, m), max_new: all.max_new, tryAdjacent };
   const id = newId();
   await db.exec(
     `INSERT INTO agent_runs (id, status, trigger_type, market, keywords, max_new, steps, created_at)

@@ -60,7 +60,7 @@ export const api = {
   // KOL Agent
   getAgentOverview: () => request('/agent/overview'),
   saveAgentSettings: (data) => request('/agent/settings', { method: 'PUT', body: data }),
-  startAgentRun: () => request('/agent/runs', { method: 'POST', body: {} }),
+  startAgentRun: (body = {}) => request('/agent/runs', { method: 'POST', body }),
   getAgentRun: (id) => request(`/agent/runs/${encodeURIComponent(id)}`),
   stopAgentRun: (id) => request(`/agent/runs/${encodeURIComponent(id)}/stop`, { method: 'POST', body: {} }),
 

@@ -254,10 +254,12 @@ async function seed(deps, now = Date.now()) {
   for (const [i, p] of plan.entries()) {
     const last = i === plan.length - 1;
     if (last) await out.saveOutreachSettings(db, { auto_send_by_market: { PK: false, IN: false, BD: false } });
-    await agent.saveAgentSettings(db, { market: p.market, keywords: null, max_new: 12, keyword_agent_enabled: i >= 3 });
+    // Drain the simulated backlog on the last run so the trial's scores
+    // and review list are visible without waiting for another run.
+    await agent.saveAgentSettings(db, { market: p.market, keywords: null, max_new: last ? 80 : 12, keyword_agent_enabled: i >= 3 });
     const ledgerFrom = (await db.queryOne('SELECT COALESCE(MAX(id), 0) AS id FROM llm_ledger')).id;
     const snapFrom = (await db.queryOne('SELECT COALESCE(MAX(id), 0) AS id FROM roi_snapshots')).id;
-    const run = await agent.startRun(deps, p.trigger);
+    const run = await agent.startRun(deps, p.trigger, p.market, { tryAdjacent: last });
     await run.done;
     const at = now - p.daysAgo * DAY - between(r, 1, 5) * 3600000;
     const ids = await backdate(db, run.id, at, ledgerFrom);

@@ -55,6 +55,7 @@ function stepText(step, t) {
       return t('agent.score_text', { p1: d.P1 || 0, p2: d.P2 || 0, p3: d.P3 || 0, cost: usd(d.cost_usd) }) + cacheHit(d, t);
     case 'draft':
       if (d.reason === 'market_paused') return t('agent.draft_market_paused');
+      if (!d.drafted && d.not_drafted?.adjacent_review) return t('agent.adjacent_review', { count: d.not_drafted.adjacent_review });
       return d.reason === 'no_email'
         ? t('agent.draft_no_email')
         : t('agent.draft_text', { drafted: d.drafted, flagged: d.flagged, cost: usd(d.cost_usd) }) + cacheHit(d, t);
@@ -79,6 +80,7 @@ function PlanDecisions({ decisions, t }) {
           <li key={d.i}>
             {d.by === 'code' && <span className="badge badge-gray" style={{ marginRight: 6 }}>{t('agent.plan_by_code')}</span>}
             <code>{d.tool || '—'}</code>{argText(d.args) && <> <strong>{argText(d.args)}</strong></>}
+            {d.tool === 'search_adjacent' && d.result?.keyword && <> <strong>{d.result.keyword}</strong></>}
             {d.result?.page != null && <span style={{ color: 'var(--text-secondary)' }}> · {t('agent.plan_page', { page: d.result.page })}</span>}
             {d.result?.new != null && <span className="num"> · +{d.result.new} / {d.result.units}</span>}
             {d.reason && <span style={{ color: 'var(--text-secondary)' }}> — {d.reason}</span>}
@@ -111,6 +113,31 @@ function KeywordPages({ rows, t }) {
   );
 }
 
+function AdjacentTrial({ trial, t }) {
+  const { topic, keyword, outcome, evidence } = trial;
+  return (
+    <div className="timeline-text" style={{ marginTop: 8 }}>
+      <span className="badge badge-purple">{t('agent.adjacent_title')}</span>{' '}
+      {topic && <strong>{t(`agent.adjacent_${topic}`)} · {keyword}</strong>}
+      <div>{evidence
+        ? t('agent.adjacent_auto', { rates: evidence.map(e => (100 * e.new / e.units).toFixed(1)).join(' / ') })
+        : t('agent.adjacent_manual')} · {t(`agent.adjacent_${trial.status}`)}</div>
+      {trial.reason && <div>{trial.reason}</div>}
+      {outcome && (
+        <div>{t('agent.adjacent_outcome', { ...outcome, count: outcome.qualified.length })}</div>
+      )}
+      {outcome?.qualified.length > 0 && (
+        <details>
+          <summary style={{ cursor: 'pointer' }}>{t('agent.adjacent_shortlist')}</summary>
+          {outcome.qualified.map(c => (
+            <div key={c.youtube_id}>{c.tier} · <a href={`https://www.youtube.com/channel/${encodeURIComponent(c.youtube_id)}`} target="_blank" rel="noreferrer">{c.name}</a></div>
+          ))}
+        </details>
+      )}
+    </div>
+  );
+}
+
 // The steps of a run (as stored with it) as a vertical timeline; the dot's
 // colour is the step's status (done / running / waiting for you / error).
 function RunSteps({ run, t }) {
@@ -127,6 +154,7 @@ function RunSteps({ run, t }) {
                 <span className={`badge ${STEP_BADGE[s.status] || 'badge-gray'}`}>{t(`agent.status_${s.status}`)}</span>
               </div>
               {text && <div className="timeline-text">{text}</div>}
+              {s.key === 'plan' && s.detail?.adjacent && <AdjacentTrial trial={s.detail.adjacent} t={t} />}
               {s.key === 'plan' && (s.detail?.saturated?.retired?.length > 0 || s.detail?.saturated?.fixed?.length > 0) && (
                 <div className="timeline-text">{t('agent.plan_saturated', {
                   retired: s.detail.saturated.retired.map(x => x.keyword).join(', ') || '—',
@@ -198,6 +226,7 @@ export default function AgentPage() {
   const [outreach, setOutreach] = useState(null);
   const [form, setForm] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [tryAdjacent, setTryAdjacent] = useState(false);
   const [loadError, setLoadError] = useState(null);
   const pollRef = useRef(null);
 
@@ -263,7 +292,8 @@ export default function AgentPage() {
     setBusy(true);
     try {
       if (dirty && !(await saveSettings(formPatch()))) { setBusy(false); return; }
-      await api.startAgentRun();
+      await api.startAgentRun({ try_adjacent: !!settings.keyword_agent_enabled && tryAdjacent });
+      setTryAdjacent(false);
       toast.info(t('agent.started'));
       await load();
       poll();
@@ -313,6 +343,7 @@ export default function AgentPage() {
               disabled={!!running}
               onChange={e => {
                 const m = e.target.value;
+                setTryAdjacent(false);
                 // Each market keeps its own saved list.
                 setForm(f => ({ ...f, market: m, keywords: (settings.markets?.[m]?.fixed || data.default_keywords[m] || []).join('\n') }));
               }}
@@ -359,10 +390,19 @@ export default function AgentPage() {
           </div>
           <div className="form-group">
             <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
-              <input type="checkbox" checked={!!settings.keyword_agent_enabled} disabled={!!running} onChange={e => saveSettings({ keyword_agent_enabled: e.target.checked })} />
+              <input type="checkbox" checked={!!settings.keyword_agent_enabled} disabled={!!running} onChange={e => { setTryAdjacent(false); saveSettings({ keyword_agent_enabled: e.target.checked }); }} />
               {t('agent.keyword_agent')}
             </label>
             <p style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 4 }}>{t('agent.keyword_agent_hint')}</p>
+            {settings.keyword_agent_enabled && (
+              <>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, marginTop: 12 }}>
+                  <input type="checkbox" checked={tryAdjacent} disabled={!!running || busy} onChange={e => setTryAdjacent(e.target.checked)} />
+                  {t('agent.adjacent_once')}
+                </label>
+                <p style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 4 }}>{t('agent.adjacent_hint')}</p>
+              </>
+            )}
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
             {running ? (
@@ -420,6 +460,7 @@ export default function AgentPage() {
               <tbody>
                 {runs.map(r => {
                   const n = (k) => r.steps.find(s => s.key === k)?.count ?? '-';
+                  const trial = r.steps.find(s => s.key === 'plan')?.detail?.adjacent;
                   return (
                     <tr key={r.id}>
                       <td className="num" style={{ fontSize: 13, whiteSpace: 'nowrap' }}>{fmtTime(r.created_at)}</td>
@@ -427,6 +468,12 @@ export default function AgentPage() {
                       <td style={{ fontSize: 13 }}>{t(`outreach.country_${r.market || 'PK'}`)}</td>
                       <td>
                         <span className={`badge ${RUN_BADGE[r.status] || 'badge-gray'}`} style={{ whiteSpace: 'nowrap' }}>{t(`agent.run_${r.status}`)}</span>
+                        {trial && r.id !== latest?.id && (
+                          <details style={{ maxWidth: 380, whiteSpace: 'normal' }}>
+                            <summary style={{ cursor: 'pointer' }}>{t('agent.adjacent_title')}</summary>
+                            <AdjacentTrial trial={trial} t={t} />
+                          </details>
+                        )}
                         {r.error && <div style={{ fontSize: 11, color: 'var(--danger)', marginTop: 4 }}>{r.error}</div>}
                       </td>
                       <td>{n('search')}</td>

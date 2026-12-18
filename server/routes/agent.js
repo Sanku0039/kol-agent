@@ -6,10 +6,18 @@ const agent = require('../agent');
 const out = require('../outreach');
 const { MARKETS } = require('../outreach-email');
 const kw = require('../keyword-changes');
+const adjacent = require('../adjacent');
 
 module.exports = function agentRoutes(deps) {
   const { db, youtube, llm, quota } = deps;
   const r = express.Router();
+
+  async function runWithOutcomes(row) {
+    const run = agent.runRow(row);
+    const trial = run?.steps.find(s => s.key === 'plan')?.detail?.adjacent;
+    if (trial?.keyword && run.search_id) trial.outcome = await adjacent.outcome(db, run.id, trial.keyword);
+    return run;
+  }
 
   /** Header strip: each Gmail in use, the markets it sends for, today's count. */
   async function todayPerSender(outreach) {
@@ -35,7 +43,8 @@ module.exports = function agentRoutes(deps) {
     const outreach = await out.getOutreachSettings(db);
     const per = await todayPerSender(outreach);
     const sender = per.market_senders[settings.market] || { configured: false };
-    const runs = (await db.query('SELECT * FROM agent_runs ORDER BY created_at DESC LIMIT 10')).rows.map(agent.runRow);
+    const recent = await db.query('SELECT * FROM agent_runs ORDER BY created_at DESC LIMIT 10');
+    const runs = await Promise.all(recent.rows.map(runWithOutcomes));
     return {
       settings,
       default_keywords: kolAgent.DEFAULT_KEYWORDS,
@@ -65,7 +74,7 @@ module.exports = function agentRoutes(deps) {
   }));
 
   r.post('/runs', handle(async (req) => {
-    const { id } = await agent.startRun(deps, 'manual', req.body?.market || null);
+    const { id } = await agent.startRun(deps, 'manual', req.body?.market || null, { tryAdjacent: req.body?.try_adjacent === true });
     return { id };
   }));
 
@@ -80,7 +89,7 @@ module.exports = function agentRoutes(deps) {
   }));
 
   r.get('/runs/:id', handle(async (req) => {
-    const run = agent.runRow(await db.queryOne('SELECT * FROM agent_runs WHERE id = ?', [req.params.id]));
+    const run = await runWithOutcomes(await db.queryOne('SELECT * FROM agent_runs WHERE id = ?', [req.params.id]));
     if (!run) throw fail('RUN_NOT_FOUND', 'Run not found', 404);
     return run;
   }));

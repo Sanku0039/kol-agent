@@ -40,6 +40,18 @@ test('demo: every seeded run finishes all six steps; the keyword agent plans fro
   assert.ok(arms.has('fixed') && arms.has('agent'));
 });
 
+test('demo: the latest run has an adjacent audience with scored leads, no drafts for them', async () => {
+  const r = await deps.db.queryOne('SELECT id, steps FROM agent_runs ORDER BY created_at DESC LIMIT 1');
+  const trial = JSON.parse(r.steps)[0].detail.adjacent;
+  assert.equal(trial.status, 'searched');
+  const result = await require('../adjacent').outcome(deps.db, r.id, trial.keyword);
+  assert.ok(result.qualified.length > 0);
+  assert.equal(result.scored, result.new);
+  assert.equal((await deps.db.queryOne(
+    'SELECT count(*) n FROM drafts d JOIN channels c ON d.channel_id=c.id WHERE c.found_run_id=? AND c.found_keyword=?',
+    [r.id, trial.keyword])).n, 0);
+});
+
 test('demo: only made-up addresses and names', async () => {
   const emails = (await deps.db.query('SELECT to_email FROM emails')).rows.map(r => r.to_email);
   assert.ok(emails.length > 20);

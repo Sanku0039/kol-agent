@@ -8,6 +8,7 @@
  */
 const crypto = require('crypto');
 const { MARKETS } = require('./outreach-email');
+const { TOPICS } = require('./adjacent');
 
 // ---- Deterministic randomness ---------------------------------------------
 
@@ -71,29 +72,38 @@ const RISKY = ['Colour prediction trick 100% win', 'Double your money in 7 days'
 
 const PHONE = { PK: '+92 300 0000', IN: '+91 90000 0', BD: '+880 1700 000' };
 
-/** ~70 made-up channels per market. */
+// Keep a separate pool for adjacent searches, with their own uploads.
+const ADJACENT_TITLES = {
+  games: ['Testing three casual mobile games', 'Puzzle game review', 'Best offline games on Android'],
+  android: ['Android storage tips', 'Small apps for older phones', 'Testing free utility apps'],
+  study: ['Study tools on a budget', 'Testing mobile flashcards', 'How I organise my study apps'],
+};
+
+/** Made-up channels per market. */
 function buildPool() {
   const pool = [];
   for (const m of MARKETS) {
     const r = rng(`pool-${m}`);
     const used = new Set();
-    for (let i = 1; pool.filter(c => c.country === m).length < 70; i++) {
+    const coreSize = 70, perTopic = 12;
+    for (let i = 1; used.size < coreSize + TOPICS.length * perTopic; i++) {
       const name = `${pick(r, WORDS[m].a)} ${pick(r, WORDS[m].b)} ${String(between(r, 1, 99)).padStart(2, '0')}`;
       if (used.has(name)) continue;
       used.add(name);
+      const topic = TOPICS[Math.floor((used.size - coreSize - 1) / perTopic)]?.id;
       const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '');
       const kind = r() < 0.12 ? 'risky' : r() < 0.2 ? 'off' : 'fit';
       const titles = [];
       for (let k = 0; k < 6; k++) {
         const list = kind === 'fit' ? TITLES[m] : kind === 'off' ? (r() < 0.7 ? OFF_TOPIC : TITLES[m]) : (r() < 0.5 ? RISKY : TITLES[m]);
-        titles.push(`${pick(r, list)}${r() < 0.3 ? ` | Part ${k + 1}` : ''}`);
+        titles.push(`${pick(r, topic ? ADJACENT_TITLES[topic] : list)}${r() < 0.3 ? ` | Part ${k + 1}` : ''}`);
       }
       // About 6 in 10 list a business email; some only WhatsApp.
       const contact = r();
       const email = contact < 0.6 ? `${slug}@demo-creators.test` : null;
       const wa = contact >= 0.6 && contact < 0.8 ? `${PHONE[m]}${String(i).padStart(3, '0')}` : null;
       const about = [
-        kind === 'off' ? 'Vlogs, reviews and daily life.' : 'Online earning tips, app reviews and live withdrawal proofs.',
+        topic ? ADJACENT_TITLES[topic][0] : kind === 'off' ? 'Vlogs, reviews and daily life.' : 'Online earning tips, app reviews and live withdrawal proofs.',
         'New videos every week.',
         email ? `Business inquiries: ${email}` : '',
         wa ? `WhatsApp: ${wa}` : '',
@@ -104,6 +114,7 @@ function buildPool() {
         title: name,
         handle: `@${slug}`,
         country: m,
+        topic,
         description: about,
         subs,
         videos: between(r, 40, 900),
@@ -126,11 +137,12 @@ function youtubeFetch(pool) {
     if (endpoint === 'search') {
       // Each keyword "finds" a stable slice of the region's channels, over
       // three pages (tokens p2, p3): each page starts further along.
-      const list = pool.filter(c => !p.regionCode || c.country === p.regionCode);
+      const topic = TOPICS.find(t => t[p.regionCode] === p.q)?.id;
+      const list = pool.filter(c => (!p.regionCode || c.country === p.regionCode) && c.topic === topic);
       const page = /^p[23]$/.test(p.pageToken || '') ? Number(p.pageToken.slice(1)) : 1;
       const start = (hashNum(p.q) + (page - 1) * 7) % list.length;
-      const n = Math.min(list.length, 18);
-      const items = Array.from({ length: n }, (_, k) => list[(start + k * 3) % list.length]);
+      const n = Math.min(list.length, topic ? 6 : 18);
+      const items = Array.from({ length: n }, (_, k) => list[(start + k * (topic ? 1 : 3)) % list.length]);
       return json({
         items: [...new Set(items)].map(c => ({ id: { kind: 'youtube#channel', channelId: c.id } })),
         ...(page < 3 ? { nextPageToken: `p${page + 1}` } : {}),
@@ -171,13 +183,15 @@ function reviewAnswer(user) {
   const fit = (user.match(/earning|withdraw|kamai|kamao|paise|income|taka|টাকা|पैसे|پیسے|کمائی/gi) || []).length;
   let score = risky ? between(r, 8, 30) : Math.min(95, 30 + Math.min(fit, 8) * 5 + between(r, -22, 14));
   if (!fit && !risky) score = between(r, 15, 40);
+  const adjacent = /casual mobile games|Android storage tips|Study tools on a budget/i.test(user);
+  if (adjacent && !risky) score = between(r, 32, 72);
   const verdict = score >= 70 ? 'strong' : score >= 45 ? 'maybe' : 'reject';
   return {
     score,
     verdict,
     reasons: risky
       ? ['近期视频涉及博彩类内容']
-      : fit >= 4 ? ['内容集中在赚钱 App 测评和提现证明', '观众是想在手机上赚钱的人'] : ['偶尔讲赚钱 App', '主要内容与赚钱无关'],
+      : adjacent ? ['受众可能愿意尝试新应用，需人工核实'] : fit >= 4 ? ['内容集中在赚钱 App 测评和提现证明', '观众是想在手机上赚钱的人'] : ['偶尔讲赚钱 App', '主要内容与赚钱无关'],
     risks: risky ? ['品牌风险：赌博/翻倍类内容'] : score < 45 ? ['受众不匹配'] : [],
     audience_language: /[؀-ۿ]/.test(user) ? 'urdu' : /[ऀ-ॿ]/.test(user) ? 'hindi' : /[ঀ-৿]/.test(user) ? 'regional' : 'mixed',
     pitch_angle: risky ? '不建议合作' : '以“提现快、任务简单”为切入点，请他做一期实测视频',
@@ -282,6 +296,14 @@ function keywordAgentAnswer(messages) {
   const searches = results.filter(r => r.tool === 'search' && !r.out.refused).map(r => r.out);
   const known = new Set(rows.map(r => unescape(r.keyword).toLowerCase()));
   const act = (tool, args, reason) => ({ tool, args, reason });
+  const options = /^ADJACENT options: <data>(.*)<\/data>$/m.exec(users[0]?.content || '');
+  if (turn === 0 && options) {
+    const [topic] = JSON.parse(options[1]);
+    return act('search_adjacent', { topic: topic.id }, `${topic.audience} may also try a short, rewarded app task.`);
+  }
+  if (results.some(r => r.tool === 'search_adjacent')) {
+    return act('finish', { summary: 'Wait for trial scoring before expanding.' }, 'Review this audience first.');
+  }
   // The code has searched the keywords with history; the model proposes new ones.
   if (turn <= 1) {
     const idea = EXPLORE[market].find(k => !known.has(k.toLowerCase()) && !searches.some(s => unescape(s.keyword) === k));

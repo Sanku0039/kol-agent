@@ -27,7 +27,7 @@
  *   { "tool": "...", "args": { ... }, "reason": "..." }
  *
  *   read-only     get_keyword_stats, get_quota_status, get_top_channels
- *   side effects  search, add_keyword, retire_keyword, finish
+ *   side effects  search, search_adjacent, add_keyword, retire_keyword, finish
  *
  * Every limit is enforced here, in code, whatever the model says:
  *   - quota: the arm's budget is half the run's search budget, spent as the
@@ -76,6 +76,7 @@
 const { searchChannels } = require('./youtube-discovery');
 const { analysisParams, loadData, analyze } = require('./roi-analysis');
 const snapshots = require('./roi-snapshots');
+const adjacent = require('./adjacent');
 const kolAgent = require('./kol-agent');
 const priority = require('./priority');
 const { listCandidates } = require('./channels');
@@ -115,7 +116,7 @@ const LIMITS = Object.freeze({
 // Each market's own script, next to Latin (Roman Urdu / Hinglish / Banglish).
 const SCRIPT = { PK: 'Arabic', IN: 'Devanagari', BD: 'Bengali' };
 
-const TOOLS = ['get_keyword_stats', 'get_quota_status', 'get_top_channels', 'search', 'add_keyword', 'retire_keyword', 'finish'];
+const TOOLS = ['get_keyword_stats', 'get_quota_status', 'get_top_channels', 'search', 'search_adjacent', 'add_keyword', 'retire_keyword', 'finish'];
 
 const norm = (s) => String(s ?? '').normalize('NFC').replace(/\s+/g, ' ').trim();
 const same = (a, b) => norm(a).toLowerCase() === norm(b).toLowerCase();
@@ -269,6 +270,11 @@ async function searchEvents(db, market, rates, { exceptRun = null } = {}) {
   ).all(market, exceptRun);
   if (!events.length) return new Map();
   const runs = [...new Set(events.map(e => e.run_id))];
+  const trials = new Map(db.raw.prepare(
+    `SELECT id, json_extract(steps, '$[0].detail.adjacent.keyword') AS keyword,
+            json_extract(steps, '$[0].detail.adjacent.status') AS status
+     FROM agent_runs WHERE market = ? AND search_id IS NOT NULL AND json_valid(steps)`
+  ).all(market).filter(r => r.keyword).map(r => [r.id, r]));
   const found = db.raw.prepare(
     `SELECT id, found_run_id, found_keyword, queued_at FROM channels WHERE found_run_id IN (${runs.map(() => '?').join(',')})`
   ).all(...runs);
@@ -287,6 +293,17 @@ async function searchEvents(db, market, rates, { exceptRun = null } = {}) {
       run_id: e.run_id, at: e.at, page: e.page || 1, units: e.units, new: mine.length, with_email: withEmail,
       expected: round(expected), r0: pending ? null : round(e.units ? (expected * 100) / e.units : 0), pending,
     };
+    const trial = trials.get(e.run_id);
+    if (trial?.keyword === e.keyword) {
+      ev.adjacent = true;
+      ev.qualified = mine.filter(c => adjacent.qualified(ranked.get(c.id))).length;
+      // Keep the booked units, but neither learn nor cool down from a failed
+      // request. A partial set of scores also cannot establish zero fit.
+      if (trial.status === 'failed' || (!pending && mine.some(c => ranked.get(c.id)?.priority_source !== 'ai'))) {
+        ev.incomplete = true;
+        ev.r0 = null;
+      }
+    }
     const key = norm(e.keyword).toLowerCase();
     if (!out.has(key)) out.set(key, []);
     out.get(key).push(ev);
@@ -300,7 +317,7 @@ async function searchEvents(db, market, rates, { exceptRun = null } = {}) {
  * R0 is known (weights 3, 2, 1, newest first). @returns { r0, n }
  */
 function recentR0(events = []) {
-  const last = events.filter(e => !e.pending).slice(0, LIMITS.recent_searches);
+  const last = events.filter(e => !e.pending && !e.incomplete).slice(0, LIMITS.recent_searches);
   if (!last.length) return { r0: null, n: 0 };
   const w = LIMITS.recent_weights.slice(0, last.length);
   const sum = last.reduce((a, e, i) => a + w[i] * e.r0, 0);
@@ -330,7 +347,7 @@ function saturation(events = [], since = null) {
 function pageStats(events = []) {
   const by = new Map();
   for (const e of events) {
-    if (e.pending) continue;
+    if (e.pending || e.incomplete) continue;
     const p = e.page || 1;
     if (!by.has(p)) by.set(p, { page: p, searches: 0, units: 0, expected: 0 });
     const x = by.get(p);
@@ -484,7 +501,7 @@ function keywordTable({ analysis, data, market, lists, rates, searchedThisRun = 
 const SYSTEM = `You propose new YouTube search keywords for an influencer-marketing agent.
 We look for YouTube creators in one market (Pakistan, India or Bangladesh) who make videos about earning money online with apps, to promote our task/offerwall app.
 
-The code has already searched the keywords with history (searched before in this market, or on your list) in its own ranking order; their results are in the first message. Your job is new directions: keywords never searched in this market.
+The code has already searched regular keywords with history in its own ranking order. Your job is new directions: new search terms within the core audience and, only when offered, a separate trial for an adjacent audience.
 
 Each turn, answer with exactly one JSON object and nothing else:
 {"tool": "<name>", "args": {...}, "reason": "<one sentence: why>"}
@@ -494,7 +511,8 @@ The first message already holds the three read-only views; call them again only 
 - get_keyword_stats {}: the market's keywords with searches, quota units, new channels, expected deals (R0 = expected deals per 100 quota units), reply rate (R1, when enough emails), "recent": R0 of its last 3 searches (newest first), a UCB score on them, "pages": R0 per result page, dry_from_page, next_page, and "saturated". "list" is fixed (people's list, not yours), agent (your list) or history (searched before); near_fixed names the fixed keyword a row repeats.
 - get_quota_status {}: your budget and what is left, the history searches the code made, and history_left: keywords with history it will search with budget you leave.
 - get_top_channels {"k": n}: the market's best channels so far (n ≤ 10), to see what good creators talk about.
-- search {"keyword": "..."}: one YouTube search in this market for a NEW keyword. Costs about 101 quota units. Refused for fixed-list keywords, keywords that repeat one in other words (rows marked near_fixed), keywords with history (the code searches those) and the same keyword twice in a run. After each search the code compares its channels with what the fixed keywords found in the last 14 days: when half or more are the same, the keyword is a substantive duplicate, retired from your list and not addable. Look for new ground.
+- search {"keyword": "..."}: one YouTube search in this market for a NEW earning-app keyword. Costs about 101 quota units. Refused for fixed-list keywords, keywords that repeat one in other words (rows marked near_fixed), keywords with history (the code searches those) and the same keyword twice in a run. After each search the code compares its channels with what the fixed keywords found in the last 14 days: when half or more are the same, the keyword is a substantive duplicate, retired from your list and not addable. Look for new ground.
+- search_adjacent {"topic":"..."}: ONLY when ADJACENT options are given, use this for your first search. Choose one offered id and explain in the top-level reason why this audience might try the product. It pays users for trying apps, playing games or completing tasks. Consider previous qualified leads (AI P1/P2 with email) and R0 if available. These are proxies, never claim an unknown audience is profitable. One trial per run, charged to the same budget. Never add a trial to the regular list. If there is no plausible fit, finish with a reason.
 - add_keyword {"keyword": "...", "reason": "..."}: add a keyword to your list (searched by the code in later runs). Only keywords searched this run or that have history.
 - retire_keyword {"keyword": "...", "reason": "..."}: stop searching a keyword on your list or with history, e.g. it is off-topic or brings creators we do not want. Give the evidence. You cannot change the order of the history searches.
 - finish {"summary": "..."}: stop.
@@ -526,7 +544,7 @@ const SATURATED = /^auto: saturated/;
  * @param p.getSettings   () => clean agent settings
  * @returns { decisions, results, searched, cursor_moves, stop_reason, summary, units, explore_units, rates, ... }
  */
-async function runKeywordAgent(deps, { runId, market, budget, getSettings, saveSettings, now = () => new Date() }) {
+async function runKeywordAgent(deps, { runId, market, budget, getSettings, saveSettings, tryAdjacent = false, now = () => new Date() }) {
   const { db, llm, youtube, quota } = deps;
   const runUsed = () => (quota?.runUsed && runId ? quota.runUsed(runId) : quota?.status().used || 0);
   const { snapshot_id, snapshot_at, rates } = await snapshotRates(db, now());
@@ -560,6 +578,7 @@ async function runKeywordAgent(deps, { runId, market, budget, getSettings, saveS
   }
   const since = new Map([...lastChange].map(([k, c]) => [k, c.created_at]));
   const keyOf = (k) => norm(k).toLowerCase();
+  const wasTrial = k => events.get(keyOf(k))?.some(e => e.adjacent);
   const nextPage = (k) => cursors.cursorOf(db, market, k).page;
   const table = async () => {
     data = await loadData(db);
@@ -596,7 +615,7 @@ async function runKeywordAgent(deps, { runId, market, budget, getSettings, saveS
     const runs = two.map(e => e.run_id.slice(0, 8));
     const pages = two.map(e => e.page || 1).reverse();
     if (r.list === 'fixed') { st.saturated.fixed.push({ keyword: r.keyword, runs, pages }); continue; }
-    if (isRetired(r.keyword)) continue;
+    if (wasTrial(r.keyword) || isRetired(r.keyword)) continue;
     const reason = `auto: saturated, R0 = 0 on its last ${LIMITS.saturated_after} pages (pages ${pages.join(', ')}; runs ${runs.join(', ')})`;
     const onList = lists().agent.find(x => same(x, r.keyword));
     if (onList) {
@@ -634,7 +653,7 @@ async function runKeywordAgent(deps, { runId, market, budget, getSettings, saveS
     .filter(r => r.list !== 'fixed' && !r.near_fixed && !nearFixed(r.keyword, lists().fixed))
     .filter(r => {
       if (st.searched.some(x => same(x.keyword, r.keyword))) return false;
-      if (!hasHistory(r.keyword) || isRetired(r.keyword)) return false;
+      if (!hasHistory(r.keyword) || wasTrial(r.keyword) || isRetired(r.keyword)) return false;
       return validateKeyword(r.keyword, market).ok && !dupOf(r.keyword);
     })
     .sort((a, b) => (a.recent.searches > 0) - (b.recent.searches > 0)
@@ -646,7 +665,7 @@ async function runKeywordAgent(deps, { runId, market, budget, getSettings, saveS
   const armLeft = () => Math.max(0, budget.units - st.units);
 
   /** One search of keyword k (already checked), by the code or the model. */
-  async function runSearch(k, { explore, by }) {
+  async function runSearch(k, { explore, by, topic }) {
     const before = runUsed();
     const page = cursors.cursorOf(db, market, k).page;
     const res = await searchChannels(youtube, { keywords: [k], markets: [market], minSubscribers: 1000, strictCountry: true, cursors: cursors.forSearch(db) });
@@ -681,7 +700,7 @@ async function runKeywordAgent(deps, { runId, market, budget, getSettings, saveS
       dupOut = { fixed: overlap.fixed, overlap: overlap.overlap, shared: overlap.shared, total: overlap.total, retired: !!onList };
     }
     st.searched.push({
-      keyword: k, by, explore, page, units, found: res.channels.length, new: fresh, new_per_100: perHundred,
+      keyword: k, by, explore, ...(topic ? { topic } : {}), page, units, found: res.channels.length, new: fresh, new_per_100: perHundred,
       fixed_overlap: { fixed: overlap.fixed, overlap: overlap.overlap, shared: overlap.shared, total: overlap.total },
       ...(dupOut ? { substantive_duplicate: dupOut } : {}),
     });
@@ -738,6 +757,20 @@ async function runKeywordAgent(deps, { runId, market, budget, getSettings, saveS
     };
   };
 
+  // Trial terms never enter the ordinary UCB pool, even after the first page.
+  // A separately configured human keyword takes precedence over a new trial.
+  const evidence = tryAdjacent ? null : adjacent.lowYield(db, market, runId, LIMITS.low_new_per_100);
+  const trial = tryAdjacent || evidence ? {
+    trigger: tryAdjacent ? 'manual' : 'low_yield', evidence,
+    options: adjacent.options(market, events, {
+      cooldownMs, now: now(),
+      blocked: k => !validateKeyword(k, market).ok || nearFixed(k, [...lists().fixed, ...lists().agent])
+        || (hasHistory(k) && !wasTrial(k)) || isRetired(k) || dupOf(k),
+    }),
+  } : null;
+  const reserved = k => nearFixed(k, adjacent.TOPICS.map(t => t[market]));
+  const trialOpen = () => trial?.status === 'not_selected';
+
   const tools = {
     async get_keyword_stats() {
       rows = await table();
@@ -767,11 +800,27 @@ async function runKeywordAgent(deps, { runId, market, budget, getSettings, saveS
         })),
       };
     },
-    // The model's searches: new keywords only.
+    async search_adjacent(args, reason) {
+      if (!trialOpen()) return { refused: 'adjacent_closed' };
+      const option = trial.options.find(o => o.id === args.topic);
+      if (!option) return { refused: 'adjacent_topic' };
+      if (!reason.trim()) return { refused: 'no_reason' };
+      if (armLeft() < LIMITS.search_estimate) return { refused: 'arm_budget' };
+      if (!quota.canCall('search', 1).allowed) return { refused: 'daily_quota' };
+      // Claim the one slot even if the network fails after the quota is booked.
+      Object.assign(trial, { topic: option.id, keyword: option.keyword, reason, status: 'failed' });
+      const { res, out } = await runSearch(option.keyword, { explore: true, by: 'model', topic: option.id });
+      if (res.stopped === 'quota') st.stop = 'quota_exhausted';
+      else if (!res.errors.length) trial.status = out.substantive_duplicate ? 'duplicate' : 'searched';
+      return { ...out, topic: option.id };
+    },
+    // The model's ordinary searches: new keywords only.
     async search(args) {
       const v = validateKeyword(args.keyword, market);
       if (!v.ok) return { refused: v.reason };
       const k = v.keyword;
+      if (reserved(k)) return { refused: 'adjacent_reserved' };
+      if (trialOpen()) return { refused: 'adjacent_first' };
       if (lists().fixed.some(x => same(x, k))) return { refused: 'fixed_list_keyword', conflict: lists().fixed.find(x => same(x, k)) };
       const near = nearFixed(k, lists().fixed);
       if (near) return { refused: 'near_fixed', conflict: near.fixed, rule: near.rule, jaccard: near.jaccard };
@@ -795,6 +844,7 @@ async function runKeywordAgent(deps, { runId, market, budget, getSettings, saveS
       const l = lists();
       const v = validateKeyword(args.keyword, market, { taken: [...l.fixed, ...l.agent] });
       if (!v.ok) return { refused: v.reason };
+      if (reserved(v.keyword) || wasTrial(v.keyword)) return { refused: 'adjacent_reserved' };
       const near = nearFixed(v.keyword, l.fixed);
       if (near) return { refused: 'near_fixed', conflict: near.fixed, rule: near.rule, jaccard: near.jaccard };
       if (saturatedOut(v.keyword)) return { refused: 'saturated' };
@@ -816,6 +866,7 @@ async function runKeywordAgent(deps, { runId, market, budget, getSettings, saveS
       if (!reason) return { refused: 'no_reason' };
       const l = lists();
       if (l.fixed.some(x => same(x, args.keyword))) return { refused: 'fixed_list_keyword' };
+      if (wasTrial(args.keyword) || (trial?.keyword && same(trial.keyword, args.keyword))) return { refused: 'adjacent_reserved' };
       const k = l.agent.find(x => same(x, args.keyword));
       if (k) {
         if (!((rows.find(r => same(r.keyword, k))?.searches || 0) > 0) && !st.searched.some(s => same(s.keyword, k))) return { refused: 'no_evidence' };
@@ -853,6 +904,11 @@ async function runKeywordAgent(deps, { runId, market, budget, getSettings, saveS
   const order0 = historyLeft();
   st.history.stop = await searchHistory(keptForNew, 'history');
   if (st.history.stop === 'quota_exhausted') st.stop = 'quota_exhausted';
+  if (trial) {
+    if (!trial.options.length) trial.status = 'unavailable';
+    else if (armLeft() < LIMITS.search_estimate || !quota.canCall('search', 1).allowed) trial.status = 'no_budget';
+    else trial.status = 'not_selected';
+  }
 
   // 2. The model: new keywords.
   const own = SCRIPT[market] ? new RegExp(`\\p{Script=${SCRIPT[market]}}`, 'u') : null;
@@ -860,6 +916,10 @@ async function runKeywordAgent(deps, { runId, market, budget, getSettings, saveS
   const done = st.searched.map(x => ({ keyword: escapeUntrusted(x.keyword, 80), page: x.page, found: x.found, new: x.new, new_per_100: x.new_per_100, fixed_overlap: x.fixed_overlap.overlap }));
   const intro = [
     `Market: ${market}`,
+    ...(trial?.status === 'not_selected' ? [
+      `ADJACENT options: <data>${JSON.stringify(trial.options)}</data>`,
+      `Trigger: ${trial.trigger}. Use search_adjacent first, or finish. Choose a topic by id, not a keyword.`,
+    ] : []),
     `Your quota budget this run: ${budget.units} units, ${armLeft()} left (${keptForNew} of it kept for new keywords). Each search costs about ${LIMITS.search_estimate}.`,
     order0.length
       ? `The code searched the keywords with history in ranking order (recent R0, UCB): ${st.searched.length} of ${order0.length}. Results (page = which result page of the keyword it fetched): <data>${JSON.stringify(done)}</data>`
@@ -909,7 +969,7 @@ async function runKeywordAgent(deps, { runId, market, budget, getSettings, saveS
     }
     let out;
     try {
-      out = await tools[action.tool](action.args);
+      out = await tools[action.tool](action.args, action.reason);
     } catch (e) {
       out = { refused: 'tool_error', error: String(e.message).slice(0, 200) };
     }
@@ -937,6 +997,7 @@ async function runKeywordAgent(deps, { runId, market, budget, getSettings, saveS
 
   return {
     stop_reason: st.stop,
+    ...(trial ? { adjacent: trial } : {}),
     history_stop: st.history.stop,
     ...(st.history.leftover ? { leftover_stop: st.history.leftover } : {}),
     history_skipped: skipped,
@@ -968,7 +1029,7 @@ function summarize(tool, out) {
   if (out.refused) return null;
   if (tool === 'get_keyword_stats') return { rows: out.rows.length, top: out.rows.slice(0, 5).map(r => ({ keyword: r.keyword, list: r.list, ucb: r.ucb, r0: r.r0 })) };
   if (tool === 'get_top_channels') return { channels: out.channels.length };
-  if (tool === 'search') {
+  if (tool === 'search' || tool === 'search_adjacent') {
     const { new_samples, ...rest } = out;
     return rest;
   }
