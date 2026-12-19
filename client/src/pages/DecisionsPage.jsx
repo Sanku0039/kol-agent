@@ -1,0 +1,262 @@
+import React, { useEffect, useState } from 'react';
+import { api } from '../api/client';
+import { useI18n } from '../i18n';
+import './decisions.css';
+
+const money = n => n == null ? '—' : '¥' + (n / 100).toFixed(2);
+const cents = n => Math.round(Number(n) * 100);
+const percent = n => n == null ? '—' : (100 * n).toFixed(2) + '%';
+const primary = 'btn btn-primary btn-sm';
+const secondary = 'btn btn-secondary btn-sm';
+const danger = 'btn btn-danger btn-sm';
+
+function Trial({ data, act, t }) {
+  const b = data.batch;
+  const paused = b?.status === 'paused';
+  const unit = g => g === 'growth' ? t('每位有效新用户', 'Per new activated user') : t('每千次目标市场播放', 'Per 1,000 target views');
+  const states = { open: t('可以登记', 'Open'), waiting: t('等待结算', 'Waiting'), complete: t('已结束', 'Closed'), paused: t('已止损暂停', 'Paused') };
+  function open(e) {
+    e.preventDefault();
+    const f = new FormData(e.target);
+    act({ action: 'open', cap: cents(f.get('cap')), limit_cost: cents(f.get('limit')), resume: b?.id, note: f.get('note') });
+  }
+  return <section className="card">
+    <h3 className="section-title">{t('P3 试投预算', 'P3 pilot budget')}</h3>
+    <p className="section-hint">{t('签约即占用预算。首笔结算后自动封批，整批结清才可开下一批。', 'Unpaid commitments count. The first settlement seals the batch. Settle all placements before the next batch.')}</p>
+    {data.funnel && <p>{t('本市场累计抽样博主', 'Sample cohort')} · {[
+      ['sampled', t('抽中','Sampled')], ['approved', t('通过','Approved')], ['contacted', t('发信','Sent')],
+      ['replied', t('回复','Replied')], ['committed', t('签约','Signed')], ['settled', t('结算','Settled')],
+    ].map(([k, label]) => label + ' ' + data.funnel[k]).join(' · ')}</p>}
+    {b && <>
+      <div className="dc-line">
+        <b className={paused ? 'dc-risk' : ''}>{states[b.status]}</b>
+        <span>{t('已承诺', 'Committed')} {money(b.committed)} / {money(b.cap)}</span>
+        <span>{t('余额', 'Remaining')} {money(b.remaining)}</span>
+        <span>{t('已结', 'Settled')} {b.settled}/{b.n}</span>
+        {b.status === 'open' && <button className={secondary} onClick={() => act({ action: 'seal', id: b.id })}>{t('结束本批登记', 'Seal batch')}</button>}
+      </div>
+      <progress max={b.cap} value={b.committed} aria-label={t('预算使用', 'Budget used')} />
+      <p>{unit(b.goal)} · {money(b.unit_cost)} / {t('上限', 'Limit')} {money(b.limit_cost)} · {t('实际费用', 'Cost')} {money(b.spent)}</p>
+      {paused && <p className="dc-risk">{t('零转化、超成本线或超预算。复查后填写重启理由。', 'No results or cost limit exceeded. Document a review before reopening.')}</p>}
+    </>}
+    {(!b || paused || b.status === 'complete') && <form onSubmit={open} className="dc-line">
+      <label>{t('批次总额', 'Batch cap')} ¥<input className="form-input" name="cap" type="number" min="0.01" step="0.01" required /></label>
+      <label>{unit(data.goal)} ¥<input className="form-input" name="limit" type="number" min="0.01" step="0.01" required /></label>
+      {paused && <input className="form-input" name="note" placeholder={t('重启理由', 'Restart reason')} required />}
+      <button className={primary}>{t('批准新批次', 'Authorize batch')}</button>
+    </form>}
+  </section>;
+}
+
+function Creator({ c, data, t, act }) {
+  const [note, setNote] = useState('');
+  const [clear, setClear] = useState(false);
+  const [quote, setQuote] = useState('');
+  const v = c.videos;
+  const g = c.guidance;
+  const p3 = c.tier === 'P3';
+  const b = data.batch;
+  const canCommit = !p3 || (b?.goal === data.goal && b?.status === 'open' && b.remaining >= cents(quote));
+  const review = decision => act({ action: 'review', id: c.id, fingerprint: c.fingerprint, note, decision, false_positive: clear });
+  const reasons = {
+    sample: t('抽样复核', 'Blind sample'), brand_safety: t('品牌安全', 'Brand safety'), anomaly: t('互动异常', 'Unusual engagement'),
+    adjacent_review: t('跨赛道', 'Adjacent'), rejected: t('已拒绝', 'Rejected'), paused: t('试投暂停', 'Pilot paused'),
+  };
+  return <article className="dc-creator">
+    <div className="dc-line">
+      <b>{c.name}</b>
+      {c.youtube_id && <a href={'https://www.youtube.com/channel/' + encodeURIComponent(c.youtube_id)} target="_blank" rel="noreferrer">YouTube ↗</a>}
+      {c.block ? <strong className="dc-risk">{reasons[c.block]}</strong> : <>
+        <span>{c.tier} · {t('目标分', 'Goal score')} {c.score ?? '—'}</span>
+        <span>{c.contact || (c.reachable ? t('有邮箱', 'Email available') : t('缺邮箱', 'No email'))}</span>
+      </>}
+    </div>
+    <p>{c.titles?.slice(0, 3).join(' · ')}</p>
+    <div className="dc-line dc-stats">
+      <span>{t('可比视频', 'Comparable videos')} {v?.sample?.length ?? 0}/5</span>
+      <span>{t('播放中位数', 'Median views')} {v?.views?.toLocaleString() ?? '—'}</span>
+      <span>{t('点赞率', 'Like rate')} {percent(v?.likes)}</span>
+      <span>{t('评论率', 'Comment rate')} {percent(v?.comments)}</span>
+      {c.features && <span>{t('匹配 / 表现 / 可信', 'Fit / Performance / Confidence')} {c.features.join(' / ')}</span>}
+    </div>
+    {!v && c.youtube_id && !['sample','rejected','paused'].includes(c.block) &&
+      <button className={secondary} onClick={() => act({ action: 'refresh', id: c.id, fingerprint: c.fingerprint })}>
+        {t('获取近期视频（消耗 YouTube 配额，可能需要重新复核）', 'Fetch recent videos (uses quota, may reset approval)')}
+      </button>}
+    {v?.alerts?.length > 0 && <p className="dc-risk">{t('播放与互动不一致，请核实流量来源。该信号无法证明刷量。', 'Views and engagement diverge. Check traffic sources before judging authenticity.')}</p>}
+    {v?.sample?.length > 0 && <details><summary>{t('逐条视频数据', 'Video statistics')}</summary>
+      {v.sample.map(item => <div className="dc-line" key={item.id}>
+        <a href={'https://www.youtube.com/watch?v=' + encodeURIComponent(item.id)} target="_blank" rel="noreferrer">{item.published?.slice(0, 10)} ↗</a>
+        <span>{t('播放', 'Views')} {item.views ?? '—'}</span><span>♥ {item.likes ?? '—'}</span><span>{t('评论', 'Comments')} {item.comments ?? '—'}</span>
+      </div>)}
+    </details>}
+    {c.block && !['paused','rejected'].includes(c.block) && <div>
+      <p>{c.risks?.join(' · ')}</p>
+      {c.risk && <label><input type="checkbox" checked={clear} onChange={e => setClear(e.target.checked)} /> {t('已核实品牌风险为误报', 'Verified a false positive')}</label>}
+      <div className="dc-line">
+        <input className="form-input dc-note" placeholder={t('写下复核依据', 'Review rationale')} value={note} onChange={e => setNote(e.target.value)} />
+        <button className={primary} disabled={!note.trim() || (c.risk && !clear)} onClick={() => review('approve')}>
+          {c.risk && p3 ? t('转入抽样池', 'Return to pool') : t('允许联系', 'Allow outreach')}
+        </button>
+        <button className={danger} disabled={!note.trim()} onClick={() => review('reject')}>{t('拒绝合作', 'Reject')}</button>
+      </div>
+    </div>}
+    {!c.block && c.decision === 'approve' && <details>
+      <summary>{t('撤销联系许可', 'Revoke approval')}</summary>
+      <div className="dc-line">
+        <input className="form-input dc-note" value={note} onChange={e => setNote(e.target.value)} placeholder={t('写下原因', 'Reason')} />
+        <button className={danger} disabled={!note.trim()} onClick={() => review('reject')}>{t('拒绝并撤下待发邮件', 'Reject and cancel scheduled email')}</button>
+      </div>
+    </details>}
+    {!c.block && g && <details><summary>{t('谈判参考与合作登记', 'Negotiation and commitment')}</summary>
+      <p>{t('同市场同档历史', 'Market and tier history')} · {g.n} {t('单', 'deals')} · {t('费用中位数', 'Median fee')} {money(g.median)}
+        {' · '}{t('中间 50% 区间', 'Middle 50%')} {g.range?.map(money).join(' – ') ?? t('样本不足', 'Insufficient data')} · CPA {money(g.cpa)}</p>
+      <p>{t('该博主已结算', 'Prior deals')} {g.prior} · CPA {money(g.previous_cpa)} · {t('有效新用户中位数', 'Median activated users')} {g.usual_users ?? '—'}</p>
+      <form onSubmit={e => { e.preventDefault(); act({ action: 'commit', id: c.id, version: c.version, batch_id: b?.id, fingerprint: c.fingerprint, quote: cents(quote), confirmed: true }); }}>
+        <div className="dc-line">
+          <label>{t('谈定费用', 'Agreed cost')} ¥ <input className="form-input" type="number" required min="0.01" step="0.01" value={quote} onChange={e => setQuote(e.target.value)} /></label>
+          {quote && g.usual_users > 0 && <span>{t('按历史用户量估算 CPA', 'CPA at past volume')} {money(cents(quote) / g.usual_users)}</span>}
+          {quote && data.goal === 'reach' && v?.views > 0 && <span>{t('按普通播放估算千次成本', 'Cost per 1k ordinary views')} {money(cents(quote) * 1000 / v.views)}</span>}
+        </div>
+        {g.range && cents(quote) > g.range[1] && <p className="dc-risk">{t('高于历史四分位区间，建议核对交付范围，协商置顶或二次展示。', 'Above the historical range. Check scope and discuss a pinned link or second placement.')}</p>}
+        {!canCommit && <p className="dc-risk">{t('缺少当前目标的 P3 批次或可用预算不足。', 'Open a matching P3 batch or check the remaining limit.')}</p>}
+        <div className="dc-line">
+          <label><input type="checkbox" required /> {t('我已确认价格和交付，登记费用承诺', 'I confirm the terms and commitment')}</label>
+          <button className={primary} disabled={!canCommit}>{t('登记合作', 'Record commitment')}</button>
+        </div>
+      </form>
+    </details>}
+  </article>;
+}
+
+export default function DecisionsPage() {
+  const { lang } = useI18n();
+  const t = (zh, en) => lang === 'zh' ? zh : en;
+  const [market, setMarket] = useState('PK');
+  const [data, setData] = useState(null);
+  const [tab, setTab] = useState('rank');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [query, setQuery] = useState('');
+  const [size, setSize] = useState(1);
+  const [limit, setLimit] = useState(10);
+  useEffect(() => {
+    let current = true;
+    setData(null);
+    setError('');
+    api.decisions(market).then(r => { if (current) setData(r); }).catch(e => { if (current) setError(e.message); });
+    return () => { current = false; };
+  }, [market]);
+  async function act(body) {
+    setBusy(true);
+    setError('');
+    try {
+      if (body.action === 'refresh') {
+        const result = await api.refreshCreator(market, body);
+        if (!result.ok) setError(t('没有获取到视频数据，保留原记录。', 'No video data. Previous record kept.'));
+      } else await api.decide(market, { goal: data.goal, ...body });
+      const next = await api.decisions(market);
+      setData(next);
+      if (body.action === 'sample') { setTab('review'); setQuery(''); setSize(1); }
+      if (body.action === 'commit') setTab('deals');
+    } catch (e) { setError(e.message); }
+    finally { setBusy(false); }
+  }
+  const list = data?.creators || [];
+  const groups = {
+    rank: list.filter(c => !c.block),
+    review: list.filter(c => c.block && !['paused','rejected'].includes(c.block)),
+    held: list.filter(c => ['paused','rejected'].includes(c.block)),
+  };
+  const shown = groups[tab]?.filter(c => c.name.toLowerCase().includes(query.trim().toLowerCase()));
+  const tabs = {
+    rank: t('候选排序', 'Ranking'), review: t('待复核', 'Review'), held: t('已拦截', 'Held'),
+    deals: t('预算与结算', 'Budget & results'), weights: t('权重学习', 'Learning'),
+  };
+  return <div className="page-container decisions">
+    <div className="page-header dc-line">
+      <div><h2>{t('合作决策', 'Decisions')}</h2>
+        <p>{t('按市场选择目标。评分辅助选人，报价、签约与付款由人决定。', 'Choose a goal by market. People negotiate, sign and pay.')}</p>
+      </div>
+      <select className="form-input" aria-label={t('市场', 'Market')} value={market} disabled={busy} onChange={e => { setMarket(e.target.value); setQuery(''); setSize(1); }}>
+        <option value="PK">{t('巴基斯坦', 'Pakistan')}</option><option value="IN">{t('印度', 'India')}</option><option value="BD">{t('孟加拉国', 'Bangladesh')}</option>
+      </select>
+    </div>
+    {error && <div className="dc-risk" role="alert">{error} <button className={secondary} onClick={() => window.location.reload()}>{t('刷新', 'Refresh')}</button></div>}
+    {!data && !error && <p>{t('加载中…', 'Loading…')}</p>}
+    {data && <fieldset key={market} disabled={busy}>
+      <div className="card dc-line dc-controls">
+        <div>
+          <h3 className="section-title">{t('投放目标', 'Campaign goal')}</h3>
+          <p className="section-hint">{data.goal === 'growth' ? t('降低首次完成任务的新用户成本', 'Lower activation cost') : t('降低目标市场的千次有效播放成本', 'Lower cost per 1,000 target views')}</p>
+        </div>
+        <div className="dc-line">{['growth','reach'].map(g => <button key={g} className={data.goal === g ? primary : secondary} aria-pressed={data.goal === g} onClick={() => g !== data.goal && act({ action: 'goal', next: g })}>
+          {g === 'growth' ? t('拉新', 'Growth') : t('曝光', 'Reach')}</button>)}</div>
+        <div className="dc-line"><span>{t('P3 可抽样', 'P3 pool')} <b>{data.pool}</b></span>
+          <input aria-label={t('抽样数量', 'Sample size')} type="number" min="1" max={Math.min(20,data.pool)} className="form-input" value={size} onChange={e => setSize(Number(e.target.value))} />
+          <button className={secondary} disabled={!Number.isInteger(size) || size < 1 || size > Math.min(20,data.pool)} onClick={() => act({ action: 'sample', size })}>{t('随机抽样', 'Sample')}</button>
+        </div>
+      </div>
+      <div className="dc-tabs">{Object.entries(tabs).map(([id, label]) => <button key={id} aria-pressed={id === tab} onClick={() => { setTab(id); setLimit(10); setQuery(''); }}>
+        {label}{groups[id] ? ' · ' + groups[id].length : ''}</button>)}</div>
+      {shown && <section className="card">
+        <div className="dc-line dc-controls">
+          <p className="section-hint">{tab === 'review' ? t('抽样时隐藏原评分。复核通过只解除联系限制，不会立即发信。', 'Scores are hidden for samples. Approval only releases the outreach hold.') :
+            t('目标分只用于推荐。缺少可比数据时保留原档位，普通播放仅作参考。', 'Advisory scores preserve the original tiers. Public views are a proxy.')}
+            {' · '}{t('排队或资料不全', 'Queued or incomplete')} {data.incomplete}</p>
+          <input className="form-input" placeholder={t('查找博主', 'Find creator')} value={query} onChange={e => setQuery(e.target.value)} />
+        </div>
+        {shown.slice(0,limit).map(c => <Creator key={c.id + data.goal + c.fingerprint} c={c} data={data} t={t} act={act} />)}
+        {!shown.length && <p>{t('暂无匹配的博主', 'No matching creators')}</p>}
+        {shown.length > limit && <button className={secondary} onClick={() => setLimit(limit + 10)}>{t('加载更多', 'Load more')}</button>}
+      </section>}
+      {tab === 'deals' && <>
+        <Trial data={data} act={act} t={t} />
+        <section className="card"><h3 className="section-title">{t('合作记录', 'Placements')} · {data.placements.length}</h3>
+          <p className="section-hint">{t('新合作观察期（周）', 'Observation period in weeks')} · {data.weeks} · {t('有匹配的已导入合作时请关联，避免重复统计。', 'Link matching imports to avoid counting a deal twice.')}</p>
+          {data.placements.map(p => <Placement key={p.id} p={p} act={act} t={t} />)}
+        </section>
+      </>}
+      {tab === 'weights' && <section className="card">
+        <h3 className="section-title">{t('匹配度 / 内容表现 / 数据可信度', 'Fit / Performance / Confidence')}</h3>
+        <p>{t('每档至少 20 位不同博主的完整结算样本。只用早期结果调参，后期样本中排名前半的每百元产出提升超过 5% 才建议调整。历史回测仍有选择偏差。', 'At least 20 distinct settled creators per tier. Tune on earlier outcomes. Propose only above 5% improvement in top-half results per ¥100 on later data. Selection bias remains.')}</p>
+        {data.weights.map(w => <div className="dc-creator" key={w.tier}><div className="dc-line">
+          <b>{w.tier}</b><span>{w.weights.join('% / ')}%</span>
+          <span>{t('可用样本', 'Eligible')} {w.n} · {t('版本', 'Version')} {w.version}</span>
+          {!!w.version && <button className={secondary} onClick={() => act({ action: 'rollback', tier: w.tier, version: w.version })}>{t('回滚', 'Rollback')}</button>}
+        </div>
+        {w.after != null && <p>{t('后期验证每百元产出', 'Later outcomes per ¥100')} {w.before.toFixed(2)} → {w.after.toFixed(2)} · n={w.test}</p>}
+        {w.proposal && <button className={primary} onClick={() => act({ action: 'approve_weights', tier: w.tier, version: w.version, weights: w.proposal })}>{t('批准权重', 'Approve')} {w.proposal.join(' / ')}</button>}
+        </div>)}
+      </section>}
+    </fieldset>}
+  </div>;
+}
+
+function Placement({ p, act, t }) {
+  const [deal, setDeal] = useState('');
+  const growth = p.goal === 'growth';
+  function submit(e) {
+    e.preventDefault();
+    const f = new FormData(e.target);
+    act({ action: 'settle', id: p.id, confirmed: true, deal_id: deal || null, cost: cents(f.get('cost')),
+      users: growth ? Number(f.get('result')) : null, views: growth ? null : Number(f.get('result')) });
+  }
+  return <article className="dc-creator">
+    <div className="dc-line"><b>{p.name}</b>{p.tier} · {growth ? t('拉新', 'Growth') : t('曝光', 'Reach')} · {money(p.quote)}
+      {p.settled_at ? <span>{t('已结算', 'Settled')} {money(p.cost)} · {growth ? p.users : p.views}</span>
+        : <span>{t('观察截止', 'Matures')} {new Date(p.due_at).toLocaleString()}</span>}
+    </div>
+    {!p.settled_at && Date.parse(p.due_at) <= Date.now() && <form className="dc-line" onSubmit={submit}>
+      <select className="form-input" value={deal} onChange={e => setDeal(e.target.value)}>
+        <option value="">{t('手工结算', 'Manual settlement')}</option>
+        {p.imports.map(d => <option key={d.id} value={d.id}>{d.deal_date} · {money(d.cost)} · {d.users}</option>)}
+      </select>
+      {!deal && <label>{t('总费用', 'Total')} ¥<input type="number" className="form-input" name="cost" required min="0.01" step="0.01" /></label>}
+      {(!growth || !deal) && <label>{growth ? t('完成首次任务的新增用户', 'Activated users') : t('目标市场有效播放', 'Target views')}
+        <input type="number" className="form-input" name="result" required min="0" step="1" /></label>}
+      <label><input type="checkbox" required /> {t('已完成归因与结算', 'Final results confirmed')}</label>
+      <button className={primary}>{t('保存结算', 'Settle')}</button>
+    </form>}
+  </article>;
+}

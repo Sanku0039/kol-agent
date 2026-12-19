@@ -50,13 +50,13 @@ function lowYield(db, market, runId, threshold) {
 }
 
 /** No observations is a valid cold start. Never count a pending page as a
- * miss. A page without any reachable P1/P2 leads rests for the cooldown. */
+ * miss. Keep the direction open while safe P3s still await evaluation. */
 function options(market, events, { now, cooldownMs, blocked }) {
   const choices = [];
   for (const { id, audience, [market]: keyword } of TOPICS) {
     if (blocked(keyword)) continue;
     const last = events.get(keyword.normalize('NFC').toLowerCase())?.find(e => e.adjacent && !e.incomplete);
-    if (last?.pending || (last && !last.qualified && now - Date.parse(last.at) < cooldownMs)) continue;
+    if (last?.pending || (last && !last.qualified && !last.explorable && now - Date.parse(last.at) < cooldownMs)) continue;
     choices.push({
       id, audience, keyword,
       last: last ? { page: last.page, new: last.new, qualified: last.qualified, r0: last.r0 } : null,
@@ -65,7 +65,8 @@ function options(market, events, { now, cooldownMs, blocked }) {
   return choices;
 }
 
-const qualified = r => r?.priority_source === 'ai' && r.priority !== 'P3' && !!outreachEmailOf(r).email;
+const qualified = (r, gate) => r?.priority_source === 'ai' && !gate?.risk && !gate?.incomplete &&
+  gate?.decision !== 'reject' && r.priority !== 'P3' && !!outreachEmailOf(r).email;
 
 /** Recompute on read. The search count in the plan precedes A/B attribution;
  * both attribution and scores can be unavailable when the plan is written. */
@@ -73,12 +74,13 @@ async function outcome(db, runId, keyword) {
   const found = db.raw.prepare(
     "SELECT id, queued_at FROM channels WHERE found_run_id = ? AND found_keyword = ? AND arm = 'agent'"
   ).all(runId, keyword);
+  const gates = require('./eligibility').eligibility(db, found.map(r => r.id));
   const rows = rankCandidates(await candidatesByIds(db, found.map(r => r.id)));
   return {
     new: found.length,
     pending: found.filter(r => r.queued_at).length,
     scored: rows.filter(r => r.priority_source === 'ai').length,
-    qualified: rows.filter(qualified).map(r => ({ name: r.channel_name, tier: r.priority, youtube_id: r.youtube_id })),
+    qualified: rows.filter(r => qualified(r, gates.get(r.id))).map(r => ({ name: r.channel_name, tier: r.priority, youtube_id: r.youtube_id })),
   };
 }
 

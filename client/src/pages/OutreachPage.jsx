@@ -443,7 +443,7 @@ export default function OutreachPage() {
       if (perSender[k] <= (settings.batch_size || 5)) batch.push(i);
     }
     // Emails still to write, in switched-on markets only: a paused market's would only pile up.
-    const toDraft = items.filter(i => i.email && !i.contact && i.draft_status !== 'pending' && liveMarkets.includes(marketOf(i.country)));
+    const toDraft = items.filter(i => !i.creator_hold && i.email && !i.contact && i.draft_status !== 'pending' && liveMarkets.includes(marketOf(i.country)));
     const hasMarket = new Set(allItems.map(i => marketOf(i.country)));
     const here = country === 'all' ? MARKETS : [country];
     return {

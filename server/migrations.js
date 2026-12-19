@@ -348,6 +348,43 @@ function v7(raw) {
   addColumn(raw, 'drafts', 'approved_at TEXT');
 }
 
+// Decision evidence is separate from the mutable model score. Only explicit
+// operator actions can create an approval, spending limit or commitment.
+function v8(raw) {
+  raw.exec(`
+    CREATE TABLE creator_evidence (
+      channel_id TEXT PRIMARY KEY REFERENCES channels(id) ON DELETE CASCADE,
+      state TEXT NOT NULL, videos TEXT, attempts INTEGER NOT NULL DEFAULT 0, checked_at TEXT NOT NULL
+    );
+    CREATE TABLE creator_reviews (
+      channel_id TEXT PRIMARY KEY REFERENCES channels(id) ON DELETE CASCADE,
+      decision TEXT NOT NULL, fingerprint TEXT NOT NULL, note TEXT NOT NULL, at TEXT NOT NULL
+    );
+    CREATE TABLE creator_review_events (
+      id INTEGER PRIMARY KEY, channel_id TEXT NOT NULL, market TEXT NOT NULL,
+      decision TEXT NOT NULL, fingerprint TEXT NOT NULL, note TEXT NOT NULL, at TEXT NOT NULL
+    );
+    CREATE INDEX creator_event_market ON creator_review_events(market,decision,channel_id);
+    CREATE TABLE trial_batches (
+      id TEXT PRIMARY KEY, market TEXT NOT NULL, goal TEXT NOT NULL,
+      cap INTEGER NOT NULL CHECK(cap > 0), limit_cost INTEGER NOT NULL CHECK(limit_cost > 0),
+      opened_at TEXT NOT NULL, sealed_at TEXT, resumed_at TEXT, resume_reason TEXT
+    );
+    CREATE TABLE placements (
+      id TEXT PRIMARY KEY, channel_id TEXT NOT NULL REFERENCES channels(id),
+      market TEXT NOT NULL, tier TEXT NOT NULL, goal TEXT NOT NULL,
+      batch_id TEXT REFERENCES trial_batches(id), quote INTEGER NOT NULL CHECK(quote > 0),
+      snapshot TEXT NOT NULL, signed_at TEXT NOT NULL, due_at TEXT NOT NULL,
+      cost INTEGER, users INTEGER, views INTEGER, settled_at TEXT, deal_id TEXT UNIQUE
+    );
+    CREATE UNIQUE INDEX one_open_placement ON placements(channel_id) WHERE settled_at IS NULL;
+    CREATE TABLE ranking_versions (
+      id INTEGER PRIMARY KEY, market TEXT NOT NULL, goal TEXT NOT NULL, tier TEXT NOT NULL,
+      weights TEXT NOT NULL, evidence TEXT NOT NULL, at TEXT NOT NULL, retired_at TEXT
+    );
+  `);
+}
+
 const MIGRATIONS = [
   { version: 2, name: 'roi-feedback lineage and ledgers', up: v2 },
   { version: 3, name: 'channel queue and quota key', up: v3 },
@@ -355,6 +392,7 @@ const MIGRATIONS = [
   { version: 5, name: 'scoring proposals', up: v5 },
   { version: 6, name: 'llm prefix-cache tokens', up: v6 },
   { version: 7, name: 'reviewed drafts', up: v7 },
+  { version: 8, name: 'creator decisions and trial budgets', up: v8 },
 ];
 const LATEST = MIGRATIONS[MIGRATIONS.length - 1].version;
 

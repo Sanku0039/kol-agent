@@ -1,8 +1,8 @@
 /**
  * Outreach priority for discovery candidates.
  *
- * Every candidate gets contacted; the score only decides the order and the
- * fee level (business rule from the operator, 2026-12-02):
+ * The score sets the legacy tier. Outreach eligibility is checked separately
+ * in eligibility.js. A low score alone is not a brand safety finding.
  *   P1  score >= 70  — contact first, offer the higher fee
  *   P2  45..69       — regular
  *   P3  < 45         — contact last, offer the lower fee

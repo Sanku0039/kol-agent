@@ -49,12 +49,13 @@ function stepText(step, t) {
         : t('agent.search_text', { found: d.found, duplicates: d.duplicates, count: fresh, quota: d.quota_used }) + queue) + arms;
     }
     case 'contacts':
-      return t('agent.contacts_text', { checked: d.checked, email: d.with_email, other: d.other_only, none: d.none });
+      return t('agent.contacts_text', { checked: d.checked, email: d.with_email, other: d.other_only, none: d.none }) + (d.missing ? t('agent.missing', { count: d.missing }) : '');
     case 'score':
       if (d.llm_unavailable) return t('agent.score_unavailable', { reason: t(`agent.llm_${d.llm_unavailable.code === 'LLM_BUDGET_EXHAUSTED' ? 'cap' : 'balance'}`), requeued: d.requeued ?? 0 });
       return t('agent.score_text', { p1: d.P1 || 0, p2: d.P2 || 0, p3: d.P3 || 0, cost: usd(d.cost_usd) }) + cacheHit(d, t);
     case 'draft':
       if (d.reason === 'market_paused') return t('agent.draft_market_paused');
+      if (!d.drafted && d.not_drafted?.held_for_review) return t('agent.held', { count: d.not_drafted.held_for_review });
       if (!d.drafted && d.not_drafted?.adjacent_review) return t('agent.adjacent_review', { count: d.not_drafted.adjacent_review });
       return d.reason === 'no_email'
         ? t('agent.draft_no_email')

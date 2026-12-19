@@ -1,0 +1,217 @@
+const express = require('express');
+const { randomInt } = require('crypto');
+const { handle } = require('./http');
+const { fail, nowIso, newId } = require('../util');
+const { listCandidates } = require('../channels');
+const { outreachEmailOf } = require('../outreach');
+const { marketOf } = require('../outreach-email');
+const { videoQuality } = require('../video-quality');
+const { fetchChannelEvidence } = require('../youtube-discovery');
+const { eligibility } = require('../eligibility');
+const { setSetting } = require('../settings');
+const { analysisParams } = require('../roi-analysis');
+const { currentRates } = require('../fx');
+const rank = require('../ranking');
+const budgets = require('../trial-batches');
+
+function check(ok, code, message) {
+  if (!ok) throw fail(code, message);
+}
+const noteOf = body => typeof body.note === 'string' ? body.note.trim().slice(0, 500) : '';
+const count = n => Number.isSafeInteger(n) && n >= 0 && n <= 1e12;
+
+// Imported benchmarks use the ROI page's current-rate convention. Only
+// counted, non-estimated, mature records with a tier at signing are peers.
+async function benchmarks(db, market, weeks) {
+  const rates = await currentRates(db);
+  const until = new Date(Date.now() - weeks * 7 * 86400000).toISOString().slice(0, 10);
+  return db.raw.prepare(`SELECT id,channel_id,users,currency,deal_date,tier_at_signing AS tier,
+      COALESCE(prepay_pkr,0)+COALESCE(paid_pkr,0) AS local_cost FROM deals d
+    WHERE market=? AND date(deal_date) IS NOT NULL AND deal_date<=? AND excluded=0 AND estimated=0 AND users>=0
+      AND EXISTS(SELECT 1 FROM deal_weeks w WHERE w.deal_id=d.id AND w.counted=1 AND w.estimated=0)
+      AND NOT EXISTS(SELECT 1 FROM placements p WHERE p.deal_id=d.id)`).all(market, until)
+    .map(d => ({ ...d, cost: Math.round(100 * d.local_cost / rates[d.currency]) }))
+    .filter(d => d.cost > 0 && Number.isSafeInteger(d.cost));
+}
+
+async function context(db, market) {
+  check(marketOf(market), 'MARKET', 'Choose a market');
+  const goal = await rank.goalOf(db, market);
+  const { mature_weeks: weeks } = await analysisParams(db);
+  const batch = budgets.latest(db, market);
+  const placements = db.raw.prepare(`SELECT p.*, c.name FROM placements p JOIN channels c ON c.id=p.channel_id
+    WHERE p.market=? ORDER BY p.signed_at DESC`).all(market);
+  const weights = rank.rankings(db, market, goal, placements);
+  const candidates = await listCandidates(db, 'country=?', [market]);
+  const gates = eligibility(db, candidates.map(c => c.id));
+  const creators = candidates.map(c => {
+    const gate = gates.get(c.id);
+    const { tier, videos, block } = gate;
+    const w = weights.find(x => x.tier === tier);
+    const features = rank.features(c.llm_score, videos, goal);
+    return {
+      id: c.id, market, name: c.channel_name, youtube_id: c.youtube_id, titles: c.recent_titles.slice(0, 5),
+      reachable: !!outreachEmailOf(c).email, contact: c.email_status, tier, block,
+      trial: gate.trial, risk: gate.risk, decision: gate.decision, fingerprint: gate.fingerprint,
+      risks: c.llm_risks, videos, features, fit: c.llm_score,
+      score: w && !gate.incomplete ? rank.score(features, w.weights) : null,
+      version: w?.version, weights: w?.weights,
+    };
+  });
+  return { market, goal, weeks, batch, placements, weights, creators };
+}
+
+function matchingDeals(history, p) {
+  return history.filter(d => d.channel_id === p.channel_id && d.deal_date >= p.signed_at.slice(0, 10));
+}
+
+async function dashboard(db, market) {
+  const ctx = await context(db, market);
+  const imported = await benchmarks(db, market, ctx.weeks);
+  const history = imported.concat(ctx.placements.filter(p => p.settled_at && p.users != null));
+  const active = new Set(ctx.placements.filter(p => !p.settled_at).map(p => p.channel_id));
+  const visible = ctx.creators.filter(c => c.tier && c.block !== 'incomplete' && c.block !== 'p3' && !active.has(c.id));
+  const creators = visible.map(c => c.block === 'sample'
+    ? { id: c.id, name: c.name, youtube_id: c.youtube_id, titles: c.titles, videos: c.videos, block: c.block, fingerprint: c.fingerprint }
+    : { ...c, guidance: rank.guidance(history, c.id, c.tier) });
+  creators.sort((a, b) => (b.score ?? -1) - (a.score ?? -1) || (b.fit ?? -1) - (a.fit ?? -1));
+  const placements = ctx.placements.map(({ snapshot, ...p }) => ({
+    ...p, imports: p.settled_at ? [] : matchingDeals(imported, p).map(({ id, deal_date, cost, users }) => ({ id, deal_date, cost, users })),
+  }));
+  const funnel = db.raw.prepare(`WITH sampled AS (
+      SELECT channel_id, MIN(at) AS sampled_at FROM creator_review_events
+      WHERE decision='sample' AND market=? GROUP BY channel_id
+    ) SELECT COUNT(*) AS sampled,
+      COUNT(CASE WHEN EXISTS(SELECT 1 FROM creator_review_events r WHERE r.channel_id=s.channel_id
+        AND r.at >= s.sampled_at AND r.decision='approve') THEN 1 END) AS approved,
+      COUNT(e.sent_at) AS contacted, COUNT(e.reply_at) AS replied,
+      COUNT(CASE WHEN EXISTS(SELECT 1 FROM placements p WHERE p.channel_id=s.channel_id
+        AND p.signed_at>=s.sampled_at AND p.tier='P3') THEN 1 END) AS committed,
+      COUNT(CASE WHEN EXISTS(SELECT 1 FROM placements p WHERE p.channel_id=s.channel_id
+        AND p.signed_at>=s.sampled_at AND p.tier='P3' AND p.settled_at IS NOT NULL) THEN 1 END) AS settled
+    FROM sampled s LEFT JOIN emails e ON e.channel_id=s.channel_id AND e.sent_at>=s.sampled_at`).get(market);
+  return { ...ctx, creators, placements, funnel,
+    pool: ctx.creators.filter(canSample).length,
+    incomplete: ctx.creators.filter(c => c.block === 'incomplete').length };
+}
+
+const canSample = c => c.block === 'p3' && c.reachable && !c.contact;
+
+function review(db, c, decision, note) {
+  const at = nowIso();
+  db.raw.prepare(`INSERT INTO creator_review_events(channel_id,market,decision,fingerprint,note,at)
+    VALUES(?,?,?,?,?,?)`).run(c.id, c.market, decision, c.fingerprint, note, at);
+  db.raw.prepare(`INSERT INTO creator_reviews(channel_id,decision,fingerprint,note,at) VALUES(?,?,?,?,?)
+    ON CONFLICT(channel_id) DO UPDATE SET decision=excluded.decision, fingerprint=excluded.fingerprint,
+      note=excluded.note, at=excluded.at`).run(c.id, decision, c.fingerprint, note, at);
+  if (decision === 'reject') db.raw.prepare(`UPDATE emails SET status='draft', scheduled_at=NULL,
+    sender_key=NULL WHERE channel_id=? AND status='scheduled'`).run(c.id);
+}
+
+function commit(db, ctx, c, body) {
+  const { market, goal, weeks, batch, placements } = ctx;
+  check(c.tier && !c.block && body.version === c.version && body.confirmed === true, 'HELD', 'Confirm the current recommendation first');
+  check(!placements.some(p => p.channel_id === c.id && !p.settled_at), 'DUPLICATE', 'Already committed');
+  const quote = budgets.money(body.quote);
+  const trial = c.tier === 'P3';
+  if (trial) budgets.checkCapacity(batch, goal, body);
+  const signed = nowIso();
+  const due = new Date(Date.parse(signed) + weeks * 7 * 86400000).toISOString();
+  const keyword = db.raw.prepare('SELECT found_keyword FROM channels WHERE id=?').get(c.id).found_keyword;
+  const snapshot = JSON.stringify({ keyword, features: c.features, score: c.score, fit: c.fit, videos: c.videos,
+    version: c.version, weights: c.weights, trial: c.trial, approval: c.decision, fingerprint: c.fingerprint });
+  db.raw.prepare(`INSERT INTO placements(id,channel_id,market,tier,goal,batch_id,quote,snapshot,signed_at,due_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?)`).run(newId(), c.id, market, c.tier, goal, trial ? batch.id : null, quote, snapshot, signed, due);
+}
+
+async function settle(db, ctx, body) {
+  const p = ctx.placements.find(x => x.id === body.id);
+  check(p && !p.settled_at && p.due_at <= nowIso() && body.confirmed === true, 'NOT_MATURE', 'Confirm final results after the observation period');
+  let { users, cost } = body;
+  if (body.deal_id) {
+    const hit = matchingDeals(await benchmarks(db, ctx.market, ctx.weeks), p).find(d => d.id === body.deal_id);
+    check(hit, 'BAD_DEAL', 'Choose an unused settled deal for this creator');
+    ({ users, cost } = hit);
+  }
+  const views = body.views ?? null;
+  check((count(users) || (p.goal === 'reach' && users == null)) && (count(views) || (p.goal === 'growth' && views == null)),
+    'RESULT', 'Enter a final outcome, including zero');
+  // Do not discard a cost overrun. It must count towards the stop condition.
+  db.raw.prepare(`UPDATE placements SET cost=?, users=?, views=?, settled_at=?, deal_id=? WHERE id=?`)
+    .run(budgets.money(cost), users ?? null, views, nowIso(), body.deal_id || null, p.id);
+  if (p.batch_id) db.raw.prepare('UPDATE trial_batches SET sealed_at=COALESCE(sealed_at,?) WHERE id=?').run(nowIso(), p.batch_id);
+}
+
+async function apply(db, market, body) {
+  const ctx = await context(db, market);
+  const { action } = body;
+  check(body.goal === ctx.goal, 'STALE', 'Refresh the market goal');
+  const note = noteOf(body);
+  switch (action) {
+    case 'goal':
+      check(rank.GOALS.includes(body.next), 'GOAL', 'Choose growth or reach');
+      await setSetting(db, 'goal_' + market, body.next);
+      break;
+    case 'sample': {
+      const pool = ctx.creators.filter(canSample);
+      check(Number.isInteger(body.size) && body.size > 0 && body.size <= Math.min(20, pool.length), 'SIZE', 'Invalid sample size');
+      for (let i = 0; i < body.size; i++) review(db, pool.splice(randomInt(pool.length), 1)[0], 'sample', '');
+      break;
+    }
+    case 'open':
+      budgets.openBatch(db, market, ctx.goal, { ...body, note });
+      break;
+    case 'seal':
+      check(ctx.batch?.status === 'open' && ctx.batch.id === body.id, 'BATCH', 'No matching open batch');
+      db.raw.prepare('UPDATE trial_batches SET sealed_at=? WHERE id=?').run(nowIso(), body.id);
+      break;
+    case 'settle':
+      await settle(db, ctx, body);
+      break;
+    case 'approve_weights':
+    case 'rollback':
+      rank.changeWeights(db, market, ctx.goal, body, ctx.placements);
+      break;
+    case 'review':
+    case 'commit': {
+      const c = ctx.creators.find(x => x.id === body.id);
+      check(c && body.fingerprint === c.fingerprint, 'STALE', 'Evidence changed. Review again');
+      if (action === 'commit') return commit(db, ctx, c, body);
+      check(note && ['reject', 'approve'].includes(body.decision), 'REVIEW', 'Choose a decision and record why');
+      if (body.decision === 'approve') {
+        check(['brand_safety','sample','adjacent_review','anomaly'].includes(c.block), 'HELD', 'Approval unavailable');
+        check(!c.risk || c.block === 'sample' || body.false_positive === true, 'RISK', 'Confirm a false positive before releasing');
+      }
+      const clear = c.tier === 'P3' && c.block === 'brand_safety' && body.decision === 'approve';
+      review(db, c, clear ? 'clear' : body.decision, note);
+      break;
+    }
+    default: throw fail('ACTION', 'Unknown decision');
+  }
+}
+
+module.exports = function decisionRoutes({ db, youtube }) {
+  const r = express.Router();
+  r.get('/:market', handle(req => dashboard(db, req.params.market)));
+  // Explicit refresh for pre-migration creators. No score, draft or send.
+  r.post('/:market/refresh', handle(async req => {
+    const market = marketOf(req.params.market);
+    check(market && typeof req.body?.id === 'string', 'MARKET', 'Choose a channel and market');
+    const [c] = await listCandidates(db, 'country=? AND id=?', [market, req.body.id]);
+    check(c?.youtube_id && youtube.isConfigured(), 'LOOKUP', 'YouTube lookup unavailable');
+    const gate = eligibility(db, [c.id]).get(c.id);
+    check(gate.fingerprint === req.body.fingerprint && !gate.incomplete, 'STALE', 'Refresh the page first');
+    const ev = (await fetchChannelEvidence(youtube, [c.youtube_id]))[c.youtube_id];
+    if (!ev?.metrics || ev.failed) return { ok: false };
+    check(eligibility(db, [c.id]).get(c.id)?.fingerprint === gate.fingerprint, 'STALE', 'Evidence changed');
+    await db.exec(`INSERT INTO creator_evidence(channel_id,state,videos,checked_at) VALUES(?,'ready',?,?)
+      ON CONFLICT(channel_id) DO UPDATE SET videos=excluded.videos, checked_at=excluded.checked_at`,
+    [c.id, JSON.stringify(videoQuality(ev.metrics)), nowIso()]);
+    return { ok: true };
+  }));
+  r.post('/:market', handle(async req => {
+    await db.transaction(tx => apply(tx, req.params.market, req.body || {}));
+    return { ok: true };
+  }));
+  return r;
+};

@@ -1,0 +1,72 @@
+const { createHash } = require('crypto');
+const { parseJson } = require('./util');
+const { inList } = require('./db');
+const { tierOf } = require('./priority');
+
+// Editing the email is separate from reviewing the creator. Ambiguous
+// matches (e.g. a warning about a scam) always need human review.
+function assess(r) {
+  const risk = parseJson(r.fit_flags, []).includes('brand_safety') ||
+    /博彩|赌博|下注|诈骗|色情|成人内容|黑客|骗局|高利贷|破解|赌钱|品牌安全|casino|betting|gambl|scam|adult content|mod apk|crypto pump|loan app|colour prediction/i.test(r.risks || '');
+  const ai = r.status === 'done' && r.score != null;
+  const tier = ai ? tierOf(r.score) : null;
+  const trial = !!r.trial;
+  const videos = parseJson(r.videos, null);
+  const incomplete = !!(r.queued_at || (r.state && r.state !== 'ready') ||
+    (r.found_run_id && (!r.checked || !ai)) || (r.status && !ai));
+  const key = [tier, r.score, r.scored_at, r.country, r.description, r.recent_titles, r.fit_flags, r.risks, r.state, trial, r.videos];
+  const fingerprint = createHash('sha256').update(JSON.stringify(key)).digest('hex');
+  // Rejection persists. New scores or evidence invalidate approval.
+  const decision = r.decision === 'reject' || r.fingerprint === fingerprint ? r.decision : null;
+  let block = null;
+  if (decision === 'reject') block = 'rejected';
+  else if (incomplete) block = 'incomplete';
+  else if (decision !== 'approve') {
+    if (risk && !['clear', 'sample'].includes(decision)) block = 'brand_safety';
+    else if (tier === 'P3') block = decision === 'sample' ? 'sample' : 'p3';
+    else if (trial) block = 'adjacent_review';
+    else if (videos?.alerts?.length) block = 'anomaly';
+  }
+  return { tier, risk, trial, incomplete, videos, decision, fingerprint, block, attempts: r.attempts || 0 };
+}
+
+function eligibility(db, ids = null) {
+  if (ids && !ids.length) return new Map();
+  const rows = db.raw.prepare(`
+    SELECT c.id, c.country, c.description, c.recent_titles, c.fit_flags, c.found_run_id, c.queued_at,
+      x.checked_at AS checked, s.status, s.score, s.risks, s.scored_at,
+      e.state, e.videos, e.attempts, v.decision, v.fingerprint,
+      (c.arm = 'agent' AND c.found_keyword = json_extract(a.steps, '$[0].detail.adjacent.keyword')) AS trial
+    FROM channels c LEFT JOIN channel_contacts x ON x.channel_id = c.id
+    LEFT JOIN scores s ON s.channel_id = c.id
+    LEFT JOIN agent_runs a ON a.id = c.found_run_id AND json_valid(a.steps)
+    LEFT JOIN creator_evidence e ON e.channel_id = c.id
+    LEFT JOIN creator_reviews v ON v.channel_id = c.id
+    ${ids ? 'WHERE c.id IN (' + inList(ids) + ')' : ''}`).all(...(ids || []));
+  const paused = new Map();
+  return new Map(rows.map(r => {
+    const gate = assess(r);
+    if (gate.tier === 'P3' && !gate.block) {
+      if (!paused.has(r.country)) paused.set(r.country, require('./trial-batches').latest(db, r.country)?.status === 'paused');
+      if (paused.get(r.country)) gate.block = 'paused';
+    }
+    return [r.id, gate];
+  }));
+}
+
+const blocked = (db, id) => eligibility(db, [id]).get(id)?.block;
+// Older fixed-arm errors had no keyword attribution. Conservatively omit
+// those runs from performance estimates but keep the billed quota visible.
+function failedPages(db) {
+  const failed = new Set();
+  for (const r of db.raw.prepare(`SELECT s.run_id, s.status, s.error, a.steps
+    FROM searches s JOIN agent_runs a ON a.id = s.run_id`).all()) {
+    if (r.status !== 'complete' || r.error) failed.add(r.run_id);
+    const plan = parseJson(r.steps, [])?.[0]?.detail;
+    for (const q of plan?.searched || []) if (q.errors) failed.add(r.run_id + ':' + q.keyword);
+    if (plan?.adjacent?.status === 'failed') failed.add(r.run_id + ':' + plan.adjacent.keyword);
+  }
+  return (run, keyword) => failed.has(run) || failed.has(run + ':' + keyword);
+}
+
+module.exports = { eligibility, blocked, failedPages };

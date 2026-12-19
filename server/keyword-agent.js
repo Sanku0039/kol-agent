@@ -83,6 +83,7 @@ const { listCandidates } = require('./channels');
 const { outreachEmailOf } = require('./outreach');
 const kw = require('./keyword-changes');
 const cursors = require('./search-cursors');
+const { eligibility, failedPages } = require('./eligibility');
 const { parseJson } = require('./util');
 
 const LIMITS = Object.freeze({
@@ -278,6 +279,8 @@ async function searchEvents(db, market, rates, { exceptRun = null } = {}) {
   const found = db.raw.prepare(
     `SELECT id, found_run_id, found_keyword, queued_at FROM channels WHERE found_run_id IN (${runs.map(() => '?').join(',')})`
   ).all(...runs);
+  const gates = eligibility(db, found.map(c => c.id));
+  const failed = failedPages(db);
   const ranked = new Map(priority.rankCandidates(await listCandidates(db, `id IN (${found.map(() => '?').join(',') || "''"})`, found.map(c => c.id))).map(c => [c.id, c]));
   const out = new Map();
   for (const e of events) {
@@ -286,17 +289,25 @@ async function searchEvents(db, market, rates, { exceptRun = null } = {}) {
     let expected = 0;
     for (const c of mine) {
       const r = ranked.get(c.id);
-      if (r && outreachEmailOf(r).email) { withEmail++; expected += rates[r.priority] || 0; }
+      if (r && !gates.get(c.id).incomplete && !gates.get(c.id).risk && gates.get(c.id).decision !== 'reject' && outreachEmailOf(r).email) { withEmail++; expected += rates[r.priority] || 0; }
     }
     const pending = mine.some(c => c.queued_at);
     const ev = {
       run_id: e.run_id, at: e.at, page: e.page || 1, units: e.units, new: mine.length, with_email: withEmail,
       expected: round(expected), r0: pending ? null : round(e.units ? (expected * 100) / e.units : 0), pending,
     };
+    if (failed(e.run_id, e.keyword) || mine.some(c => !c.queued_at && gates.get(c.id).incomplete)) {
+      ev.incomplete = true;
+      ev.r0 = null;
+    }
     const trial = trials.get(e.run_id);
     if (trial?.keyword === e.keyword) {
       ev.adjacent = true;
-      ev.qualified = mine.filter(c => adjacent.qualified(ranked.get(c.id))).length;
+      ev.qualified = mine.filter(c => adjacent.qualified(ranked.get(c.id), gates.get(c.id))).length;
+      ev.explorable = mine.some(c => {
+        const gate = gates.get(c.id);
+        return gate.tier === 'P3' && [null, 'p3', 'sample'].includes(gate.block) && outreachEmailOf(ranked.get(c.id)).email;
+      });
       // Keep the booked units, but neither learn nor cool down from a failed
       // request. A partial set of scores also cannot establish zero fit.
       if (trial.status === 'failed' || (!pending && mine.some(c => ranked.get(c.id)?.priority_source !== 'ai'))) {
@@ -476,6 +487,12 @@ function keywordTable({ analysis, data, market, lists, rates, searchedThisRun = 
   for (const r of all) {
     const ev = events.get(r.keyword.toLowerCase()) || [];
     const recent = recentR0(ev);
+    if (ev.some(e => e.incomplete || e.pending)) {
+      const valid = ev.filter(e => e.r0 != null);
+      const units = valid.reduce((sum, e) => sum + e.units, 0);
+      r.expected_deals = round(valid.reduce((sum, e) => sum + e.expected, 0));
+      r.r0 = units ? round(100 * r.expected_deals / units) : null;
+    }
     r.recent = { r0: recent.r0, searches: recent.n, last: ev.slice(0, LIMITS.recent_searches).map(e => (e.pending ? 'pending' : e.r0)) };
     const ps = pageStats(ev);
     r.pages = ps.pages.map(p => ({ page: p.page, searches: p.searches, r0: p.r0 }));
@@ -508,6 +525,7 @@ Each turn, answer with exactly one JSON object and nothing else:
 
 Tools:
 The first message already holds the three read-only views; call them again only to refresh.
+- Use campaign.goal (growth = first task completions, reach = target-market views). campaign.observed gives historical results per 100 CNY from settled placements. Compare only within the same tier and market. Use these as hypotheses for new keywords, never proof of causation. Treat unknown returns as missing.
 - get_keyword_stats {}: the market's keywords with searches, quota units, new channels, expected deals (R0 = expected deals per 100 quota units), reply rate (R1, when enough emails), "recent": R0 of its last 3 searches (newest first), a UCB score on them, "pages": R0 per result page, dry_from_page, next_page, and "saturated". "list" is fixed (people's list, not yours), agent (your list) or history (searched before); near_fixed names the fixed keyword a row repeats.
 - get_quota_status {}: your budget and what is left, the history searches the code made, and history_left: keywords with history it will search with budget you leave.
 - get_top_channels {"k": n}: the market's best channels so far (n ≤ 10), to see what good creators talk about.
@@ -700,12 +718,12 @@ async function runKeywordAgent(deps, { runId, market, budget, getSettings, saveS
       dupOut = { fixed: overlap.fixed, overlap: overlap.overlap, shared: overlap.shared, total: overlap.total, retired: !!onList };
     }
     st.searched.push({
-      keyword: k, by, explore, ...(topic ? { topic } : {}), page, units, found: res.channels.length, new: fresh, new_per_100: perHundred,
+      keyword: k, by, explore, ...(res.errors.length ? { errors: res.errors.length } : {}), ...(topic ? { topic } : {}), page, units, found: res.channels.length, new: fresh, new_per_100: perHundred,
       fixed_overlap: { fixed: overlap.fixed, overlap: overlap.overlap, shared: overlap.shared, total: overlap.total },
       ...(dupOut ? { substantive_duplicate: dupOut } : {}),
     });
     if (!history.has(keyOf(k))) history.set(keyOf(k), k);
-    st.lowStreak = perHundred < LIMITS.low_new_per_100 ? st.lowStreak + 1 : 0;
+    if (!res.errors.length) st.lowStreak = perHundred < LIMITS.low_new_per_100 ? st.lowStreak + 1 : 0;
     return {
       res,
       out: {
@@ -771,12 +789,14 @@ async function runKeywordAgent(deps, { runId, market, budget, getSettings, saveS
   const reserved = k => nearFixed(k, adjacent.TOPICS.map(t => t[market]));
   const trialOpen = () => trial?.status === 'not_selected';
 
+  const campaign = await require('./ranking').keywordFeedback(db, market);
   const tools = {
     async get_keyword_stats() {
       rows = await table();
       return {
         market,
         deal_rates_by_tier: rates,
+        campaign: { ...campaign, observed: campaign.observed.map(o => ({ ...o, keyword: escapeUntrusted(o.keyword, 80) })) },
         rows: rows.slice(0, LIMITS.stats_rows).map(r => ({ ...r, keyword: escapeUntrusted(r.keyword, 80) })),
       };
     },
@@ -786,15 +806,19 @@ async function runKeywordAgent(deps, { runId, market, budget, getSettings, saveS
     async get_top_channels(args) {
       const k = Math.max(1, Math.min(LIMITS.top_channels, parseInt(args.k, 10) || 5));
       const order = { P1: 0, P2: 1, P3: 2 };
-      const list = priority.rankCandidates(await listCandidates(db, 'country = ?', [market]))
+      const candidates = await listCandidates(db, 'country = ?', [market]);
+      const gates = eligibility(db, candidates.map(c => c.id));
+      const keywords = new Map(db.raw.prepare('SELECT id,found_keyword FROM channels WHERE country=?').all(market).map(r => [r.id, r.found_keyword]));
+      const list = priority.rankCandidates(candidates)
+        .filter(c => c.priority_source === 'ai' && !gates.get(c.id).block)
         .sort((a, b) => (order[a.priority] ?? 3) - (order[b.priority] ?? 3) || (b.llm_score || 0) - (a.llm_score || 0) || (b.subscribers || 0) - (a.subscribers || 0))
         .slice(0, k);
       return {
         channels: list.map(c => ({
-          name: escapeUntrusted(c.name, 80),
+          name: escapeUntrusted(c.channel_name, 80),
           tier: c.priority,
           subscribers: c.subscribers,
-          found_keyword: c.found_keyword ? escapeUntrusted(c.found_keyword, 80) : null,
+          found_keyword: keywords.get(c.id) ? escapeUntrusted(keywords.get(c.id), 80) : null,
           about: escapeUntrusted(c.description, 160),
           recent_titles: (c.recent_titles || []).slice(0, 3).map(t => escapeUntrusted(t, 80)),
         })),

@@ -12,6 +12,7 @@ const evidenceTranslate = require('./evidence-translate');
 const scoring = require('./scoring-proposals');
 const { isUnavailable } = require('./llm');
 
+const { videoQuality } = require('./video-quality');
 const CONCURRENCY = 4;
 
 /** llm.complete with a purpose label for the spend ledger. */
@@ -29,7 +30,13 @@ async function enrichChannels({ db, youtube }, rows, { onEvidence } = {}) {
   const evidence = {};
   for (const row of rows) {
     const ev = byYoutube[row.youtube_id];
-    if (!ev) continue;
+    if (!row.youtube_id) continue;
+    const ok = ev && !ev.failed;
+    await db.exec(`INSERT INTO creator_evidence (channel_id, state, videos, attempts, checked_at)
+      VALUES (?, ?, ?, 1, ?) ON CONFLICT(channel_id) DO UPDATE SET state = excluded.state,
+      videos = excluded.videos, checked_at = excluded.checked_at, attempts = creator_evidence.attempts + 1`,
+    [row.id, ok ? 'ready' : 'failed', ok && ev.metrics ? JSON.stringify(videoQuality(ev.metrics)) : null, nowIso()]);
+    if (!ok) continue;
     evidence[row.id] = ev;
     await db.exec('UPDATE channels SET recent_titles = ?, updated_at = ? WHERE id = ?', [JSON.stringify(ev.titles), nowIso(), row.id]);
     if (onEvidence) await onEvidence(row, ev);
@@ -113,6 +120,10 @@ async function reviewChannels(deps, rows, { evidence = null } = {}) {
   const out = { reviewed: 0, errors: 0, input_tokens: 0, output_tokens: 0, cache_hit_tokens: 0, cost_usd: 0, model: null, arms: {}, unavailable: null, not_scored: [] };
   const state = await scoring.getState(db);
   await llmFitReview.mapLimit(rows, CONCURRENCY, async (row) => {
+    if (row.youtube_id && !ev[row.id] && db.raw.prepare("SELECT 1 FROM creator_evidence WHERE channel_id=? AND state='failed'").get(row.id)) {
+      out.not_scored.push(row.id);
+      return;
+    }
     // No balance or over the monthly cap: every call after the first would fail the same way.
     if (out.unavailable) { out.not_scored.push(row.id); return; }
     const recent = ev[row.id]?.titles || row.recent_titles || [];

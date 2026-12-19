@@ -51,6 +51,9 @@ const qs = (o) => {
 };
 
 export const api = {
+  decisions: market => request('/decisions/' + market),
+  refreshCreator: (market, body) => request('/decisions/' + market + '/refresh', { method: 'POST', body }),
+  decide: (market, body) => request('/decisions/' + market, { method: 'POST', body }),
   // Session
   health: () => request('/health'),
   login: (email, password) => request('/auth/login', { method: 'POST', body: { email, password } }),

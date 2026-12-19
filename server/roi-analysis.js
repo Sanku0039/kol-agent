@@ -71,6 +71,9 @@ async function analysisParams(db, overrides = {}) {
 
 /** Everything the analysis reads, in one pass over the database. */
 async function loadData(db) {
+  const { eligibility, failedPages } = require('./eligibility');
+  const gates = eligibility(db);
+  const failed = failedPages(db);
   const lineage = new Map((await db.query('SELECT id, arm, found_keyword, found_at, created_at FROM channels')).rows.map(r => [r.id, r]));
   const channels = priority.rankCandidates(await listCandidates(db)).map(c => {
     const l = lineage.get(c.id) || {};
@@ -79,6 +82,8 @@ async function loadData(db) {
       market: marketOf(c.country) || 'unknown',
       tier: c.priority,
       tier_source: c.priority_source,
+      incomplete: gates.get(c.id).incomplete,
+      withheld: gates.get(c.id).risk || gates.get(c.id).decision === 'reject',
       prompt_version: c.llm_status === 'done' ? c.llm_prompt_version || null : null,
       has_email: !!outreachEmailOf(c).email,
       arm: l.arm || null,
@@ -109,9 +114,9 @@ async function loadData(db) {
     rates: await fx.currentRates(db),
     lineageSince,
     quota: lineageSince ? (await db.query(
-      `SELECT market, keyword, SUM(units) AS units, SUM(endpoint = 'search') AS searches FROM quota_ledger
-       WHERE keyword IS NOT NULL AND at >= ? GROUP BY market, keyword`, [lineageSince]
-    )).rows : [],
+      `SELECT market, keyword, run_id, SUM(units) AS units, SUM(endpoint = 'search') AS searches FROM quota_ledger
+       WHERE keyword IS NOT NULL AND at >= ? GROUP BY market, keyword, run_id`, [lineageSince]
+    )).rows.map(q => ({ ...q, failed: failed(q.run_id, q.keyword) })) : [],
     hits: lineageSince ? (await db.query(
       `SELECT h.channel_id, h.keyword, h.market, h.was_new FROM search_hits h JOIN searches s ON s.id = h.search_id
        WHERE h.keyword <> '' AND s.created_at >= ?`, [lineageSince]
@@ -395,7 +400,12 @@ function analyze(data, params) {
     const quotaOf = new Map();
     for (const q of data.quota) {
       group(q.market, q.keyword);
-      quotaOf.set(`${q.market || 'unknown'}|${q.keyword}`, { units: q.units, searches: q.searches || 0 });
+      const key = `${q.market || 'unknown'}|${q.keyword}`;
+      const totals = quotaOf.get(key) || { units: 0, searches: 0, failed: false };
+      totals.units += q.units;
+      totals.searches += q.searches || 0;
+      totals.failed ||= q.failed;
+      quotaOf.set(key, totals);
     }
     const side = (ids, key) => {
       const chs = [...ids].map(id => channelById.get(id)).filter(Boolean);
@@ -406,7 +416,7 @@ function analyze(data, params) {
         p1: chs.filter(c => c.tier === 'P1').length,
         p2: chs.filter(c => c.tier === 'P2').length,
         p3: chs.filter(c => c.tier === 'P3').length,
-        expected_deals: round(chs.filter(c => c.has_email).reduce((a, c) => a + (tierRates[c.tier] || 0), 0)),
+        expected_deals: round(chs.filter(c => c.has_email && !c.incomplete && !c.withheld).reduce((a, c) => a + (tierRates[c.tier] || 0), 0)),
         funnel,
         deals: dealStats(counted.filter(d => ids.has(d.channel_id)), key),
       };
@@ -415,8 +425,9 @@ function analyze(data, params) {
       const q = quotaOf.get(`${g.market}|${g.keyword}`) || { units: 0, searches: 0 };
       const first = side(g.first, `kw-first:${g.market}:${g.keyword}`);
       const any = side(g.any, `kw-any:${g.market}:${g.keyword}`);
-      const r0 = { units: q.units, expected_deals: first.expected_deals, value: q.units ? round((first.expected_deals * 100) / q.units) : null };
-      return { market: g.market, keyword: g.keyword, quota_units: q.units, searches: q.searches, first_found: first, any_hit: any, r0, reward: reward({ r0, r1: first.funnel.reply }) };
+      const unknown = q.failed || [...g.first].some(id => channelById.get(id)?.incomplete);
+      const r0 = { units: q.units, expected_deals: first.expected_deals, value: !unknown && q.units ? round((first.expected_deals * 100) / q.units) : null };
+      return { market: g.market, keyword: g.keyword, quota_units: q.units, searches: q.searches, first_found: first, any_hit: any, r0, reward: reward({ r0: unknown ? null : r0, r1: first.funnel.reply }) };
     }).sort((a, b) => a.market.localeCompare(b.market) || b.quota_units - a.quota_units);
     keywords = { since: data.lineageSince, legacy, rows };
   }

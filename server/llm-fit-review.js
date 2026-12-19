@@ -40,7 +40,7 @@ Reply with ONLY a JSON object, no markdown:
 
 function trim(s, n) {
   const t = String(s || '').replace(/\s+/g, ' ').trim();
-  return t.length > n ? t.slice(0, n) + '…' : t;
+  return t.length > n ? t.slice(0, n).replace(/[\uD800-\uDBFF]$/, '') + '…' : t;
 }
 
 /** < > & as entities, so text copied from YouTube cannot open or close a tag. */
@@ -94,6 +94,7 @@ function parseReview(text) {
   const end = s.lastIndexOf('}');
   if (start < 0 || end <= start) throw new Error('no JSON object in model output');
   const obj = JSON.parse(s.slice(start, end + 1));
+  if (typeof obj.score !== 'number' && !(typeof obj.score === 'string' && obj.score.trim())) throw new Error('score missing');
   const score = Math.max(0, Math.min(100, Math.round(Number(obj.score))));
   if (!Number.isFinite(score)) throw new Error('score missing');
   // The verdict is derived from the score, not taken from the model: models

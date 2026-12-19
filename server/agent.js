@@ -358,11 +358,12 @@ function agentSteps(deps, settings, runId) {
       const before = quota.status().used;
       const { evidence } = await deps.enrich(rows);
       const after = await ch.candidatesByIds(db, ctx.channelIds);
-      const withEmail = after.filter(r => out.outreachEmailOf(r).email).length;
-      const any = after.filter(r => r.primary_channel && r.primary_channel !== 'none').length;
+      const withEmail = after.filter(r => evidence[r.id] && out.outreachEmailOf(r).email).length;
+      const missing = rows.filter(r => !evidence[r.id]).length;
+      const any = after.filter(r => evidence[r.id] && r.primary_channel && r.primary_channel !== 'none').length;
       return {
         count: withEmail,
-        detail: { checked: rows.length, with_email: withEmail, other_only: any - withEmail, none: rows.length - any, quota_used: quota.status().used - before },
+        detail: { checked: rows.length - missing, missing, with_email: withEmail, other_only: any - withEmail, none: rows.length - missing - any, quota_used: quota.status().used - before },
         pass: { evidence },
       };
     },
@@ -390,10 +391,13 @@ function agentSteps(deps, settings, runId) {
       if (r.unavailable) return unavailable(r.unavailable, { reviewed: r.reviewed, not_scored: r.not_scored.length });
       const after = await ch.candidatesByIds(db, ctx.channelIds);
       const tiers = priority.summarizePriorities(priority.rankCandidates(after));
+      const gates = require('./eligibility').eligibility(db, ctx.channelIds);
+      const retry = after.filter(c => gates.get(c.id).incomplete && gates.get(c.id).attempts < 3);
+      if (retry.length) await ch.requeueChannels(db, retry.map(c => c.id));
       return {
         count: r.reviewed,
         detail: {
-          ...tiers, errors: r.errors, cost_usd: r.cost_usd ?? (r.model ? llm.costUsd(r.model, r.input_tokens, r.output_tokens) : 0),
+          ...tiers, requeued: retry.length, errors: r.errors, cost_usd: r.cost_usd ?? (r.model ? llm.costUsd(r.model, r.input_tokens, r.output_tokens) : 0),
           input_tokens: r.input_tokens || 0, cache_hit_tokens: r.cache_hit_tokens || 0,
         },
       };
@@ -413,10 +417,12 @@ function agentSteps(deps, settings, runId) {
       const sentTo = await out.sentAddresses(db);
       const emailedBefore = (r) => sentTo.has(String(out.outreachEmailOf(r).email || '').trim().toLowerCase());
       const review = trialChannelIds(db, ctx.channelIds);
-      const rows = withEmail.filter(r => !review.has(r.id) && !r.email_id && marketOf(r.country) && scored(r) && !emailedBefore(r));
+      const gates = require('./eligibility').eligibility(db, ctx.channelIds);
+      const rows = withEmail.filter(r => !gates.get(r.id).block && !r.email_id && marketOf(r.country) && scored(r) && !emailedBefore(r));
       // Channels with an email that get no draft, and why.
       const notDrafted = {
-        adjacent_review: withEmail.filter(r => review.has(r.id)).length,
+        adjacent_review: withEmail.filter(r => review.has(r.id) && gates.get(r.id).block).length,
+        held_for_review: withEmail.filter(r => !review.has(r.id) && scored(r) && gates.get(r.id).block).length,
         unknown_country: withEmail.filter(r => !r.email_id && !marketOf(r.country)).length,
         already_has_email: withEmail.filter(r => r.email_id).length,
         not_scored: withEmail.filter(r => !r.email_id && marketOf(r.country) && !scored(r)).length,

@@ -1,0 +1,20 @@
+.decisions fieldset { margin: 0; padding: 0; min-width: 0; border: none; }
+.decisions .card + .card { margin-top: 16px; }
+.dc-line { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 16px; }
+.decisions .page-header, .dc-controls { justify-content: space-between; }
+.dc-line .form-input { width: auto; max-width: 100%; padding: 6px 9px; }
+.dc-line input[type=number] { width: 110px; }
+.dc-line input.dc-note { flex: 1 1 200px; }
+.dc-controls .section-hint { margin: 0; }
+.dc-tabs { display: flex; overflow-x: auto; gap: 22px; margin: 18px 0; border-bottom: 1px solid var(--border); }
+.dc-tabs button { padding: 10px 1px; font: inherit; font-weight: 600; color: var(--text-secondary); background: none; border: none; border-bottom: 3px solid transparent; white-space: nowrap; cursor: pointer; }
+.dc-tabs button[aria-pressed=true] { color: var(--accent); border-color: var(--accent); }
+.dc-creator { padding: 16px 0; margin-top: 12px; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
+.dc-creator p, .dc-stats { margin: 8px 0; color: var(--text-secondary); font-size: 13px; }
+.dc-stats { font-variant-numeric: tabular-nums; }
+.dc-creator summary, .dc-creator a { color: var(--accent); cursor: pointer; }
+.dc-creator details { font-size: 13px; padding-top: 6px; }
+.dc-creator form, .dc-creator details .dc-line, .dc-creator label + .dc-line { margin-top: 12px; }
+.decisions .dc-risk { color: var(--danger); }
+.decisions [role=alert] { position: sticky; top: 8px; background: var(--danger-bg); padding: 10px; z-index: 1; }
+.decisions progress { width: 100%; accent-color: var(--accent); height: 9px; margin-top: 12px; }

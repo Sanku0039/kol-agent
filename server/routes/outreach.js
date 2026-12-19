@@ -2,6 +2,7 @@
  * Email outreach: drafts to check, the send queue, replies, the stages the
  * operator ticks after the email, and the sending Gmails.
  */
+const { eligibility, blocked } = require('../eligibility');
 const express = require('express');
 const { sourceSummary } = require('../reply-verification');
 const { handle } = require('./http');
@@ -73,7 +74,8 @@ module.exports = function outreachRoutes(deps) {
 
   async function draftable(channelIds, { regenerate = false } = {}) {
     const rows = channelIds ? await candidatesByIds(db, channelIds) : await listCandidates(db);
-    return rows.filter(x => out.outreachEmailOf(x).email && o.marketOf(x.country)
+    const gates = eligibility(db, rows.map(x => x.id));
+    return rows.filter(x => !gates.get(x.id).block && out.outreachEmailOf(x).email && o.marketOf(x.country)
       && x.draft_status !== 'pending'
       && (!x.email_id || (x.email_status === 'draft' && ((regenerate && !x.draft_approved_at) || x.draft_status === 'error'))));
   }
@@ -85,8 +87,11 @@ module.exports = function outreachRoutes(deps) {
     const emails = new Map((await db.query('SELECT * FROM emails')).rows.map(e => [e.channel_id, e]));
     // A draft to an address that already has an email sent is never sent: say so on the page.
     const sentTo = await out.sentAddresses(db);
+    const gates = eligibility(db);
     const items = priority.rankCandidates(await listCandidates(db)).map(row => {
       const item = itemOf(row, emails.get(row.id));
+      item.creator_hold = gates.get(row.id).block;
+      if (item.creator_hold) item.draft_issues.push('creator_hold');
       if (item.contact?.status === 'draft') item.draft_issues = [...item.draft_issues, ...out.draftBlocks(settings, { country: row.country, body: item.contact.body, approved_at: item.draft_approved_at, to_email: item.contact.to_email, manual_email: row.manual_email })];
       const at = item.contact?.status === 'draft' ? sentTo.get(String(item.contact.to_email || '').trim().toLowerCase()) : undefined;
       if (at !== undefined) Object.assign(item, { draft_issues: [...item.draft_issues, 'already_emailed'], already_emailed_at: at });
@@ -98,7 +103,7 @@ module.exports = function outreachRoutes(deps) {
       with_email: items.filter(i => i.email).length,
       need_manual: items.filter(i => !i.email && i.contacts_checked).length,
       unchecked: items.filter(i => !i.contacts_checked).length,
-      to_draft: items.filter(i => i.email && !i.contact && i.draft_status !== 'pending' && o.marketOf(i.country)).length,
+      to_draft: items.filter(i => !i.creator_hold && i.email && !i.contact && i.draft_status !== 'pending' && o.marketOf(i.country)).length,
       drafting: items.filter(i => i.draft_status === 'pending').length,
       drafts: st(['draft']),
       scheduled: st(QUEUED),
@@ -307,7 +312,7 @@ module.exports = function outreachRoutes(deps) {
     if (row.email_id && row.email_status === 'draft') await db.exec('UPDATE emails SET to_email = ? WHERE id = ?', [email, row.email_id]);
     const settings = await out.getOutreachSettings(db);
     let drafting = false;
-    if (settings.auto_send_by_market[o.marketOf(row.country)] && llm.isConfigured() && !row.email_id && o.marketOf(row.country)) {
+    if (!blocked(db, row.id) && settings.auto_send_by_market[o.marketOf(row.country)] && llm.isConfigured() && !row.email_id && o.marketOf(row.country)) {
       await out.markDrafting(db, [row.id]);
       tasks.run('manual-email draft', () => out.draftOutreach(deps, [{ ...row, manual_email: email }]));
       drafting = true;

@@ -17,6 +17,7 @@ const { completeFor } = require('./channel-work');
 const { inList } = require('./db');
 const { newId, nowIso, parseJson } = require('./util');
 
+const { eligibility } = require('./eligibility');
 const DRAFT_CONCURRENCY = 4;
 
 // This many bounced emails of one market in one UTC day stop its sending.
@@ -256,9 +257,12 @@ async function scheduleOutreach(deps, emailIds, { limit, now = new Date() } = {}
   const sent = await sentAddresses(db);
   const bodies = new Map((await db.query(`SELECT id, body FROM emails WHERE id IN (${inList(emailIds)})`, emailIds)).rows.map(r => [r.id, r.body]));
   const taken = new Set((await db.query("SELECT to_email FROM emails WHERE status IN ('scheduled', 'sending')")).rows.map(r => addr(r.to_email)));
+  const gates = eligibility(db, drafts.map(r => r.id));
   const skipped = [];
   const rows = [];
   for (const r of priority.rankCandidates(drafts)) {
+    const gate = gates.get(r.id).block;
+    if (gate) { skipped.push({ email_id: r.email_id, reason: gate }); continue; }
     const a = addr(r.to_email);
     const blocks = draftBlocks(settings, { country: r.country, body: bodies.get(r.email_id), approved_at: r.draft_approved_at, to_email: r.to_email, manual_email: r.manual_email });
     if (blocks.length) { skipped.push({ email_id: r.email_id, reason: blocks[0] }); continue; }
@@ -393,6 +397,8 @@ async function markDrafting(db, channelIds) {
 async function draftOutreach(deps, rows) {
   const { db, llm } = deps;
   const settings = await getOutreachSettings(db);
+  const gates = eligibility(db, rows.map(r => r.id));
+  rows = rows.filter(r => !gates.get(r.id)?.block);
   const ready = [];
   const usage = { drafted: 0, flagged: 0, errors: 0, input_tokens: 0, output_tokens: 0, cache_hit_tokens: 0, cost_usd: 0, model: null };
   await markDrafting(db, rows.map(r => r.id));

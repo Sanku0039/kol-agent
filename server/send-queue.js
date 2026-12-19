@@ -19,6 +19,7 @@ const { nowIso } = require('./util');
 const { getOutreachSettings, replanSends, senderState } = require('./outreach');
 const { marketOf, SPACING_MIN } = require('./outreach-email');
 
+const { blocked } = require('./eligibility');
 const MAX_ATTEMPTS = 3;
 const RETRY_MS = 10 * 60 * 1000;
 const OVERDUE_MIN = 30;
@@ -60,6 +61,12 @@ async function processDue({ db, mailer, log = console }, { now: fixed } = {}) {
     }
     if (lastAt && clock().getTime() - lastAt < SPACING_MIN * 60000) { resting.add(e.sender_key); continue; }
     e.done = true;
+    const hold = blocked(db, e.channel_id);
+    if (hold) {
+      await db.exec("UPDATE emails SET status = 'draft', scheduled_at = NULL, sender_key = NULL, error = ? WHERE id = ? AND status = 'scheduled'", [hold, e.id]);
+      out.held++;
+      continue;
+    }
     // Claim it: a second worker (or a stuck tick) can't send it twice.
     const claim = await db.exec("UPDATE emails SET status = 'sending', last_attempt_at = ?, attempts = attempts + 1 WHERE id = ? AND status = 'scheduled'", [clock().toISOString(), e.id]);
     if (!claim.changes) continue;

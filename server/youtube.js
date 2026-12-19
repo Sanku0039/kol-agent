@@ -1,11 +1,12 @@
 /**
- * The three YouTube Data API v3 calls the agent uses, each booked against
+ * The YouTube Data API v3 calls the agent uses, each booked against
  * the daily quota before it goes out:
  *
  *   search        search.list (type=channel)          100 units
  *                 (searchPage: one page of it, with the token for the next)
  *   channels      channels.list, up to 50 ids          1 unit
  *   playlistItems playlistItems.list (recent uploads)  1 unit
+ *   videos        videos.list, up to 50 IDs           1 unit
  *
  * A call that would overrun the quota is refused with code QUOTA_EXHAUSTED
  * instead of being sent.
@@ -82,10 +83,28 @@ function createYouTube({ apiKey, quota, fetchImpl = fetch }) {
   async function playlistItems(playlistId, maxResults = 8) {
     const data = await call('playlistItems', { part: 'snippet', playlistId, maxResults: Math.min(50, maxResults) });
     return (data.items || []).map(it => ({
+      ...(it.snippet?.resourceId?.videoId ? { id: it.snippet.resourceId.videoId } : {}),
       title: it.snippet?.title || '',
       description: it.snippet?.description || '',
       published_at: it.snippet?.publishedAt || null,
     }));
+  }
+
+  async function videoStats(ids) {
+    const out = new Map();
+    const unique = [...new Set(ids)];
+    for (let i = 0; i < unique.length; i += 50) {
+      const data = await call('videos', { part: 'snippet,statistics,contentDetails', id: unique.slice(i, i + 50), maxResults: 50 });
+      for (const v of data.items || []) {
+        const value = k => v.statistics?.[k] == null ? null : Number(v.statistics[k]);
+        out.set(v.id, {
+          id: v.id, published: v.snippet?.publishedAt, duration: v.contentDetails?.duration,
+          live: !!v.snippet?.liveBroadcastContent && v.snippet.liveBroadcastContent !== 'none',
+          views: value('viewCount'), likes: value('likeCount'), comments: value('commentCount'),
+        });
+      }
+    }
+    return out;
   }
 
   /** Which channel posted each video (id → channel id), up to 50 ids per call. */
@@ -98,7 +117,7 @@ function createYouTube({ apiKey, quota, fetchImpl = fetch }) {
     return out;
   }
 
-  return { isConfigured, search, searchPage, channels, playlistItems, videoChannels, quota };
+  return { isConfigured, search, searchPage, channels, playlistItems, videoChannels, videoStats, quota };
 }
 
 module.exports = { createYouTube };

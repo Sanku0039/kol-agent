@@ -16,10 +16,12 @@ const CreatorsPage = lazy(() => import('./pages/CreatorsPage'));
 const RoiPage = lazy(() => import('./pages/RoiPage'));
 const AnalyticsPage = lazy(() => import('./pages/AnalyticsPage'));
 const ScoringPage = lazy(() => import('./pages/ScoringPage'));
+const DecisionsPage = lazy(() => import('./pages/DecisionsPage'));
 const SettingsPage = lazy(() => import('./pages/SettingsPage'));
 
 // 24px stroke icons, one per page.
 const ICONS = {
+  decisions: 'M3 4h18M4 4l4 9H1l3-9m16 0 3 9h-7l4-9m-8 0v16m-5 0h10',
   agent: 'M12 3v3m0 12v3M3 12h3m12 0h3M7 7l2 2m6 6 2 2m0-10-2 2m-6 6-2 2M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6Z',
   discovery: 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14Zm9 16-4-4',
   outreach: 'M4 6h16v12H4zM4 7l8 6 8-6',
@@ -44,6 +46,7 @@ const NAV = [
     group: 'nav.group_flow',
     items: [
       { to: '/discovery', icon: 'discovery', label: 'nav.discovery', step: 1 },
+      { to: '/decisions', icon: 'decisions', label: 'nav.decisions' },
       { to: '/outreach', icon: 'outreach', label: 'nav.outreach', step: 2 },
       { to: '/creators', icon: 'creators', label: 'nav.kol_database', step: 3 },
     ],
@@ -132,6 +135,7 @@ function Layout({ user, demo, onLogout }) {
                 <Route path="/" element={<Navigate to="/agent" replace />} />
                 <Route path="/agent" element={<AgentPage />} />
                 <Route path="/discovery" element={<DiscoveryPage />} />
+                <Route path="/decisions" element={<DecisionsPage />} />
                 <Route path="/outreach" element={<OutreachPage />} />
                 <Route path="/creators" element={<CreatorsPage />} />
                 <Route path="/roi" element={<RoiPage />} />

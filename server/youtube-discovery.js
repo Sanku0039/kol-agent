@@ -166,15 +166,28 @@ async function fetchChannelEvidence(youtube, youtubeIds, { perChannel = 8, concu
       const [id, playlist] = uploads[next++];
       try {
         const videos = await youtube.playlistItems(playlist, perChannel);
+        out[id].ids = videos.map(v => v.id).filter(Boolean);
         out[id].titles = videos.map(v => v.title).filter(Boolean);
         out[id].videoDescriptions = videos.map(v => v.description).filter(Boolean);
       } catch (e) {
+        out[id].failed = true;
         if (e.code === 'QUOTA_EXHAUSTED') quotaGone = true;
         else console.warn(`[discovery] uploads failed for ${id}:`, e.message);
       }
     }
   };
   await Promise.all(Array.from({ length: Math.min(concurrency, uploads.length) }, worker));
+  for (const [id] of uploads) if (!out[id].ids) out[id].failed = true;
+  const rows = Object.values(out).filter(ev => ev.ids?.length);
+  if (rows.length && youtube.videoStats) {
+    try {
+      const stats = await youtube.videoStats(rows.flatMap(ev => ev.ids));
+      for (const ev of rows) ev.metrics = ev.ids.map(id => stats.get(id)).filter(Boolean);
+    } catch {
+      // A failed statistics request is not evidence of poor engagement.
+      for (const ev of rows) ev.failed = true;
+    }
+  }
   return out;
 }
 

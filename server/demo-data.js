@@ -159,12 +159,24 @@ function youtubeFetch(pool) {
         })),
       });
     }
+    if (endpoint === 'videos') {
+      const items = String(p.id).split(',').map(id => {
+        const [channelId, index] = id.split(':');
+        const views = 800 + hashNum(channelId) % 75000 + hashNum(id) % 2500;
+        return {
+          id, snippet: { channelId, publishedAt: new Date(Date.now() - (3 + index * 5) * 86400000).toISOString() },
+          statistics: { viewCount: views, likeCount: Math.round(views * 0.034), commentCount: Math.round(views * 0.002) },
+          contentDetails: { duration: 'PT6M' },
+        };
+      });
+      return json({ items });
+    }
     if (endpoint === 'playlistItems') {
       const c = pool.find(x => `UU${x.id.slice(2)}` === p.playlistId);
       const day = Date.now() - 86400000;
       return json({
         items: (c?.uploads || []).slice(0, Number(p.maxResults) || 8).map((v, k) => ({
-          snippet: { title: v.title, description: v.description, publishedAt: new Date(day - k * 5 * 86400000).toISOString() },
+          snippet: { resourceId: { videoId: c.id + ':' + k }, title: v.title, description: v.description, publishedAt: new Date(day - k * 5 * 86400000).toISOString() },
         })),
       });
     }

@@ -8,6 +8,7 @@ npm install && npm run demo     # 不需要任何 key，打开 http://localhost:
 
 演示跑的是真实代码，只把 YouTube 和大模型换成本地假接口，邮件只记录、不发送；达人、邮件、回复和合作都是生成的。不填任何 key，就能体验：
 
+- 在「合作决策」中选择巴基斯坦，查看候选的近期视频表现，切换拉新和曝光目标。试试随机抽样，复核通过后可以在「预算与结算」批准 P3 试投批次。详见[决策、风控和结算](docs/creator-decisions.md)。
 - **跨赛道试搜**：在「KOL Agent」页先看最近一次模拟运行。展开待复核频道，可以看到这次试搜找到了哪些有邮箱的 P1/P2 候选。模拟数据只用于演示流程。
 - **关键词 Agent 的决策时间线**：勾选「本次主动试搜相邻赛道」，点「开始运行」。时间线会展示触发原因、模型选择、搜索词和评分进度。
 - **评分提案页**：「结果 → 评分提案」。可以看提案和当前版本的提示词差异、回测报告（Spearman、各档回复率、Cohen's kappa、噪声底线），也可以试批准、暂缓、回滚。
@@ -30,9 +31,10 @@ flowchart LR
     plan[计划<br/>关键词 Agent] --> search[搜索 YouTube<br/>按游标翻页]
     search --> contacts[找联系方式<br/>公开文字里的邮箱 / WhatsApp]
     contacts --> score[AI 打分<br/>P1 / P2 / P3]
-    score -->|相邻赛道试搜| review[人工复核]
-    score -->|常规候选| draft[写第一封邮件<br/>不提价格]
-    draft --> send[按市场设置审核和排期]
+    score -->|试搜、P3 抽样或风险提示| review[人工复核]
+    score -->|符合联系条件| draft[写第一封邮件<br/>不提价格]
+    review -->|批准后可在外联页操作| draft
+    draft --> send[排期和发送前再次检查资格]
   end
   ledger[(账本<br/>配额 · LLM 花费 · 搜索命中 · 打分历史)] --> analysis
   replies[回复同步<br/>IMAP All Mail，只读] --> analysis
@@ -130,6 +132,10 @@ server/
   kol-agent.js, agent.js      运行编排（计划 → 搜索 → 联系方式 → 打分 → 写信 → 发信）、定时、停止
   keyword-agent.js            关键词 Agent：代码执行历史词，模型提新词，饱和与冷却
   adjacent.js                 相邻赛道候选、低产出判断、试搜效果与人工复核
+  eligibility.js              写信、排期、实际发送前统一检查
+  video-quality.js            同类近期视频表现与互动异常
+  ranking.js                  分档推荐、报价参考、权重提案和回滚
+  trial-batches.js            P3 已承诺费用、分批结算和暂停
   search-cursors.js           每个市场 × 关键词的翻页游标
   youtube*.js                 只用 search / channels / playlistItems；配额按天记账
   offerwall-fit.js            规则初筛
