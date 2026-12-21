@@ -41,7 +41,7 @@ function buildDeps(config, overrides = {}) {
   deps.enrich = (rows) => work.enrichChannels(deps, rows, { onEvidence: (row, ev) => saveContacts(db, row.id, ev) });
   deps.reviewChannels = (rows, opts) => work.reviewChannels(deps, rows, opts);
   deps.startBackground = () => {
-    const stops = [startSendQueue(deps), startReplySync(deps), startScheduler(deps), startSnapshotScheduler(deps)];
+    const stops = [startSendQueue(deps), startReplySync(deps), startScheduler(deps), startSnapshotScheduler(deps), require('./policy-notices').start(deps), require('./cost-policy').start(deps)];
     return () => stops.forEach(s => s());
   };
   deps.routes = buildRoutes(deps);

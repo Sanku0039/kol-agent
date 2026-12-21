@@ -423,8 +423,11 @@ async function importWeekly(db, { fileName, buffer, apply = false }) {
         JSON.stringify({ weeks_added: matched.reduce((a, m) => a + m.added, 0), weeks_updated: matched.reduce((a, m) => a + m.updated, 0), unmatched: report.unmatched }),
         nowIso()]
     );
+    for (const id of plan.keys()) await recompute(tx, id);
+    for (const { market } of tx.raw.prepare('SELECT DISTINCT market FROM placements WHERE deal_id IS NOT NULL AND settled_at IS NULL').all()) {
+      await require('./cost-policy').cycle(tx, market);
+    }
   });
-  for (const id of plan.keys()) await recompute(db, id);
   return { ...report, import_id: importId };
 }
 

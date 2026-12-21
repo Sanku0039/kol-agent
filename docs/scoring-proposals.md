@@ -27,13 +27,17 @@ draft → backtested → approved | rejected → active → rolled_back
 |---|---|---|
 | 新建 → draft | 人或 Agent | Agent 只读分析集算出的校准报告（`calibrationReport`），调用模型时 `cache:false` |
 | draft → backtested | 代码 | 自动回测，见下节。可以重跑（backtested → backtested） |
-| backtested → approved → active | 人 | 在页面上点"批准并上线"。同一时间只能有一个实验 |
+| backtested → approved → active | 人或独立程序 | 通过自动发布条件或手动批准。同一时间只能有一个实验 |
 | backtested → deferred | 人 | 暂缓：保留提案和回测结果，继续用当前版本。暂缓期间不能批准，也不能重新回测 |
 | deferred → backtested | 人 | 恢复：回到"已回测"，可以重新回测或批准 |
 | draft / backtested / deferred / approved → rejected | 人 | |
-| active → rolled_back | 人 | 一键回滚：恢复旧版本，所有频道都用旧版本打分，实验结束 |
+| active → rolled_back | 人或独立程序 | 一键回滚：恢复旧版本，所有频道都用旧版本打分，实验结束 |
 
-暂缓、恢复、批准、拒绝、回滚只接受人的操作（登录后页面发来的请求）；Agent 和代码发起这些操作都会被拒绝（`HUMAN_ONLY`）。每一次状态变化都写进 `scoring_proposal_events`。
+暂缓、解除暂缓和拒绝由人操作。每次状态变化都写入 `scoring_proposal_events`。自动发布和回滚由程序执行，事件操作者为 `policy`，模型和 HTTP 请求不能直接指定这个权限。
+
+Agent 撰写的提案在回测完成后接受发布检查。全局提示词影响三个市场，因此要求三个市场均以拉新为目标、都已设置成本规则、没有未解除的风控事件或进行中的提示词实验。回测各组调用均须成功。每个市场在检验集上至少要有 20 位不同博主，且不少于配置的组内最少人数的两倍。仅使用有计入周结和累计用户、已过观察期、能核实输入时间且未出现在分析集合作中的样本。按新旧分数分别取前半名次，每百元产出必须提高超过 5% 且符合该市场的成本上限。未达标的提案保留在回测状态。程序不会自行发起付费回测。
+
+自动回滚依据见[成本风控](creator-decisions.md)。提示词版本全局共享，回滚影响三个市场的新评分。暂停新增合作仅适用于发生问题的市场、目标和分组。
 
 ## 回测
 

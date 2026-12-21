@@ -385,6 +385,31 @@ function v8(raw) {
   `);
 }
 
+function v9(raw) {
+  raw.exec(`
+    CREATE TABLE cost_rules (
+      market TEXT NOT NULL, goal TEXT NOT NULL, unit_limit INTEGER NOT NULL CHECK(unit_limit>0),
+      monthly_cap INTEGER NOT NULL CHECK(monthly_cap>0), min_creators INTEGER NOT NULL CHECK(min_creators>=2),
+      updated_at TEXT NOT NULL, PRIMARY KEY(market,goal)
+    );
+    CREATE TABLE cost_holds (
+      id INTEGER PRIMARY KEY, market TEXT NOT NULL, goal TEXT NOT NULL, scope TEXT NOT NULL,
+      evidence TEXT NOT NULL, signature TEXT NOT NULL UNIQUE, at TEXT NOT NULL,
+      resumed_at TEXT, reason TEXT
+    );
+    CREATE UNIQUE INDEX one_hold ON cost_holds(market,goal,scope) WHERE resumed_at IS NULL;
+    CREATE TABLE policy_notices (
+      id TEXT PRIMARY KEY, event TEXT UNIQUE NOT NULL, market TEXT, level TEXT NOT NULL,
+      message TEXT NOT NULL, at TEXT NOT NULL, attempts INTEGER DEFAULT 0,
+      retry_at TEXT, sent_at TEXT, error TEXT
+    );
+    ALTER TABLE placements ADD COLUMN feedback TEXT;
+    ALTER TABLE placements ADD COLUMN accrued INTEGER;
+    ALTER TABLE placements ADD COLUMN promotion TEXT;
+    CREATE INDEX placements_by_market ON placements(market,goal,signed_at);
+  `);
+}
+
 const MIGRATIONS = [
   { version: 2, name: 'roi-feedback lineage and ledgers', up: v2 },
   { version: 3, name: 'channel queue and quota key', up: v3 },
@@ -393,6 +418,7 @@ const MIGRATIONS = [
   { version: 6, name: 'llm prefix-cache tokens', up: v6 },
   { version: 7, name: 'reviewed drafts', up: v7 },
   { version: 8, name: 'creator decisions and trial budgets', up: v8 },
+  { version: 9, name: 'weekly feedback and policy controls', up: v9 },
 ];
 const LATEST = MIGRATIONS[MIGRATIONS.length - 1].version;
 

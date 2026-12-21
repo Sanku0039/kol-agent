@@ -1,7 +1,7 @@
 const express = require('express');
 const { randomInt } = require('crypto');
 const { handle } = require('./http');
-const { fail, nowIso, newId } = require('../util');
+const { fail, nowIso, newId, parseJson } = require('../util');
 const { listCandidates } = require('../channels');
 const { outreachEmailOf } = require('../outreach');
 const { marketOf } = require('../outreach-email');
@@ -12,6 +12,9 @@ const { setSetting } = require('../settings');
 const { analysisParams } = require('../roi-analysis');
 const { currentRates } = require('../fx');
 const rank = require('../ranking');
+const policy = require('../cost-policy');
+const weekly = require('../weekly-feedback');
+const notices = require('../policy-notices');
 const budgets = require('../trial-batches');
 
 function check(ok, code, message) {
@@ -47,7 +50,7 @@ async function context(db, market) {
   const creators = candidates.map(c => {
     const gate = gates.get(c.id);
     const { tier, videos, block } = gate;
-    const w = weights.find(x => x.tier === tier);
+    const w = rank.assignment(weights.find(x => x.tier === tier), c.id);
     const features = rank.features(c.llm_score, videos, goal);
     return {
       id: c.id, market, name: c.channel_name, youtube_id: c.youtube_id, titles: c.recent_titles.slice(0, 5),
@@ -55,7 +58,7 @@ async function context(db, market) {
       trial: gate.trial, risk: gate.risk, decision: gate.decision, fingerprint: gate.fingerprint,
       risks: c.llm_risks, videos, features, fit: c.llm_score,
       score: w && !gate.incomplete ? rank.score(features, w.weights) : null,
-      version: w?.version, weights: w?.weights,
+      version: w?.version, weights: w?.weights, rank_arm: w?.arm, rank_experiment: w?.experiment,
     };
   });
   return { market, goal, weeks, batch, placements, weights, creators };
@@ -65,7 +68,7 @@ function matchingDeals(history, p) {
   return history.filter(d => d.channel_id === p.channel_id && d.deal_date >= p.signed_at.slice(0, 10));
 }
 
-async function dashboard(db, market) {
+async function dashboard(db, market, config) {
   const ctx = await context(db, market);
   const imported = await benchmarks(db, market, ctx.weeks);
   const history = imported.concat(ctx.placements.filter(p => p.settled_at && p.users != null));
@@ -75,9 +78,17 @@ async function dashboard(db, market) {
     ? { id: c.id, name: c.name, youtube_id: c.youtube_id, titles: c.titles, videos: c.videos, block: c.block, fingerprint: c.fingerprint }
     : { ...c, guidance: rank.guidance(history, c.id, c.tier) });
   creators.sort((a, b) => (b.score ?? -1) - (a.score ?? -1) || (b.fit ?? -1) - (a.fit ?? -1));
-  const placements = ctx.placements.map(({ snapshot, ...p }) => ({
-    ...p, imports: p.settled_at ? [] : matchingDeals(imported, p).map(({ id, deal_date, cost, users }) => ({ id, deal_date, cost, users })),
-  }));
+  const choices = weekly.available(db, market);
+  const placements = ctx.placements.map(({ snapshot, ...p }) => {
+    const feedback = parseJson(p.feedback);
+    const last = feedback?.periods.at(-1);
+    const linked = p.deal_id && !feedback?.stale && last?.users != null && last.cost > 0
+      ? [{ id: p.deal_id, deal_date: last.date, users: last.users, cost: last.cost }] : [];
+    return { ...p, feedback, contact_source: parseJson(snapshot)?.contact_source || 'unknown', promotion: parseJson(p.promotion), origin: parseJson(snapshot)?.origin,
+      choices: p.settled_at || p.deal_id ? [] : choices.filter(d => weekly.matches(d, p)),
+      imports: p.settled_at ? [] : p.deal_id ? linked :
+        matchingDeals(imported, p).map(({ id, deal_date, cost, users }) => ({ id, deal_date, cost, users })) };
+  });
   const funnel = db.raw.prepare(`WITH sampled AS (
       SELECT channel_id, MIN(at) AS sampled_at FROM creator_review_events
       WHERE decision='sample' AND market=? GROUP BY channel_id
@@ -91,6 +102,7 @@ async function dashboard(db, market) {
         AND p.signed_at>=s.sampled_at AND p.tier='P3' AND p.settled_at IS NOT NULL) THEN 1 END) AS settled
     FROM sampled s LEFT JOIN emails e ON e.channel_id=s.channel_id AND e.sent_at>=s.sampled_at`).get(market);
   return { ...ctx, creators, placements, funnel,
+    policy: { ...policy.report(db, market, ctx.goal), lark: notices.configured(config) },
     pool: ctx.creators.filter(canSample).length,
     incomplete: ctx.creators.filter(c => c.block === 'incomplete').length };
 }
@@ -113,12 +125,16 @@ function commit(db, ctx, c, body) {
   check(c.tier && !c.block && body.version === c.version && body.confirmed === true, 'HELD', 'Confirm the current recommendation first');
   check(!placements.some(p => p.channel_id === c.id && !p.settled_at), 'DUPLICATE', 'Already committed');
   const quote = budgets.money(body.quote);
+  policy.reserve(db, market, goal, quote);
   const trial = c.tier === 'P3';
   if (trial) budgets.checkCapacity(batch, goal, body);
   const signed = nowIso();
   const due = new Date(Date.parse(signed) + weeks * 7 * 86400000).toISOString();
   const keyword = db.raw.prepare('SELECT found_keyword FROM channels WHERE id=?').get(c.id).found_keyword;
-  const snapshot = JSON.stringify({ keyword, features: c.features, score: c.score, fit: c.fit, videos: c.videos,
+  const source = body.contact_source ?? 'unknown';
+  check(['agent', 'manual', 'unknown'].includes(source), 'SOURCE', 'Choose a contact source');
+  const snapshot = JSON.stringify({ keyword, contact_source: source, features: c.features, score: c.score, fit: c.fit, videos: c.videos,
+    ...policy.lineage(db, c.id, c.tier), rank_arm: c.rank_arm, rank_experiment: c.rank_experiment,
     version: c.version, weights: c.weights, trial: c.trial, approval: c.decision, fingerprint: c.fingerprint });
   db.raw.prepare(`INSERT INTO placements(id,channel_id,market,tier,goal,batch_id,quote,snapshot,signed_at,due_at)
     VALUES(?,?,?,?,?,?,?,?,?,?)`).run(newId(), c.id, market, c.tier, goal, trial ? batch.id : null, quote, snapshot, signed, due);
@@ -128,7 +144,12 @@ async function settle(db, ctx, body) {
   const p = ctx.placements.find(x => x.id === body.id);
   check(p && !p.settled_at && p.due_at <= nowIso() && body.confirmed === true, 'NOT_MATURE', 'Confirm final results after the observation period');
   let { users, cost } = body;
-  if (body.deal_id) {
+  if (p.deal_id && body.deal_id) {
+    const f = parseJson(p.feedback);
+    const last = f?.periods.at(-1);
+    check(p.deal_id === body.deal_id && !f?.stale && last?.users != null, 'BAD_DEAL', 'Verify the linked weekly results');
+    ({ users, cost } = last);
+  } else if (body.deal_id) {
     const hit = matchingDeals(await benchmarks(db, ctx.market, ctx.weeks), p).find(d => d.id === body.deal_id);
     check(hit, 'BAD_DEAL', 'Choose an unused settled deal for this creator');
     ({ users, cost } = hit);
@@ -138,7 +159,7 @@ async function settle(db, ctx, body) {
     'RESULT', 'Enter a final outcome, including zero');
   // Do not discard a cost overrun. It must count towards the stop condition.
   db.raw.prepare(`UPDATE placements SET cost=?, users=?, views=?, settled_at=?, deal_id=? WHERE id=?`)
-    .run(budgets.money(cost), users ?? null, views, nowIso(), body.deal_id || null, p.id);
+    .run(budgets.money(cost), users ?? null, views, nowIso(), p.deal_id || body.deal_id || null, p.id);
   if (p.batch_id) db.raw.prepare('UPDATE trial_batches SET sealed_at=COALESCE(sealed_at,?) WHERE id=?').run(nowIso(), p.batch_id);
 }
 
@@ -148,9 +169,19 @@ async function apply(db, market, body) {
   check(body.goal === ctx.goal, 'STALE', 'Refresh the market goal');
   const note = noteOf(body);
   switch (action) {
+    case 'limits':
+      policy.configure(db, market, ctx.goal, body);
+      break;
+    case 'resume_cost':
+      policy.resume(db, market, ctx.goal, body.id, note);
+      break;
+    case 'link_deal':
+      weekly.link(db, ctx, body);
+      break;
     case 'goal':
       check(rank.GOALS.includes(body.next), 'GOAL', 'Choose growth or reach');
       await setSetting(db, 'goal_' + market, body.next);
+      if (ctx.goal !== body.next) notices.notify(db, market, 'large', '投放目标调整为 ' + body.next);
       break;
     case 'sample': {
       const pool = ctx.creators.filter(canSample);
@@ -190,11 +221,13 @@ async function apply(db, market, body) {
   }
 }
 
-module.exports = function decisionRoutes({ db, youtube }) {
+module.exports = function decisionRoutes(deps) {
+  const { db, config } = deps;
   const r = express.Router();
-  r.get('/:market', handle(req => dashboard(db, req.params.market)));
+  r.get('/:market', handle(req => dashboard(db, req.params.market, config)));
   // Explicit refresh for pre-migration creators. No score, draft or send.
   r.post('/:market/refresh', handle(async req => {
+    const { youtube } = deps;
     const market = marketOf(req.params.market);
     check(market && typeof req.body?.id === 'string', 'MARKET', 'Choose a channel and market');
     const [c] = await listCandidates(db, 'country=? AND id=?', [market, req.body.id]);
@@ -209,8 +242,18 @@ module.exports = function decisionRoutes({ db, youtube }) {
     [c.id, JSON.stringify(videoQuality(ev.metrics)), nowIso()]);
     return { ok: true };
   }));
+  r.post('/:market/video', handle(async req => {
+    check(typeof req.body?.id === 'string' && marketOf(req.params.market), 'VIDEO', 'Choose a placement');
+    await require('../promotion').link(db, deps.youtube, req.params.market, req.body);
+    return { ok: true };
+  }));
   r.post('/:market', handle(async req => {
-    await db.transaction(tx => apply(tx, req.params.market, req.body || {}));
+    await db.transaction(async tx => {
+      const { market } = req.params;
+      const body = req.body || {};
+      await apply(tx, market, body);
+      if (['limits', 'settle', 'link_deal', 'commit', 'goal'].includes(body.action)) await policy.cycle(tx, market);
+    });
     return { ok: true };
   }));
   return r;

@@ -64,6 +64,21 @@ function fakeFetch(handler) {
   return fn;
 }
 
+test('a transient metadata failure is retried once and both attempts consume quota', async () => {
+  const db = openDb();
+  try {
+    const quota = createQuota({ db, dailyLimit: 3 });
+    let n = 0;
+    const f = fakeFetch(() => ++n === 2 ? { body: { items: [] } } : { status: 503, body: {} });
+    const yt = createYouTube({ apiKey: 'k', quota, fetchImpl: f });
+    await yt.channels(['UC1']);
+    assert.equal(quota.status().used, 2);
+    await assert.rejects(yt.channels(['UC2']), e => e.code === 'QUOTA_EXHAUSTED');
+    assert.equal(quota.status().used, 3);
+    assert.equal(f.calls.length, 3);
+  } finally { db.close(); }
+});
+
 test('youtube: search books 100 units and passes region + language', async () => {
   const db = openDb(':memory:');
   const quota = createQuota({ db });

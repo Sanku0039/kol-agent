@@ -44,11 +44,16 @@ function eligibility(db, ids = null) {
     LEFT JOIN creator_reviews v ON v.channel_id = c.id
     ${ids ? 'WHERE c.id IN (' + inList(ids) + ')' : ''}`).all(...(ids || []));
   const paused = new Map();
+  const policies = new Map();
   return new Map(rows.map(r => {
     const gate = assess(r);
     if (gate.tier === 'P3' && !gate.block) {
       if (!paused.has(r.country)) paused.set(r.country, require('./trial-batches').latest(db, r.country)?.status === 'paused');
       if (paused.get(r.country)) gate.block = 'paused';
+    }
+    if (r.country) {
+      if (!policies.has(r.country)) policies.set(r.country, require('./cost-policy').gateFor(db, r.country));
+      gate.block = policies.get(r.country)(r.id, gate.tier) || gate.block;
     }
     return [r.id, gate];
   }));

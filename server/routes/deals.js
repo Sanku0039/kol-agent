@@ -21,6 +21,13 @@ async function getRoiSettings(db) {
 
 module.exports = function dealRoutes({ db }) {
   const r = express.Router();
+  const withFeedback = fn => db.transaction(async tx => {
+    const result = await fn(tx);
+    for (const { market } of tx.raw.prepare('SELECT DISTINCT market FROM placements WHERE settled_at IS NULL AND deal_id IS NOT NULL').all()) {
+      await require('../cost-policy').cycle(tx, market);
+    }
+    return result;
+  });
 
   r.get('/', handle(async () => ({ ...(await deals.listDeals(db)), settings: await getRoiSettings(db) })));
 
@@ -63,16 +70,16 @@ module.exports = function dealRoutes({ db }) {
   r.post('/link', handle(async () => ({ linked: await deals.linkDeals(db) })));
 
   r.delete('/imports/:id', handle(async (req) => {
-    if (!(await deals.undoImport(db, req.params.id))) throw fail('IMPORT_NOT_FOUND', 'Import not found', 404);
+    if (!(await withFeedback(tx => deals.undoImport(tx, req.params.id)))) throw fail('IMPORT_NOT_FOUND', 'Import not found', 404);
     return { ok: true };
   }));
 
   r.put('/:id', handle(async (req) => {
     const b = req.body || {};
-    return deals.updateDeal(db, req.params.id, { appId: b.app_id, dealDate: b.deal_date, prepay: b.prepay });
+    return withFeedback(tx => deals.updateDeal(tx, req.params.id, { appId: b.app_id, dealDate: b.deal_date, prepay: b.prepay }));
   }));
 
-  r.delete('/:id', handle(async (req) => deals.deleteDeal(db, req.params.id)));
+  r.delete('/:id', handle(async (req) => withFeedback(tx => deals.deleteDeal(tx, req.params.id))));
 
   return r;
 };

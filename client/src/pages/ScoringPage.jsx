@@ -1,6 +1,6 @@
 // Scoring proposals: how the AI score's prompt changes. A proposal is
-// backtested on stored text, then a person approves it (it goes live with a
-// control group on the old version) or rejects it, and can roll it back.
+// backtested on stored text. Manual and automatic releases both preserve
+// a control group on the old version and support rollback.
 // The page also shows the calibration it is judged against: the newest
 // frozen weekly ROI analysis, per tier.
 import React, { useEffect, useState } from 'react';

@@ -32,6 +32,10 @@ function loadConfig(overrides = {}, env = process.env) {
         return Number.isFinite(n) && n > 0 ? n : DEFAULT_LLM_MONTHLY_CAP_USD;
       })(),
     },
+    lark: {
+      enabled: str('LARK_ENABLED') === 'true',
+      appId: str('LARK_APP_ID'), appSecret: str('LARK_APP_SECRET'), openId: str('LARK_OPEN_ID'),
+    },
     smtp: {
       host: str('SMTP_HOST', 'smtp.gmail.com'),
       port: int('SMTP_PORT', 465),

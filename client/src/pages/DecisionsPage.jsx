@@ -10,6 +10,62 @@ const primary = 'btn btn-primary btn-sm';
 const secondary = 'btn btn-secondary btn-sm';
 const danger = 'btn btn-danger btn-sm';
 
+const holds = ['promotion_warning', 'paused', 'rejected', 'cost_hold', 'monthly_cap', 'creator_cost'];
+
+function Controls({ data, act, t }) {
+  const { rule, results, holds: incidents, notices, lark } = data.policy;
+  const unit = data.goal === 'growth' ? t('获客成本', 'Cost per activation') : t('有效千次播放成本', 'Cost per 1,000 views');
+  function configure(e) {
+    e.preventDefault();
+    const f = new FormData(e.target);
+    act({ action: 'limits', monthly_cap: cents(f.get('cap')), unit_limit: cents(f.get('limit')), min_creators: Number(f.get('n')) });
+  }
+  const scope = key => key === 'all' ? t('整体', 'Overall') : key === 'budget' ? t('预算', 'Budget') : key.replace('>', ' → ');
+  const level = { small: t('小', 'Small'), medium: t('中', 'Medium'), large: t('大', 'Large'), critical: t('紧急', 'Urgent') };
+  return <>
+    <section className="card">
+      <h3 className="section-title">{unit} · {data.market}</h3>
+      <p className="section-hint">{t('按签约月份统计。结算前预留报价和累计实付中较高的金额。保存后启用本目标的风控与权重自动更新。', 'Grouped by signing month. Reserve the larger of quote and payments until settlement. Saving enables controls and automatic ranking updates.')}</p>
+      <form className="dc-line" onSubmit={configure}>
+        <label>{t('每月预算', 'Monthly cap')} ¥ <input className="form-input" type="number" name="cap" required min="0.01" step="0.01" defaultValue={rule ? rule.monthly_cap / 100 : ''} /></label>
+        <label>{t('单位成本上限', 'Cost limit')} ¥ <input className="form-input" type="number" name="limit" required min="0.01" step="0.01" defaultValue={rule ? rule.unit_limit / 100 : ''} /></label>
+        <label>{t('组内最少博主数', 'Min. creators per group')} <input className="form-input" type="number" name="n" required min="2" max="10000" step="1" defaultValue={rule?.min_creators ?? 5} /></label>
+        <button className={primary}>{t('保存风控规则', 'Save controls')}</button>
+      </form>
+      {rule && <>
+        <progress max={rule.monthly_cap} value={Math.min(rule.reserved, rule.monthly_cap)} />
+        <p className="dc-stats">{rule.month} · {t('累计实付', 'Paid')} {money(rule.spent)} · {t('已占用', 'Reserved')} {money(rule.reserved)} · {t('可用', 'Available')} {money(rule.remaining)}</p>
+      </>}
+      {incidents.map(h => <form className="dc-creator dc-line" key={h.id} onSubmit={e => {
+        e.preventDefault();
+        act({ action: 'resume_cost', id: h.id, note: new FormData(e.target).get('note') });
+      }}>
+        <strong className="dc-risk">{scope(h.scope)} · {t('暂停新增合作', 'New commitments on hold')}</strong>
+        <span>{money(h.evidence.unit_cost ?? h.evidence.reserved)} / {money(h.evidence.limit)}</span>
+        <input required className="form-input dc-note" name="note" placeholder={t('记录复核与恢复原因', 'Reason for restart')} />
+        <button className={secondary}>{t('复核后恢复', 'Resume after review')}</button>
+      </form>)}
+    </section>
+    <section className="card">
+      <h3 className="section-title">{t('近 90 天已结算合作', 'Settlements in the last 90 days')}</h3>
+      {!results.length && <p className="section-hint">{t('设置规则后，在这里查看同期分组数据。', 'Set limits to see comparable cohorts here.')}</p>}
+      {results.map(r => <div className="dc-creator dc-line" key={r.weeks + r.scope}>
+        <b>{scope(r.scope)}</b> {r.weeks} {t('周', 'weeks')} · {r.n} {t('位博主', 'creators')} · {money(r.cost)} / {r.results}
+        <span>{unit} {r.results ? money(r.unit_cost) : t('暂无转化', 'No results')}</span>
+      </div>)}
+    </section>
+    <section className="card">
+      <h3 className="section-title">{t('变更与告警', 'Updates & alerts')}</h3>
+      <p className="section-hint">{lark ? t('个人 Lark 通知已配置', 'Personal Lark notifications configured') : t('个人 Lark 未启用。事件保存在本地。', 'Personal Lark is off. Events are stored locally.')}</p>
+      {notices.map(n => <div className="dc-creator dc-line" key={n.id}>
+        <b className={n.level === 'critical' ? 'dc-risk' : ''}>{level[n.level]}</b>
+        <span>{n.message}</span><span className="dc-stats">{new Date(n.at).toLocaleString()} · {n.sent_at ? t('已发送', 'Sent') :
+          n.error ? t('发送失败', 'Delivery failed') : lark ? t('待发送', 'Pending') : t('本地记录', 'Local')}</span>
+      </div>)}
+    </section>
+  </>;
+}
+
 function Trial({ data, act, t }) {
   const b = data.batch;
   const paused = b?.status === 'paused';
@@ -56,10 +112,14 @@ function Creator({ c, data, t, act }) {
   const g = c.guidance;
   const p3 = c.tier === 'P3';
   const b = data.batch;
-  const canCommit = !p3 || (b?.goal === data.goal && b?.status === 'open' && b.remaining >= cents(quote));
+  const withinCap = !data.policy?.rule || data.policy.rule.remaining >= cents(quote);
+  const canCommit = withinCap && (!p3 || (b?.goal === data.goal && b?.status === 'open' && b.remaining >= cents(quote)));
   const review = decision => act({ action: 'review', id: c.id, fingerprint: c.fingerprint, note, decision, false_positive: clear });
   const reasons = {
     sample: t('抽样复核', 'Blind sample'), brand_safety: t('品牌安全', 'Brand safety'), anomaly: t('互动异常', 'Unusual engagement'),
+    promotion_warning: t('推广视频互动异常', 'Unusual promotion metrics'),
+    cost_hold: t('成本风控暂停', 'Cost hold'), monthly_cap: t('本月预算已用完', 'Monthly cap reached'),
+    creator_cost: t('跨赛道获客成本超线', 'Activation cost above limit'),
     adjacent_review: t('跨赛道', 'Adjacent'), rejected: t('已拒绝', 'Rejected'), paused: t('试投暂停', 'Pilot paused'),
   };
   return <article className="dc-creator">
@@ -79,7 +139,7 @@ function Creator({ c, data, t, act }) {
       <span>{t('评论率', 'Comment rate')} {percent(v?.comments)}</span>
       {c.features && <span>{t('匹配 / 表现 / 可信', 'Fit / Performance / Confidence')} {c.features.join(' / ')}</span>}
     </div>
-    {!v && c.youtube_id && !['sample','rejected','paused'].includes(c.block) &&
+    {!v && c.youtube_id && !['sample', ...holds].includes(c.block) &&
       <button className={secondary} onClick={() => act({ action: 'refresh', id: c.id, fingerprint: c.fingerprint })}>
         {t('获取近期视频（消耗 YouTube 配额，可能需要重新复核）', 'Fetch recent videos (uses quota, may reset approval)')}
       </button>}
@@ -90,7 +150,7 @@ function Creator({ c, data, t, act }) {
         <span>{t('播放', 'Views')} {item.views ?? '—'}</span><span>♥ {item.likes ?? '—'}</span><span>{t('评论', 'Comments')} {item.comments ?? '—'}</span>
       </div>)}
     </details>}
-    {c.block && !['paused','rejected'].includes(c.block) && <div>
+    {c.block && !holds.includes(c.block) && <div>
       <p>{c.risks?.join(' · ')}</p>
       {c.risk && <label><input type="checkbox" checked={clear} onChange={e => setClear(e.target.checked)} /> {t('已核实品牌风险为误报', 'Verified a false positive')}</label>}
       <div className="dc-line">
@@ -112,14 +172,19 @@ function Creator({ c, data, t, act }) {
       <p>{t('同市场同档历史', 'Market and tier history')} · {g.n} {t('单', 'deals')} · {t('费用中位数', 'Median fee')} {money(g.median)}
         {' · '}{t('中间 50% 区间', 'Middle 50%')} {g.range?.map(money).join(' – ') ?? t('样本不足', 'Insufficient data')} · CPA {money(g.cpa)}</p>
       <p>{t('该博主已结算', 'Prior deals')} {g.prior} · CPA {money(g.previous_cpa)} · {t('有效新用户中位数', 'Median activated users')} {g.usual_users ?? '—'}</p>
-      <form onSubmit={e => { e.preventDefault(); act({ action: 'commit', id: c.id, version: c.version, batch_id: b?.id, fingerprint: c.fingerprint, quote: cents(quote), confirmed: true }); }}>
+      <form onSubmit={e => { e.preventDefault(); act({ action: 'commit', id: c.id, version: c.version, batch_id: b?.id, fingerprint: c.fingerprint, quote: cents(quote), contact_source: new FormData(e.target).get('source'), confirmed: true }); }}>
         <div className="dc-line">
+          <label>{t('首次有效联系', 'First successful contact')} <select className="form-input" name="source" defaultValue="unknown">
+            <option value="unknown">{t('待核实', 'Unverified')}</option>
+            <option value="agent">Agent</option>
+            <option value="manual">{t('人工', 'Manual')}</option>
+          </select></label>
           <label>{t('谈定费用', 'Agreed cost')} ¥ <input className="form-input" type="number" required min="0.01" step="0.01" value={quote} onChange={e => setQuote(e.target.value)} /></label>
           {quote && g.usual_users > 0 && <span>{t('按历史用户量估算 CPA', 'CPA at past volume')} {money(cents(quote) / g.usual_users)}</span>}
           {quote && data.goal === 'reach' && v?.views > 0 && <span>{t('按普通播放估算千次成本', 'Cost per 1k ordinary views')} {money(cents(quote) * 1000 / v.views)}</span>}
         </div>
         {g.range && cents(quote) > g.range[1] && <p className="dc-risk">{t('高于历史四分位区间，建议核对交付范围，协商置顶或二次展示。', 'Above the historical range. Check scope and discuss a pinned link or second placement.')}</p>}
-        {!canCommit && <p className="dc-risk">{t('缺少当前目标的 P3 批次或可用预算不足。', 'Open a matching P3 batch or check the remaining limit.')}</p>}
+        {!canCommit && <p className="dc-risk">{!withinCap ? t('超出该市场当前目标的月预算。', 'Over the monthly market budget.') : t('缺少当前目标的 P3 批次或可用预算不足。', 'Open a matching P3 batch or check the remaining limit.')}</p>}
         <div className="dc-line">
           <label><input type="checkbox" required /> {t('我已确认价格和交付，登记费用承诺', 'I confirm the terms and commitment')}</label>
           <button className={primary} disabled={!canCommit}>{t('登记合作', 'Record commitment')}</button>
@@ -154,7 +219,8 @@ export default function DecisionsPage() {
       if (body.action === 'refresh') {
         const result = await api.refreshCreator(market, body);
         if (!result.ok) setError(t('没有获取到视频数据，保留原记录。', 'No video data. Previous record kept.'));
-      } else await api.decide(market, { goal: data.goal, ...body });
+      } else if (body.action === 'video') await api.trackVideo(market, body);
+      else await api.decide(market, { goal: data.goal, ...body });
       const next = await api.decisions(market);
       setData(next);
       if (body.action === 'sample') { setTab('review'); setQuery(''); setSize(1); }
@@ -165,12 +231,13 @@ export default function DecisionsPage() {
   const list = data?.creators || [];
   const groups = {
     rank: list.filter(c => !c.block),
-    review: list.filter(c => c.block && !['paused','rejected'].includes(c.block)),
-    held: list.filter(c => ['paused','rejected'].includes(c.block)),
+    review: list.filter(c => c.block && !holds.includes(c.block)),
+    held: list.filter(c => holds.includes(c.block)),
   };
   const shown = groups[tab]?.filter(c => c.name.toLowerCase().includes(query.trim().toLowerCase()));
   const tabs = {
     rank: t('候选排序', 'Ranking'), review: t('待复核', 'Review'), held: t('已拦截', 'Held'),
+    controls: t('成本风控', 'Cost controls'),
     deals: t('预算与结算', 'Budget & results'), weights: t('权重学习', 'Learning'),
   };
   return <div className="page-container decisions">
@@ -217,20 +284,64 @@ export default function DecisionsPage() {
           {data.placements.map(p => <Placement key={p.id} p={p} act={act} t={t} />)}
         </section>
       </>}
+      {tab === 'controls' && data.policy && <Controls key={market + data.goal} data={data} act={act} t={t} />}
       {tab === 'weights' && <section className="card">
         <h3 className="section-title">{t('匹配度 / 内容表现 / 数据可信度', 'Fit / Performance / Confidence')}</h3>
         <p>{t('每档至少 20 位不同博主的完整结算样本。只用早期结果调参，后期样本中排名前半的每百元产出提升超过 5% 才建议调整。历史回测仍有选择偏差。', 'At least 20 distinct settled creators per tier. Tune on earlier outcomes. Propose only above 5% improvement in top-half results per ¥100 on later data. Selection bias remains.')}</p>
+        <p className="section-hint">{t('配置成本规则后，达标的权重在结算时自动更新。20% 的候选继续用旧权重作对照。', 'With cost controls, qualifying weights update at settlement. A 20% control group keeps the old weights.')}</p>
         {data.weights.map(w => <div className="dc-creator" key={w.tier}><div className="dc-line">
           <b>{w.tier}</b><span>{w.weights.join('% / ')}%</span>
           <span>{t('可用样本', 'Eligible')} {w.n} · {t('版本', 'Version')} {w.version}</span>
           {!!w.version && <button className={secondary} onClick={() => act({ action: 'rollback', tier: w.tier, version: w.version })}>{t('回滚', 'Rollback')}</button>}
         </div>
         {w.after != null && <p>{t('后期验证每百元产出', 'Later outcomes per ¥100')} {w.before.toFixed(2)} → {w.after.toFixed(2)} · n={w.test}</p>}
-        {w.proposal && <button className={primary} onClick={() => act({ action: 'approve_weights', tier: w.tier, version: w.version, weights: w.proposal })}>{t('批准权重', 'Approve')} {w.proposal.join(' / ')}</button>}
+        {w.shadow && <p>{t('备选权重，仅回测', 'Alternative for evaluation only')} {w.shadow.join(' / ')}</p>}
+        {w.proposal && !data.policy?.rule && <button className={primary} onClick={() => act({ action: 'approve_weights', tier: w.tier, version: w.version, weights: w.proposal })}>{t('批准权重', 'Approve')} {w.proposal.join(' / ')}</button>}
         </div>)}
       </section>}
     </fieldset>}
   </div>;
+}
+
+function Weekly({ p, t, act }) {
+  const f = p.feedback;
+  const last = f?.periods?.at(-1);
+  const history = f?.history;
+  return <>
+    {!p.settled_at && Date.parse(p.due_at) > Date.now() && !f?.periods?.some(w => w.users != null) && <details>
+      <summary>{t('推广视频跟踪', 'Track promotion')}{p.promotion?.alert && <b className="dc-risk"> · {t('互动异常，等待转化数据', 'Unusual engagement, awaiting results')}</b>}</summary>
+      <p>{t('关联后查询 YouTube，使用 API 配额。收到首份转化数据或到期前，每天更新一次。', 'Uses YouTube quota to check daily until initial results arrive or the observation period ends.')}</p>
+      <form className="dc-line" onSubmit={e => {
+        e.preventDefault();
+        act({ action: 'video', id: p.id, video: new FormData(e.target).get('video') });
+      }}>
+        <input className="form-input" name="video" defaultValue={p.promotion?.id} placeholder="YouTube Video ID" required minLength={11} maxLength={11} />
+        <button className={secondary}>{t('关联并检查', 'Link & check')}</button>
+      </form>
+      {p.promotion && <p>{t('播放 / 点赞 / 评论', 'Views / Likes / Comments')} · {[p.promotion.views,p.promotion.likes,p.promotion.comments].map(v => v ?? '—').join(' / ')} · {new Date(p.promotion.at).toLocaleString()}</p>}
+    </details>}
+    {!p.settled_at && !!p.choices?.length && <form className="dc-line" onSubmit={e => {
+      e.preventDefault();
+      act({ action: 'link_deal', id: p.id, deal_id: new FormData(e.target).get('source') });
+    }}>
+      <select className="form-input" required name="source" defaultValue="">
+        <option value="">{t('选择同期合作记录', 'Select a matching deal')}</option>
+        {p.choices.map(d => <option key={d.id} value={d.id}>{d.deal_date} · {d.id.slice(0, 8)}</option>)}
+      </select>
+      <button className={secondary}>{t('关联周报', 'Link weekly results')}</button>
+    </form>}
+    {!p.settled_at && !last && <p>{p.deal_id ? t('等待周报数据', 'Waiting for weekly results') : t('可在合作台账登记同一博主，再关联周报。', 'Record this creator in Deals to link weekly results.')}</p>}
+    {f?.stale && <p className="dc-risk">{t('周报缺失或数据异常，请核对来源。保留上次记录。', 'Weekly source missing or inconsistent. Last records retained.')}</p>}
+    {last && <details open={!p.settled_at}>
+      <summary>{t('累计周报', 'Cumulative results')} · {f.paused ? t('暂缓新增合作', 'New deals on hold') : last.recovered ? t('成本下降超过 25%，恢复候选资格', 'Cost fell over 25%, eligible again') : t('持续观察', 'Tracking')}</summary>
+      {f.periods.map(w => <p className="dc-stats" key={w.week}>
+        W{w.week} · {w.date} · {money(w.cost)} · {w.users ?? '—'} {t('有效用户', 'activations')} · CPA {money(w.cpa)}
+        {history?.curve[w.week - 1]?.cpa != null && <> · {t('历史同期', 'Historical CPA')} {money(history.curve[w.week - 1].cpa)}</>}
+      </p>)}
+      {!!history?.n && <p>{t('同类合作', 'Comparable creators')} {history.n} · {t('零转化', 'Zero conversions')} {history.zero} · {t('各期累计转化占比', 'Cumulative shares')} {history.curve.map(row => percent(row.share)).join(' / ')}</p>}
+      {f.early && <p>{t('同类博主此时通常还不到最终转化的一半。后续继续跟踪，成本限制仍然有效。', 'Comparable creators have typically delivered under half of final activations at this point. Limits still apply.')}</p>}
+    </details>}
+  </>;
 }
 
 function Placement({ p, act, t }) {
@@ -244,9 +355,11 @@ function Placement({ p, act, t }) {
   }
   return <article className="dc-creator">
     <div className="dc-line"><b>{p.name}</b>{p.tier} · {growth ? t('拉新', 'Growth') : t('曝光', 'Reach')} · {money(p.quote)}
+      <span>{t('首次有效联系', 'First successful contact')} · {p.contact_source === 'agent' ? 'Agent' : p.contact_source === 'manual' ? t('人工', 'Manual') : t('待核实', 'Unverified')}</span>
       {p.settled_at ? <span>{t('已结算', 'Settled')} {money(p.cost)} · {growth ? p.users : p.views}</span>
         : <span>{t('观察截止', 'Matures')} {new Date(p.due_at).toLocaleString()}</span>}
     </div>
+    <Weekly p={p} act={act} t={t} />
     {!p.settled_at && Date.parse(p.due_at) <= Date.now() && <form className="dc-line" onSubmit={submit}>
       <select className="form-input" value={deal} onChange={e => setDeal(e.target.value)}>
         <option value="">{t('手工结算', 'Manual settlement')}</option>

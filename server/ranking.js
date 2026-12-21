@@ -1,5 +1,6 @@
 const { getSetting } = require('./settings');
 const { parseJson, fail, nowIso } = require('./util');
+const { notify } = require('./policy-notices');
 const { median } = require('./video-quality');
 
 const TIERS = ['P1', 'P2', 'P3'];
@@ -25,7 +26,7 @@ function evaluate(rows, weights) {
     .slice(0, Math.floor(rows.length / 2));
   return perHundred(top);
 }
-function propose(rows, active, after) {
+function propose(rows, active, after, excluded = []) {
   // A repeat booking cannot appear on both sides of the time split or
   // turn one prolific creator into an entire validation cohort.
   const seen = new Set();
@@ -48,7 +49,7 @@ function propose(rows, active, after) {
   for (let a = 10; a <= 80; a += 10) {
     for (let b = 10; b <= 90 - a; b += 10) {
       const w = [a, b, 100 - a - b];
-      if (evaluate(train, w) > evaluate(train, best)) best = w;
+      if (!excluded.includes(JSON.stringify(w)) && evaluate(train, w) > evaluate(train, best)) best = w;
     }
   }
   info.before = evaluate(holdout, active);
@@ -64,18 +65,40 @@ function rankings(db, market, goal, placements) {
     const weights = parseJson(version?.weights, INITIAL[goal]);
     const rows = placements.filter(p => p.tier === tier && p.goal === goal && p.market === market)
       .map(p => ({ ...p, features: parseJson(p.snapshot)?.features }));
-    return { tier, version: version?.id || 0, weights, ...propose(rows, weights, version?.at) };
+    const retired = db.raw.prepare(`SELECT weights, retired_at FROM ranking_versions
+      WHERE market=? AND goal=? AND tier=? AND retired_at IS NOT NULL ORDER BY retired_at DESC`).all(market, goal, tier);
+    const since = [version?.at, retired[0]?.retired_at].filter(Boolean).sort().pop();
+    const excluded = retired.map(v => v.weights);
+    const evidence = parseJson(version?.evidence);
+    const control = evidence?.automatic ? { version: evidence.version, weights: evidence.weights } : null;
+    // A rollback invalidates the old validation window. Keep looking for
+    // alternatives offline, without using it again to authorize a release.
+    const shadow = retired.length ? propose(rows, weights, null, excluded).proposal : null;
+    return { tier, version: version?.id || 0, weights, control, shadow, ...propose(rows, weights, since, excluded) };
   });
 }
 
-function changeWeights(db, market, goal, body, rows) {
+function assignment(w, id) {
+  if (!w?.control) return w;
+  const arm = require('./scoring-proposals').assignArm(id, 'rank-' + w.version, 0.2);
+  return { ...(arm === 'control' ? w.control : w), arm, experiment: w.version };
+}
+
+function changeWeights(db, market, goal, body, rows, automatic = false) {
   const r = rankings(db, market, goal, rows).find(x => x.tier === body.tier);
   if (!r || body.version !== r.version) throw fail('STALE', 'Refresh the ranking version', 409);
   if (body.action === 'rollback' && r.version) {
     db.raw.prepare('UPDATE ranking_versions SET retired_at=? WHERE id=?').run(nowIso(), r.version);
+    notify(db, market, 'large', goal + ' ' + r.tier + ' 推荐权重回滚，撤下 v' + r.version);
   } else if (body.action === 'approve_weights' && r.proposal && JSON.stringify(body.weights) === JSON.stringify(r.proposal)) {
-    db.raw.prepare('INSERT INTO ranking_versions(market,goal,tier,weights,evidence,at) VALUES(?,?,?,?,?,?)')
-      .run(market, goal, r.tier, JSON.stringify(r.proposal), JSON.stringify(r), nowIso());
+    if (db.raw.prepare('SELECT 1 FROM cost_holds WHERE market=? AND goal=? AND resumed_at IS NULL').get(market, goal)) {
+      throw fail('POLICY_PAUSED', 'Resolve the cost alert before releasing weights');
+    }
+    const insert = db.raw.prepare('INSERT INTO ranking_versions(market,goal,tier,weights,evidence,at) VALUES(?,?,?,?,?,?)')
+      .run(market, goal, r.tier, JSON.stringify(r.proposal), JSON.stringify({ ...r, automatic }), nowIso());
+    const delta = Math.max(...r.proposal.map((w, i) => Math.abs(r.weights[i] - w)));
+    notify(db, market, delta <= 10 ? 'small' : delta <= 20 ? 'medium' : 'large',
+      goal + ' ' + r.tier + ' 推荐权重 v' + insert.lastInsertRowid + ' · ' + r.proposal.join('/'));
   } else throw fail('NO_PROPOSAL', 'No matching proposal');
 }
 
@@ -100,7 +123,9 @@ async function keywordFeedback(db, market) {
     ROUND(10000.0 * SUM(CASE WHEN goal='growth' THEN users ELSE views END) / SUM(cost), 2) AS per_100_cny
     FROM placements WHERE market=? AND goal=? AND settled_at IS NOT NULL AND cost>0
     GROUP BY keyword, tier HAVING keyword IS NOT NULL AND COUNT(DISTINCT channel_id)>=5 ORDER BY n DESC LIMIT 20`).all(market, goal);
-  return { goal, observed: rows };
+  const exploring = db.raw.prepare(`SELECT scope FROM cost_holds WHERE market=? AND goal=? AND resumed_at IS NULL`)
+    .all(market, goal).map(r => r.scope);
+  return { goal, observed: rows, exploring };
 }
 
-module.exports = { goalOf, features, score, guidance, GOALS, TIERS, propose, rankings, changeWeights, keywordFeedback };
+module.exports = { goalOf, features, score, guidance, GOALS, TIERS, propose, assignment, rankings, changeWeights, keywordFeedback };

@@ -16,16 +16,13 @@
  *               current version: never YouTube, nothing fetched now
  *   deferred    a person put it on hold: kept with its backtest, not live;
  *               resumed (backtested) or rejected later
- *   approved    a person clicked Approve on the Scoring page; the same
- *   active      click puts it live, with a control group (default 50%)
+ *   approved    manual decision or a qualifying automatic release
+ *   active      live, with a control group (default 50%)
  *               still scored with the version before
  *   rejected    a person said no (from draft, backtested or approved)
- *   rolled_back a person clicked Roll back: the version before is back in
- *               force for every channel
+ *   rolled_back restored manually or by the independent cost monitor
  *
- * Only a person (actor 'human', the logged-in operator) may approve, reject
- * or roll back; the code refuses anything else. Every change of state is a
- * row in scoring_proposal_events.
+ * Automatic transitions require an internal capability, never a request field.
  *
  * Control group: while a version is active, each channel is in the control
  * arm when hash(channel_id | experiment id) falls under the control share:
@@ -57,6 +54,8 @@ const TRANSITIONS = {
   rolled_back: [],
 };
 // Decisions only a person can take.
+const POLICY = Symbol('policy');
+const { notify } = require('./policy-notices');
 const HUMAN_ONLY = new Set(['deferred', 'approved', 'rejected', 'active', 'rolled_back']);
 
 const LIMITS = Object.freeze({
@@ -193,7 +192,7 @@ async function transition(db, id, to, { actor, note = null, patch = {} } = {}) {
     if (!STATUSES.includes(to) || !(TRANSITIONS[p.status] || []).includes(to)) {
       throw fail('BAD_TRANSITION', `A ${p.status} proposal cannot become ${to}`, 409);
     }
-    if (HUMAN_ONLY.has(to) && actor !== 'human') throw fail('HUMAN_ONLY', `Only a person can make a proposal ${to}`, 403);
+    if (HUMAN_ONLY.has(to) && actor !== 'human' && actor !== POLICY) throw fail('HUMAN_ONLY', `Only a person can make a proposal ${to}`, 403);
     const cols = Object.keys(patch).filter(k => PATCHABLE.has(k));
     await tx.exec(
       `UPDATE scoring_proposals SET status = ?${cols.map(c => `, ${c} = ?`).join('')} WHERE id = ?`,
@@ -201,7 +200,7 @@ async function transition(db, id, to, { actor, note = null, patch = {} } = {}) {
     );
     await tx.exec(
       'INSERT INTO scoring_proposal_events (proposal_id, from_status, to_status, actor, note, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-      [id, p.status, to, actor || 'system', note ? String(note).slice(0, 500) : null, nowIso()]
+      [id, p.status, to, actor === POLICY ? 'policy' : actor || 'system', note ? String(note).slice(0, 500) : null, nowIso()]
     );
     return getProposal(tx, id);
   });
@@ -262,7 +261,7 @@ function backtestComplete(b) {
 }
 
 /**
- * Approve: a person puts a backtested proposal live, with a control group
+ * Activate a backtested proposal after a manual or policy decision, with a control group
  * on the version it replaces. One experiment at a time; the proposal must
  * still be against the version in force.
  */
@@ -271,20 +270,21 @@ async function approve(db, id, { actor, note = null, control_share = LIMITS.cont
   return db.transaction(async (tx) => {
     const p = await getProposal(tx, id);
     if (!p) throw fail('PROPOSAL_NOT_FOUND', 'Scoring proposal not found', 404);
-    if (actor !== 'human') throw fail('HUMAN_ONLY', 'Only a person can approve a proposal', 403);
+    if (actor !== 'human' && actor !== POLICY) throw fail('HUMAN_ONLY', 'Only a person can approve a proposal', 403);
     if (p.status !== 'backtested') throw fail('BAD_TRANSITION', `A ${p.status} proposal cannot be approved`, 409);
     if (!backtestComplete(p.backtest)) throw fail('BACKTEST_INCOMPLETE', 'Its backtest is incomplete (too many failed scoring calls): run it again first', 409);
     const state = await getState(tx);
     if (state.experiment) throw fail('EXPERIMENT_RUNNING', `${state.experiment.treatment} is live with a control group: roll it back first`, 409);
     if (p.base_version !== state.version) throw fail('BASE_CHANGED', `It was written against ${p.base_version}; ${state.version} is in force now`, 409);
     const at = nowIso();
-    await transition(tx, id, 'approved', { actor, note, patch: { decided_by: actor, decided_at: at } });
+    await transition(tx, id, 'approved', { actor, note, patch: { decided_by: actor === POLICY ? 'policy' : actor, decided_at: at } });
     const experimentId = `exp-${p.id}-${p.version}`;
     await transition(tx, id, 'active', { actor, note: `control group ${Math.round(share * 100)}% on ${p.base_version}`, patch: { activated_at: at, control_share: share, experiment_id: experimentId } });
     await saveState(tx, {
       version: p.version,
       experiment: { id: experimentId, proposal_id: p.id, treatment: p.version, control: p.base_version, control_share: share, started_at: at },
     });
+    notify(tx, null, 'large', '评分提示词已更新 · ' + p.version);
     return getProposal(tx, id);
   });
 }
@@ -314,8 +314,56 @@ async function rollback(db, id, { actor, note = null } = {}) {
     if (!p) throw fail('PROPOSAL_NOT_FOUND', 'Scoring proposal not found', 404);
     const out = await transition(tx, id, 'rolled_back', { actor, note, patch: { rolled_back_at: nowIso() } });
     await saveState(tx, { version: p.base_version, experiment: null });
+    notify(tx, null, 'large', '评分提示词已回滚 · ' + p.base_version);
     return out;
   });
+}
+
+async function rollbackExperiment(db, experimentId) {
+  const { experiment } = await getState(db);
+  if (experiment && experiment.id === experimentId) {
+    await rollback(db, experiment.proposal_id, { actor: POLICY, note: 'Cost limit exceeded against concurrent controls' });
+  }
+}
+
+// The prompt is global. Require coverage of every affected market, mature
+// unseen outcomes and a positive validation signal in each before activation.
+async function releaseIfReady(db, p) {
+  const b = p.backtest;
+  if (p.author !== 'agent' || p.status !== 'backtested' || !b?.complete || !backtestComplete(b) ||
+      b.candidate !== p.version || b.current !== p.base_version || !validatePrompt(p.system_prompt, p.builder).ok ||
+      Object.values(b.errors || {}).some(Boolean)) return p;
+  const state = await getState(db);
+  if (state.experiment || state.version !== p.base_version ||
+      db.raw.prepare('SELECT 1 FROM cost_holds WHERE resumed_at IS NULL').get()) return p;
+  for (const market of require('./outreach-email').MARKETS) {
+    const goal = await require('./ranking').goalOf(db, market);
+    const rule = db.raw.prepare('SELECT * FROM cost_rules WHERE market=? AND goal=?').get(market, goal);
+    const r = b.validation?.[market];
+    if (goal !== 'growth' || !rule || !(r?.n >= Math.max(20, rule.min_creators * 2)) ||
+        !(r.after > r.before * 1.05 && r.after * rule.unit_limit >= 10000)) return p;
+  }
+  return approve(db, p.id, { actor: POLICY, note: 'Mature holdout passed per-market cost and lift checks' });
+}
+
+function validation(deals, scored, cutoff) {
+  const analysis = new Set(deals.filter(d => d.half === 'analysis').map(d => d.channel_id));
+  const results = {};
+  for (const market of require('./outreach-email').MARKETS) {
+    const seen = new Set();
+    const rows = deals.filter(d => {
+      if (d.market !== market || d.half !== 'test' || analysis.has(d.channel_id) || !d.date || d.date > cutoff || d.cost_cny <= 0 ||
+          !scored.current.has(d.channel_id) || !scored.candidate.has(d.channel_id) || seen.has(d.channel_id)) return false;
+      seen.add(d.channel_id);
+      return true;
+    });
+    const per100 = map => {
+      const top = [...rows].sort((a, b) => map.get(b.channel_id) - map.get(a.channel_id)).slice(0, Math.floor(rows.length / 2));
+      return top.length ? 100 * top.reduce((s, d) => s + d.users, 0) / top.reduce((s, d) => s + d.cost_cny, 0) : 0;
+    };
+    results[market] = { n: rows.length, before: per100(scored.current), after: per100(scored.candidate) };
+  }
+  return results;
 }
 
 // ---- backtest --------------------------------------------------------------------
@@ -588,7 +636,8 @@ async function frozenInput(db, channelId, outcomeAt) {
     "SELECT input, scored_at FROM score_history WHERE channel_id = ? AND input IS NOT NULL AND status = 'done' ORDER BY id DESC LIMIT 1", [channelId]
   );
   const saved = h ? fieldsFromInput(parseJson(h.input, null)) : null;
-  if (saved) return { fields: saved, source: 'saved_input', titles: saved.recent_titles.length > 0, refreshed: false, refresh_known: true };
+  if (saved) return { fields: saved, source: 'saved_input', titles: saved.recent_titles.length > 0,
+    refreshed: !!(outcomeAt && h.scored_at > outcomeAt), refresh_known: !!h.scored_at };
   const c = await db.queryOne('SELECT * FROM channels WHERE id = ?', [channelId]);
   if (!c) return null;
   const titles = parseJson(c.recent_titles, []) || [];
@@ -783,6 +832,12 @@ async function runBacktest(deps, id, { splitAt = null, maxUsd = null, now = new 
       `reply_sources: legacy_mailbox = records of the old mailbox, which can no longer be opened, confirmed by the operator; synced = read by our own reply sync. Both count. Reply rates and P1-P3 gaps are given on all emails and on emails sent before ${data.reply_verification.compare_before}, since rates fell after it and the cause is not found`,
     ],
   };
+  const { mature_weeks } = await require('./roi-analysis').analysisParams(db);
+  const eligible = new Set(db.raw.prepare(`SELECT DISTINCT deal_id FROM deal_weeks
+    WHERE counted=1 AND estimated=0 AND users_cumulative IS NOT NULL`).all().map(w => w.deal_id));
+  const holdout = data.deals.filter(d => d.half === 'analysis' || (eligible.has(d.id) &&
+    inputs.get(d.channel_id)?.refresh_known && !inputs.get(d.channel_id).refreshed));
+  report.validation = validation(holdout, scored, new Date(now.getTime() - mature_weeks * 604800000).toISOString().slice(0, 10));
   report.complete = backtestComplete(report);
   // The model went away mid-run (no balance, cap): a failed attempt, not a
   // result. An earlier backtest stays as it was; the attempt is only logged.
@@ -794,7 +849,10 @@ async function runBacktest(deps, id, { splitAt = null, maxUsd = null, now = new 
     return { ...kept, aborted: { llm_unavailable: unavailable, errors, cost_usd: report.cost_usd } };
   }
   const incomplete = report.complete ? '' : `INCOMPLETE${unavailable ? ` (model unavailable: ${unavailable.code})` : ''}: ${errors.candidate} + ${errors.current} + ${errors.noise} failed calls; `;
-  return transition(db, id, 'backtested', { actor: 'system', note: `${incomplete}test half: ${halves.test.deals} deals, ${halves.test.sent} emails`, patch: { backtest: report, backtested_at: now.toISOString() } });
+  return db.transaction(async tx => {
+    const result = await transition(tx, id, 'backtested', { actor: 'system', note: `${incomplete}test half: ${halves.test.deals} deals, ${halves.test.sent} emails`, patch: { backtest: report, backtested_at: now.toISOString() } });
+    return releaseIfReady(tx, result);
+  });
 }
 
 // ---- the agent's proposals ------------------------------------------------------------
@@ -854,6 +912,6 @@ async function generateProposal(deps, { splitAt = null, now = new Date() } = {})
 module.exports = {
   STATUSES, TRANSITIONS, LIMITS, BAND_RULE, OUTPUT_FORMAT, PROPOSER_SYSTEM,
   validatePrompt, v4Proposal, backtestComplete, getState, getProposal, listProposals, promptOf, assignArm, promptForChannel,
-  transition, nextVersion, createProposal, approve, defer, resume, reject, rollback,
+  rollbackExperiment, transition, nextVersion, createProposal, approve, defer, resume, reject, rollback,
   spearman, spearmanCi, tierGap, cohenKappa, tierAgreement, stratifiedSample, replyObservation, backtestData, fieldsFromInput, frozenInput, runBacktest, calibrationReport, generateProposal,
 };

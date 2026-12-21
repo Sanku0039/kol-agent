@@ -9,7 +9,7 @@ function latest(db, market) {
   const b = db.raw.prepare('SELECT * FROM trial_batches WHERE market=? ORDER BY rowid DESC LIMIT 1').get(market);
   if (!b) return null;
   const s = db.raw.prepare(`SELECT COUNT(*) AS n, COUNT(settled_at) AS settled,
-    COALESCE(SUM(max(quote, COALESCE(cost,0))),0) AS committed, COALESCE(SUM(cost),0) AS spent,
+    COALESCE(SUM(max(quote, COALESCE(cost,accrued,0))),0) AS committed, COALESCE(SUM(cost),0) AS spent,
     SUM(CASE WHEN goal='growth' THEN users ELSE views END) AS results
     FROM placements WHERE batch_id=?`).get(b.id);
   const unit = b.goal === 'growth' ? 1 : 1000;

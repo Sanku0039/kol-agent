@@ -80,6 +80,11 @@ async function processDue({ db, mailer, log = console }, { now: fixed } = {}) {
     } catch (err) {
       const attempts = (e.attempts || 0) + 1;
       const final = err.code === 'SENDER_UNAVAILABLE' || attempts >= MAX_ATTEMPTS;
+      if (err.code === 'SENDER_UNAVAILABLE') {
+        resting.add(e.sender_key);
+        require('./policy-notices').notify(db, e.country, 'critical',
+          '发件账号不可用，当前账号已停止本轮发送。请检查账号。', 'sender-' + e.sender_key + '-' + clock().toISOString().slice(0, 10));
+      }
       if (err.code === 'SENDER_UNAVAILABLE' && e.sender_key && e.sender_key !== 'env') {
         await db.exec('UPDATE mailboxes SET last_error = ? WHERE id = ?', [String(err.message).slice(0, 300), e.sender_key]);
       }

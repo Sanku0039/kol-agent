@@ -227,6 +227,84 @@ test('imports only match the same mature creator, with no duplicate payout in gu
   assert.equal(after.creators[0].guidance.median, p.imports[0].cost);
 });
 
+test('a linked promotion must belong to the creator, is checked before conversion data and never supplies paid views', async t => {
+  const { app, db, get, post } = await setup(t, { scores: [76], trial: true });
+  const [c] = (await get()).creators;
+  await post('review', { id: c.id, fingerprint: c.fingerprint, decision: 'approve', note: 'reviewed' });
+  await post('commit', { id: c.id, fingerprint: c.fingerprint, version: 0, confirmed: true, quote: 50000 });
+  const [p] = (await get()).placements;
+  const video = 'abcdefghijk';
+  let channelId = 'wrong';
+  let calls = 0;
+  app.deps.youtube.videoStats = async ids => {
+    calls++;
+    return new Map(ids.map(id => [id, { id, channelId, published: new Date().toISOString(), views: 100000, likes: 1, comments: 0 }]));
+  };
+  const link = () => app.call('POST', '/decisions/PK/video', { id: p.id, video });
+  assert.equal((await link()).status, 400);
+  channelId = c.youtube_id;
+  assert.equal((await link()).status, 200);
+  assert.equal(eligibility(db, [c.id]).get(c.id).block, 'promotion_warning');
+  const tracked = (await get()).placements[0];
+  assert.equal(tracked.promotion.alert, true);
+  assert.equal(tracked.users, null);
+  assert.equal(tracked.views, null);
+  const promotion = require('../promotion');
+  await promotion.refresh(db, app.deps.youtube);
+  assert.equal(calls, 2);
+  await db.exec("UPDATE placements SET promotion=json_set(promotion,'$.at','2020-01-01')");
+  await promotion.refresh(db, app.deps.youtube);
+  assert.equal(calls, 3);
+  await db.exec("UPDATE placements SET feedback=? WHERE id=?", [JSON.stringify({ periods: [{ users: 0 }] }), p.id]);
+  assert.equal(eligibility(db, [c.id]).get(c.id).block, null);
+});
+
+test('weekly import drives adjacent eligibility before maturity and never changes scores or duplicates cost', async t => {
+  const { app, db, get, post } = await setup(t, { scores: [72], trial: true });
+  const [c] = (await get()).creators;
+  await post('review', { id: c.id, fingerprint: c.fingerprint, decision: 'approve', note: 'good audience' });
+  await post('limits', { monthly_cap: 200000, unit_limit: 2000, min_creators: 5 });
+  const sign = { id: c.id, fingerprint: c.fingerprint, confirmed: true, quote: 200001, version: 0 };
+  assert.equal((await post('commit', sign, 400)).code, 'OVER_BUDGET');
+  await post('commit', { ...sign, quote: 60000, contact_source: 'agent' });
+  assert.equal((await get()).placements[0].contact_source, 'agent');
+  await db.exec("UPDATE placements SET signed_at='2021-11-01',due_at='2021-11-29'");
+  const deal = await app.call('POST', '/deals', { channel_id: c.id, app_id: 'A100', deal_date: '2021-11-01', prepay: 4100 });
+  assert.equal(deal.status, 200);
+  const [p] = (await get()).placements;
+  const deal_id = p.choices[0].id;
+  await post('link_deal', { id: p.id, deal_id: 'mismatch' }, 400);
+  await post('link_deal', { id: p.id, deal_id });
+  const upload = (row, apply = true) => app.call('POST', '/deals/weekly', {
+    file_name: 'week.csv', data: Buffer.from('APP ID,weekly\nA100,"' + row + '"').toString('base64'), apply,
+  });
+  const first = '11.7——14350（10people+100share earning）';
+  await upload(first, false);
+  assert.equal((await get()).placements[0].feedback.periods.length, 0);
+  assert.equal((await upload(first)).status, 200);
+  const held = (await get()).placements[0];
+  assert.equal(held.feedback.paused, true);
+  assert.equal(held.feedback.periods[0].cpa, 4500);
+  assert.equal(eligibility(db, [c.id]).get(c.id).block, 'creator_cost');
+  assert.equal(held.settled_at, null);
+  const second = '11.14——2050（20people+140share earning）';
+  await upload(second);
+  await upload(second);
+  const next = (await get()).placements[0];
+  assert.equal(next.feedback.periods.length, 2);
+  assert.equal(next.feedback.periods[1].cpa, 2500);
+  assert.equal(next.feedback.periods[1].recovered, true);
+  assert.equal(next.accrued, 50000);
+  assert.equal(eligibility(db, [c.id]).get(c.id).block, null);
+  await post('settle', { id: p.id, confirmed: true, deal_id });
+  const final = await get();
+  assert.equal(final.placements[0].users, 20);
+  assert.equal(final.placements[0].cost, 50000);
+  assert.equal(final.creators[0].fit, c.fit);
+  assert.equal(final.creators[0].block, null);
+  assert.equal(final.policy.notices.filter(n => n.level === 'critical').length, 0);
+});
+
 test('repeat deals cannot supply both training and validation for a single creator', () => {
   const rows = Array.from({ length: 35 }, (_, i) => ({
     channel_id: 'same', features: [50, 70, 90], signed_at: String(100 + i), settled_at: String(101 + i), cost: 100, users: i,

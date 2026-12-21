@@ -52,6 +52,7 @@ const qs = (o) => {
 
 export const api = {
   decisions: market => request('/decisions/' + market),
+  trackVideo: (market, body) => request('/decisions/' + market + '/video', { method: 'POST', body }),
   refreshCreator: (market, body) => request('/decisions/' + market + '/refresh', { method: 'POST', body }),
   decide: (market, body) => request('/decisions/' + market, { method: 'POST', body }),
   // Session

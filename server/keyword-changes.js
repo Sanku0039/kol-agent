@@ -39,6 +39,11 @@ async function recordChanges(db, changes, { actor = 'human', reason = null, runI
     );
     ids.push((await db.queryOne('SELECT last_insert_rowid() AS id')).id);
   }
+  for (const market of new Set(changes.map(c => c.market))) {
+    const count = changes.filter(c => c.market === market).length;
+    require('./policy-notices').notify(db, market, revertsId || count > 3 ? 'medium' : 'small',
+      (revertsId ? '搜索词已回滚' : '搜索词已更新') + ' · ' + count + ' 项');
+  }
   return ids;
 }
 

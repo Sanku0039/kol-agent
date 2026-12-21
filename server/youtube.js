@@ -22,7 +22,19 @@ function ytError(code, message) {
 function createYouTube({ apiKey, quota, fetchImpl = fetch }) {
   const isConfigured = () => !!apiKey;
 
+  // Retry a transient metadata read once. Each attempt has its own quota
+  // check and ledger entry. Do not replay a costly search page.
   async function call(endpoint, params) {
+    try {
+      return await attempt(endpoint, params);
+    } catch (e) {
+      if (endpoint === 'search' || !e.transient) throw e;
+      await new Promise(resolve => setTimeout(resolve, 300));
+      return attempt(endpoint, params);
+    }
+  }
+
+  async function attempt(endpoint, params) {
     if (!apiKey) throw ytError('YOUTUBE_NOT_CONFIGURED', 'YOUTUBE_API_KEY not configured');
     const check = quota.canCall(endpoint, 1);
     if (!check.allowed) {
@@ -35,7 +47,13 @@ function createYouTube({ apiKey, quota, fetchImpl = fetch }) {
     }
     // Booked before the response: Google charges the call either way.
     quota.record(endpoint, 1);
-    const res = await fetchImpl(url, { signal: AbortSignal.timeout(30_000) });
+    let res;
+    try {
+      res = await fetchImpl(url, { signal: AbortSignal.timeout(30_000) });
+    } catch (e) {
+      const transient = e.name === 'TimeoutError' || ['EAI_AGAIN', 'ETIMEDOUT', 'ECONNRESET', 'UND_ERR_CONNECT_TIMEOUT'].includes(e.cause?.code || e.code);
+      throw Object.assign(ytError('YOUTUBE_ERROR', 'YouTube metadata request failed'), { transient });
+    }
     const data = await res.json().catch(() => ({}));
     if (!res.ok || data.error) {
       const msg = data.error?.message || `HTTP ${res.status}`;
@@ -44,7 +62,7 @@ function createYouTube({ apiKey, quota, fetchImpl = fetch }) {
         // A stored page token YouTube no longer takes (expired, or the results changed).
         : params.pageToken && (res.status === 400 || /pagetoken/i.test(reason + msg)) ? 'INVALID_PAGE_TOKEN'
           : 'YOUTUBE_ERROR';
-      throw ytError(code, `YouTube ${endpoint}: ${msg}`);
+      throw Object.assign(ytError(code, `YouTube ${endpoint}: ${msg}`), { transient: [502, 503, 504].includes(res.status) });
     }
     return data;
   }
@@ -98,7 +116,7 @@ function createYouTube({ apiKey, quota, fetchImpl = fetch }) {
       for (const v of data.items || []) {
         const value = k => v.statistics?.[k] == null ? null : Number(v.statistics[k]);
         out.set(v.id, {
-          id: v.id, published: v.snippet?.publishedAt, duration: v.contentDetails?.duration,
+          id: v.id, channelId: v.snippet?.channelId, published: v.snippet?.publishedAt, duration: v.contentDetails?.duration,
           live: !!v.snippet?.liveBroadcastContent && v.snippet.liveBroadcastContent !== 'none',
           views: value('viewCount'), likes: value('likeCount'), comments: value('commentCount'),
         });

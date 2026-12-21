@@ -376,6 +376,8 @@ function agentSteps(deps, settings, runId) {
       // high, and P1 carries the higher fee).
       const unavailable = async (why, extra = {}) => {
         const requeued = await ch.requeueChannels(db, ctx.channelIds);
+        require('./policy-notices').notify(db, settings.market, 'critical',
+          '模型余额或调用预算不足，当前评分任务已停止。请检查账户和预算。', 'llm-' + runId);
         return {
           count: extra.reviewed || 0,
           detail: { llm_unavailable: why, requeued, ...extra },

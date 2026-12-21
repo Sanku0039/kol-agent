@@ -38,6 +38,34 @@ test('a safety hold needs explicit verification and a reason', async () => {
   })));
 });
 
+test('cost controls save integer cents and group size in the selected market', async () => {
+  const write = show({ ...base, policy: { notices: [], holds: [], results: [] } });
+  fireEvent.click(await screen.findByText('Cost controls'));
+  fireEvent.change(screen.getByLabelText(/Monthly cap/), { target: { value: '110.21' } });
+  fireEvent.change(screen.getByLabelText(/Cost limit/), { target: { value: '20' } });
+  fireEvent.click(screen.getByText('Save controls'));
+  await waitFor(() => expect(write).toHaveBeenCalledWith('PK', {
+    goal: 'growth', action: 'limits', monthly_cap: 11021, unit_limit: 2000, min_creators: 5,
+  }));
+});
+
+test('a personal cost hold has no approval shortcut', async () => {
+  show({ ...base, creators: [{ ...creator, block: 'creator_cost' }] });
+  fireEvent.click(await screen.findByText(/Held/));
+  expect(screen.getByText('Activation cost above limit')).toBeVisible();
+  expect(screen.queryByText('Return to pool')).toBeNull();
+});
+
+test('weekly recovery appears before a final settlement can be confirmed', async () => {
+  show({ ...base, placements: [{ ...creator, goal: 'growth', due_at: '2099-05-01', feedback: {
+    periods: [{ week: 2, date: '2025-02-16', cost: 50000, users: 20, cpa: 2500, recovered: true }],
+  } }] });
+  fireEvent.click(await screen.findByText('Budget & results'));
+  expect(screen.getByText(/eligible again/)).toBeVisible();
+  expect(screen.getByText(/CPA ¥25.00/)).toBeVisible();
+  expect(screen.queryByText('Settle')).toBeNull();
+});
+
 test('P3 cost above the available batch balance cannot be committed', async () => {
   show({ ...base, batch: { goal: 'growth', status: 'open', remaining: 3000 },
     creators: [{ ...creator, guidance: { n: 1, prior: 1, usual_users: 5 } }] });
