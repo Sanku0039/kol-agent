@@ -11,7 +11,8 @@
  * - success → 'sent' with the SMTP message id
  * - the Gmail is gone / switched off → 'failed' at once, with a hint to pick
  *   another Gmail (no silent fallback to another country's account)
- * - any other error → retried twice, 10 minutes apart, then 'failed'
+ * - confirmed non-acceptance → retried twice, 10 minutes apart, then 'failed'
+ * - ambiguous SMTP result → 'needs_check', never retried automatically
  * - a market paused after scheduling: its emails are left alone (pausing
  *   puts them back to draft, see the outreach settings route)
  */
@@ -23,6 +24,14 @@ const { blocked } = require('./eligibility');
 const MAX_ATTEMPTS = 3;
 const RETRY_MS = 10 * 60 * 1000;
 const OVERDUE_MIN = 30;
+
+// The socket may close after submission, even when the error says CONN.
+// Only an explicit rejection or a known pre-delivery error permits replay.
+function notAccepted(err) {
+  return (Number.isInteger(err.responseCode) && err.responseCode >= 400 && err.responseCode < 600) ||
+    ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EDNS', 'EAUTH', 'ETLS'].includes(err.code) ||
+    ['EHLO', 'HELO', 'STARTTLS', 'AUTH', 'MAIL FROM', 'RCPT TO'].includes(err.command);
+}
 
 /** @param now  a fixed time, for tests; left out, the clock is read as it goes. */
 async function processDue({ db, mailer, log = console }, { now: fixed } = {}) {
@@ -68,16 +77,21 @@ async function processDue({ db, mailer, log = console }, { now: fixed } = {}) {
       continue;
     }
     // Claim it: a second worker (or a stuck tick) can't send it twice.
-    const claim = await db.exec("UPDATE emails SET status = 'sending', last_attempt_at = ?, attempts = attempts + 1 WHERE id = ? AND status = 'scheduled'", [clock().toISOString(), e.id]);
+    const started = clock().toISOString();
+    const claim = await db.exec("UPDATE emails SET status = 'sending', last_attempt_at = ?, attempts = attempts + 1 WHERE id = ? AND status = 'scheduled' AND scheduled_at = ?", [started, e.id, e.scheduled_at]);
     if (!claim.changes) continue;
+    let receipt;
     try {
-      const r = await mailer.send({ senderKey: e.sender_key, to: e.to_email, subject: e.subject, text: e.body, fromName: settings.contacts_by_market[marketOf(e.country)]?.from_name || null });
-      await db.exec(
-        "UPDATE emails SET status = 'sent', sent_at = ?, smtp_message_id = ?, error = NULL, updated_at = ? WHERE id = ?",
-        [clock().toISOString(), r.messageId, nowIso(), e.id]
-      );
-      out.sent++;
+      receipt = await mailer.send({ senderKey: e.sender_key, to: e.to_email, subject: e.subject, text: e.body, fromName: settings.contacts_by_market[marketOf(e.country)]?.from_name || null });
     } catch (err) {
+      if (err.code !== 'SENDER_UNAVAILABLE' && !notAccepted(err)) {
+        await db.exec(
+          "UPDATE emails SET status = 'needs_check', error = ?, updated_at = ? WHERE id = ? AND status = 'sending' AND last_attempt_at = ?",
+          ['SMTP result unknown. Check the sending account before retrying.', nowIso(), e.id, started]
+        );
+        out.held++;
+        continue;
+      }
       const attempts = (e.attempts || 0) + 1;
       const final = err.code === 'SENDER_UNAVAILABLE' || attempts >= MAX_ATTEMPTS;
       if (err.code === 'SENDER_UNAVAILABLE') {
@@ -89,13 +103,24 @@ async function processDue({ db, mailer, log = console }, { now: fixed } = {}) {
         await db.exec('UPDATE mailboxes SET last_error = ? WHERE id = ?', [String(err.message).slice(0, 300), e.sender_key]);
       }
       await db.exec(
-        `UPDATE emails SET status = ?, scheduled_at = ?, error = ?, updated_at = ? WHERE id = ?`,
+        `UPDATE emails SET status = ?, scheduled_at = ?, error = ?, updated_at = ? WHERE id = ? AND status = 'sending' AND last_attempt_at = ?`,
         [final ? 'failed' : 'scheduled', final ? e.scheduled_at : new Date(clock().getTime() + RETRY_MS).toISOString(),
-          String(err.message || err).slice(0, 500), nowIso(), e.id]
+          String(err.message || err).slice(0, 500), nowIso(), e.id, started]
       );
       if (final) out.failed++; else out.retried++;
       log.warn?.(`[send-queue] ${e.to_email}: ${err.message}`);
+      continue;
     }
+    // SMTP succeeded. Retry only the local receipt write. If both attempts
+    // fail, leave the claim intact for recoverStuck, even across a restart.
+    const sentAt = clock().toISOString();
+    const saveReceipt = () => db.exec(
+      "UPDATE emails SET status = 'sent', sent_at = ?, smtp_message_id = ?, error = NULL, updated_at = ? WHERE id = ? AND status IN ('sending', 'needs_check') AND last_attempt_at = ?",
+      [sentAt, receipt.messageId, nowIso(), e.id, started]
+    );
+    try { await saveReceipt(); }
+    catch { await saveReceipt(); }
+    out.sent++;
   }
   return out;
 }

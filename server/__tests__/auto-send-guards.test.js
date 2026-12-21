@@ -80,6 +80,64 @@ const add = async (id, { status = 'draft', country = 'IN', ...x } = {}) => {
 };
 const statusOf = async (id) => (await db.queryOne('SELECT status FROM emails WHERE id = ?', [`e-${id}`])).status;
 
+const atMinute = n => new Date(Date.UTC(2026, 11, 11, 6, n));
+const queueOne = () => add('a', { status: 'scheduled', scheduled_at: atMinute(0).toISOString() });
+
+test('SMTP accepted but receipt write failed once: retry the local write only', async () => {
+  await queueOne();
+  let writes = 0;
+  const flaky = { ...db, exec(sql, params) {
+    if (sql.includes("SET status = 'sent'") && ++writes === 1) throw Error('database busy');
+    return db.exec(sql, params);
+  } };
+  await processDue({ ...t.deps, db: flaky }, { now: atMinute(0) });
+  await processDue(t.deps, { now: atMinute(11) });
+  assert.equal(mails.length, 1);
+  assert.equal(writes, 2);
+  assert.deepEqual(await db.queryOne("SELECT status, attempts, smtp_message_id FROM emails WHERE id='e-a'"),
+    { status: 'sent', attempts: 1, smtp_message_id: '<1@test>' });
+});
+
+test('persistent receipt write failure keeps the claim until recovery, without a second submission', async () => {
+  await queueOne();
+  db.raw.exec(`CREATE TEMP TRIGGER fail_receipt BEFORE UPDATE OF status ON emails
+    WHEN NEW.status='sent' BEGIN SELECT RAISE(ABORT, 'write failed'); END`);
+  try {
+    await assert.rejects(processDue(t.deps, { now: atMinute(0) }), /write failed/);
+  } finally {
+    db.raw.exec('DROP TRIGGER fail_receipt');
+  }
+  for (const minute of [11, 16, 60]) {
+    await recoverStuck(db, { now: atMinute(minute) });
+    await processDue(t.deps, { now: atMinute(minute) });
+    assert.equal(await statusOf('a'), minute < 15 ? 'sending' : 'needs_check');
+    assert.equal(mails.length, 1);
+  }
+});
+
+test('a disconnect without the SMTP result requires verification, even if labeled CONN', async () => {
+  await queueOne();
+  const mailer = { async send() { throw Object.assign(Error('connection closed'), { code: 'ESOCKET', command: 'CONN' }); } };
+  const result = await processDue({ ...t.deps, mailer }, { now: atMinute(0) });
+  assert.equal(result.held, 1);
+  assert.equal(await statusOf('a'), 'needs_check');
+  await processDue(t.deps, { now: atMinute(11) });
+  assert.equal(mails.length, 0);
+  assert.ok((await out.sentAddresses(db)).has('a@creators.test'));
+});
+
+test('an explicit temporary SMTP rejection still allows the scheduled retry', async () => {
+  await queueOne();
+  const mailer = { async send() { throw Object.assign(Error('try later'), { responseCode: 451, command: 'DATA' }); } };
+  const result = await processDue({ ...t.deps, mailer, log: { warn() {} } }, { now: atMinute(0) });
+  assert.equal(result.retried, 1);
+  await processDue(t.deps, { now: atMinute(9) });
+  assert.equal(mails.length, 0);
+  await processDue(t.deps, { now: atMinute(10) });
+  assert.equal(mails.length, 1);
+  assert.equal(await statusOf('a'), 'sent');
+});
+
 test('a send cut off by a crash waits for a person and is never sent again by itself', async () => {
   const now = new Date('2026-12-11T06:00:00Z');
   await add('a', { status: 'sending', last_attempt_at: '2026-12-11T05:00:00.000Z', attempts: 1 });
