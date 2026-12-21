@@ -28,6 +28,7 @@
 
 const { newId } = require('./util');
 const { getSetting, setSetting } = require('./settings');
+const sentCheck = require('./sent-check');
 
 const STALE_HOURS = 24;
 const MARKETS = ['PK', 'IN', 'BD'];
@@ -139,6 +140,7 @@ async function openGmailInbox({ user, pass, host = 'imap.gmail.com', port = 993,
   client.on('error', () => {});
   await client.connect();
   return {
+    findSent: rows => sentCheck.findSent(client, user, rows),
     /** Messages since `since` whose sender passes `want(from, subject)`, parsed. */
     async fetchSince(since, want) {
       const path = allMailPath(await client.list());
@@ -254,7 +256,7 @@ async function syncHealth({ db, config, secrets }, now = new Date()) {
  * @returns {{ checked:number, replies:number, bounces:number, errors:Array, analyzed:string[] }}
  */
 async function syncReplies({ db, config, secrets, llm, openInbox = openGmailInbox, now = new Date(), log = console }) {
-  const result = { checked: 0, replies: 0, bounces: 0, errors: [], analyzed: [] };
+  const result = { checked: 0, replies: 0, bounces: 0, confirmed_sent: 0, errors: [], analyzed: [] };
   const accounts = await senderAccounts({ db, config, secrets });
 
   for (const acct of accounts) {
@@ -275,6 +277,14 @@ async function syncReplies({ db, config, secrets, llm, openInbox = openGmailInbo
     let inbox;
     try {
       inbox = await openInbox({ user: acct.user, pass: acct.pass });
+      if (!config.demo && !config.emailDryRun && contacts.some(c => c.status === 'needs_check')) {
+        try {
+          result.confirmed_sent += await sentCheck.reconcile(db, acct, inbox);
+        } catch {
+          // A hidden or unavailable Sent folder must not prevent reply sync.
+          result.errors.push({ account: acct.user, error: 'Sent folder check failed. Unconfirmed messages remain on hold.' });
+        }
+      }
       const messages = await inbox.fetchSince(since, (from, subject) => emails.has(lower(from)) || isBounce(from, subject));
       result.checked += messages.length;
 

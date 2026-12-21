@@ -82,7 +82,8 @@ async function processDue({ db, mailer, log = console }, { now: fixed } = {}) {
     if (!claim.changes) continue;
     let receipt;
     try {
-      receipt = await mailer.send({ senderKey: e.sender_key, to: e.to_email, subject: e.subject, text: e.body, fromName: settings.contacts_by_market[marketOf(e.country)]?.from_name || null });
+      receipt = await mailer.send({ senderKey: e.sender_key, to: e.to_email, subject: e.subject, text: e.body,
+        fromName: settings.contacts_by_market[marketOf(e.country)]?.from_name || null, attempt: { id: e.id, started } });
     } catch (err) {
       if (err.code !== 'SENDER_UNAVAILABLE' && !notAccepted(err)) {
         await db.exec(
@@ -128,7 +129,7 @@ async function processDue({ db, mailer, log = console }, { now: fixed } = {}) {
 /**
  * Emails left in 'sending' by a crash may or may not have gone out. A cold
  * email sent twice does more harm than one never sent, so they are not sent
- * again: they wait as 'needs_check' for a person to look in Gmail's Sent.
+ * again: 'needs_check' waits for Sent-folder reconciliation or a manual check.
  */
 async function recoverStuck(db, { now = new Date() } = {}) {
   const before = new Date(now.getTime() - 15 * 60 * 1000).toISOString();

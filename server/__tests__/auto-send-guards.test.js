@@ -107,6 +107,7 @@ test('persistent receipt write failure keeps the claim until recovery, without a
   } finally {
     db.raw.exec('DROP TRIGGER fail_receipt');
   }
+  assert.equal(mails[0].messageId, require('../sent-check').attemptId(CFG.smtp.user, 'e-a', atMinute(0).toISOString()));
   for (const minute of [11, 16, 60]) {
     await recoverStuck(db, { now: atMinute(minute) });
     await processDue(t.deps, { now: atMinute(minute) });

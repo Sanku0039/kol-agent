@@ -33,7 +33,7 @@ function createMailer({ config, db, secrets, createTransport = nodemailer.create
   const transportFor = (s) => createTransport({ host: s.host, port: s.port, secure: Number(s.port) === 465, auth: { user: s.user, pass: s.pass } });
 
   /** @returns {{ messageId: string, from: string }} */
-  async function send({ senderKey, to, subject, text, fromName = null }) {
+  async function send({ senderKey, to, subject, text, fromName = null, attempt = null }) {
     const s = await resolve(senderKey);
     // The name shown in From may differ per market; the address never does.
     const name = fromName || s.fromName;
@@ -42,6 +42,7 @@ function createMailer({ config, db, secrets, createTransport = nodemailer.create
       return { messageId: `dry-run-${Date.now()}@kol-agent`, from: s.from };
     }
     const info = await transportFor(s).sendMail({
+      ...(attempt ? { messageId: require('./sent-check').attemptId(s.from, attempt.id, attempt.started) } : {}),
       from: name ? { name, address: s.from } : s.from,
       to,
       subject,

@@ -275,7 +275,8 @@ module.exports = function outreachRoutes(deps) {
   // Read the inboxes now instead of waiting for the next tick.
   r.post('/replies/sync', handle(async () => {
     const res = await (deps.syncReplies || ((d) => syncReplies(d)))(deps);
-    return { checked: res.checked, replies: res.replies, bounces: res.bounces, errors: res.errors.map(x => x.error) };
+    return { checked: res.checked, replies: res.replies, bounces: res.bounces,
+      confirmed_sent: res.confirmed_sent || 0, errors: res.errors.map(x => x.error) };
   }));
 
   // After fixing a Gmail, put the failed (not bounced) emails back on the schedule.

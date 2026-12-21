@@ -538,7 +538,7 @@ export default function OutreachPage() {
     try {
       const r = await api.syncOutreachReplies();
       if (r.errors?.length) toast.error(r.errors[0]);
-      else toast.success(t('outreach.replies_synced', { replies: r.replies, bounces: r.bounces }));
+      else toast.success(t('outreach.replies_synced', { replies: r.replies, bounces: r.bounces, sent: r.confirmed_sent ?? 0 }));
       await load();
     } catch (e) {
       toast.error(e.message);
@@ -605,7 +605,8 @@ export default function OutreachPage() {
       </div>
 
       <AutoPausedNotice settings={settings} t={t} />
-      <NeedsCheck items={data.items.filter(i => i.contact?.status === 'needs_check')} t={t} onChanged={load} />
+      <NeedsCheck items={data.items.filter(i => i.contact?.status === 'needs_check')} t={t} onChanged={load}
+        sync={checkReplies} syncing={busy} />
       <ReplySyncNotice sync={data.reply_sync} t={t} />
 
       {!job ? (
@@ -810,8 +811,7 @@ function AutoPausedNotice({ settings, t }) {
   );
 }
 
-// Emails whose sending was cut off: only a look in Gmail's Sent tells.
-function NeedsCheck({ items, t, onChanged }) {
+function NeedsCheck({ items, t, onChanged, sync, syncing }) {
   const toast = useToast();
   const [busy, setBusy] = useState(false);
   if (!items.length) return null;
@@ -828,12 +828,15 @@ function NeedsCheck({ items, t, onChanged }) {
   return (
     <section role="alert" className="card" style={{ borderColor: 'var(--danger)', marginBottom: 12, fontSize: 13 }}>
       <strong style={{ color: 'var(--danger)' }}>{t('outreach.needs_check_title', { count: items.length })}</strong>
+      <button type="button" className="btn btn-secondary btn-sm" style={{ marginLeft: 12 }} disabled={busy || syncing} onClick={sync}>
+        {t('outreach.sync_sent')}
+      </button>
       <p style={{ margin: '4px 0 8px', color: 'var(--text-secondary)' }}>{t('outreach.needs_check_hint')}</p>
       {items.map(i => (
         <div key={i.channel_id} style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '4px 0' }}>
           <span>{i.channel_name} → {i.contact.to_email} · {i.contact.subject}</span>
-          <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => resolve(i, true)}>{t('outreach.needs_check_sent')}</button>
-          <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => resolve(i, false)}>{t('outreach.needs_check_not_sent')}</button>
+          <button type="button" className="btn btn-secondary btn-sm" disabled={busy || syncing} onClick={() => resolve(i, true)}>{t('outreach.needs_check_sent')}</button>
+          <button type="button" className="btn btn-secondary btn-sm" disabled={busy || syncing} onClick={() => resolve(i, false)}>{t('outreach.needs_check_not_sent')}</button>
         </div>
       ))}
     </section>
