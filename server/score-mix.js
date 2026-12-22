@@ -92,7 +92,10 @@ function learn(placements, active, since, excluded, weeks) {
   info.after = evaluate(test, best);
   info.candidate = best.rule;
   if (best !== active && info.after.per100 > info.before.per100 * 1.05) {
-    if (info.after.roi != null && (info.after.roi < 0 || info.after.roi < info.before.roi)) info.roi_blocked = true;
+    // Growth maximizes activations at a fixed spend. The cost policy still
+    // enforces the CPA limit and remaining budget before deployment.
+    if (train[0].goal === 'reach' && info.after.roi != null &&
+        (info.after.roi < 0 || info.after.roi < info.before.roi)) info.roi_blocked = true;
     else info.proposal = best;
   }
   return info;

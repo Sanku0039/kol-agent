@@ -294,6 +294,10 @@ export default function DecisionsPage() {
         <p>{t('每档至少 20 位不同博主的完整结算样本。只用早期结果调参，后期样本中排名前半的每百元产出提升超过 5% 才建议调整。历史回测仍有选择偏差。', 'At least 20 distinct settled creators per tier. Tune on earlier outcomes. Propose only above 5% improvement in top-half results per ¥100 on later data. Selection bias remains.')}</p>
         <p className="section-hint">{t('配置成本规则后，达标的权重在结算时自动更新。20% 的候选继续用旧权重作对照。', 'With cost controls, qualifying weights update at settlement. A 20% control group keeps the old weights.')}</p>
         <p className="section-hint">{t('匹配度按同市场、目标和档位的结算表现学习。规则原分先按历史分布换算。样本不足时沿用现有权重，P3 复核和预算限制保持不变。', 'Fit learns from paired scores in the same market, goal and tier. Rule scores are scaled using historical data. Limited evidence keeps the existing mix. P3 checks and budgets still apply.')}</p>
+        {data.goal === 'growth' && <p className="section-hint">{t(
+          '拉新优先选择同等预算下完成首次任务人数更多的组合。月预算和获客成本上限仍然生效，ROI 仅供参考。',
+          'Growth prioritizes more first-task completions at equal spend. Monthly budget and CPA limits apply. ROI is informational.'
+        )}</p>}
         {data.weights.map(w => <div className="dc-creator" key={w.tier}><div className="dc-line">
           <b>{w.tier}</b><span>{w.weights.join('% / ')}%</span>
           <span>{t('可用样本', 'Eligible')} {w.n} · {t('版本', 'Version')} {w.version}</span>

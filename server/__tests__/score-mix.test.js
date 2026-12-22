@@ -58,15 +58,17 @@ test('historical rules can gain weight, and the next cohort can favor the model 
   assert.equal(reversed.after.roi, null);
 });
 
-test('validation data cannot choose the candidate, ROI deterioration blocks release, and reach uses verified views', () => {
+test('validation cannot pick weights and only reach retains its ROI check', () => {
   const rows = sample();
   const baseline = train(rows);
   const reversed = train(rows.map((p, i) => i < 12 ? p : { ...p, users: 13 - p.users }));
   assert.equal(reversed.candidate, baseline.candidate);
   assert.equal(reversed.proposal, undefined);
-  const loss = train(rows.map(p => ({ ...p, contribution: 50000 - p.contribution })));
-  assert.equal(loss.roi_blocked, true);
-  assert.equal(loss.proposal, undefined);
+  const lowerROI = rows.map(p => ({ ...p, contribution: 50000 - p.contribution }));
+  assert.deepEqual(train(lowerROI).proposal, baseline.proposal);
+  const exposure = train(lowerROI.map(p => ({ ...p, goal: 'reach', views: p.users * 1000 })));
+  assert.equal(exposure.roi_blocked, true);
+  assert.equal(exposure.proposal, undefined);
   const reach = train(rows.map(p => ({ ...p, goal: 'reach', views: 13000 - p.users * 1000 })));
   assert.equal(reach.proposal, undefined);
   assert.equal(reach.before.per100, 8000);
@@ -87,8 +89,31 @@ test('the validation gain must exceed 5% and zero activations still count toward
   assert.equal(partial.after.roi, null);
   assert.ok(partial.proposal.rule > 0);
   const negative = train(rows.map((p, i) => ({ ...p, contribution: i % 2 ? 9000 : 0 })));
-  assert.equal(negative.roi_blocked, true, 'a smaller loss is still a loss');
-  assert.equal(negative.proposal, undefined);
+  assert.ok(negative.after.roi < 0);
+  assert.deepEqual(negative.proposal, partial.proposal, 'ROI is advisory for growth');
+});
+
+test('growth selects 3,000 activations over 2,000 at equal spend despite a drop in ROI', async t => {
+  const db = openDb();
+  t.after(() => db.close());
+  const prior = train(sample()).proposal;
+  db.raw.prepare(`INSERT INTO ranking_versions(market,goal,tier,weights,evidence,at)
+    VALUES('PK','growth','P3','[50,30,20]',?,'2018-12-01')`).run(JSON.stringify({ next_mix: prior }));
+  // Each ranking selects four of eight validation creators at ¥9,000 per creator.
+  insert(db, sample().map((p, i) => ({ ...p, quote: 900000, cost: 900000,
+    users: i % 2 ? 500 : 750, contribution: i % 2 ? 2520000 : 1980000 })));
+  const current = () => rank.current(db, 'PK', 'growth', 'P3');
+  const limits = { monthly_cap: 3600000, min_creators: 5 };
+  policy.configure(db, 'PK', 'growth', { ...limits, unit_limit: 1100 });
+  await policy.cycle(db, 'PK');
+  assert.equal(current().version, 1, 'the better candidate still exceeds an ¥11 CPA cap');
+  policy.configure(db, 'PK', 'growth', { ...limits, unit_limit: 2000 });
+  await policy.cycle(db, 'PK');
+  const w = current();
+  assert.equal(w.version, 2);
+  assert.ok(w.mix.rule < prior.rule);
+  assert.deepEqual(w.lastMix.before, { per100: 2000 / 360, roi: 1.8 });
+  assert.deepEqual(w.lastMix.after, { per100: 3000 / 360, roi: 1.2 });
 });
 
 test('automatic deployment stays within the market, tier, goal, budget and control assignment, then rolls back', async t => {
