@@ -509,6 +509,7 @@ async function startRun(deps, trigger = 'manual', market = null, { tryAdjacent =
           );
         },
       });
+      require('./creator-reserve').requestChecks(db, m);
     } catch (e) {
       await db.exec("UPDATE agent_runs SET status = 'error', error = ?, finished_at = ? WHERE id = ?", [String(e.message).slice(0, 500), nowIso(), id]);
     }

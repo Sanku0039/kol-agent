@@ -87,7 +87,7 @@ async function loadData(db) {
       tier: c.priority,
       tier_source: c.priority_source,
       incomplete: gates.get(c.id).incomplete,
-      withheld: gates.get(c.id).risk || gates.get(c.id).decision === 'reject',
+      withheld: gates.get(c.id).risk || !!gates.get(c.id).reserve || gates.get(c.id).decision === 'reject',
       prompt_version: c.llm_status === 'done' ? c.llm_prompt_version || null : null,
       has_email: !!outreachEmailOf(c).email,
       arm: l.arm || null,

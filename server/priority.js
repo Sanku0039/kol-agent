@@ -46,6 +46,7 @@ async function rankLive(db, rows) {
   const ranking = require('./ranking');
   const { fit } = require('./score-mix');
   const goals = new Map(), versions = new Map(), promoted = new Map();
+  const limited = new Set(db.raw.prepare('SELECT channel_id FROM creator_reserves').all().map(r => r.channel_id));
   const ranked = rows.map(annotate);
   for (const c of ranked) {
     if (c.priority_source !== 'ai' || !c.country) continue;
@@ -53,6 +54,11 @@ async function rankLive(db, rows) {
       const goal = await ranking.goalOf(db, c.country);
       goals.set(c.country, goal);
       promoted.set(c.country, require('./creator-advancement').existing(db, c.country, goal));
+    }
+    if (limited.has(c.id)) {
+      c.priority = 'P3';
+      c.reserve_only = true;
+      continue;
     }
     if (promoted.get(c.country).has(c.id)) {
       c.priority = 'P1';

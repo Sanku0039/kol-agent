@@ -22,8 +22,9 @@ function due(db, now, limit) {
   return db.raw.prepare(`SELECT c.id, c.url, COALESCE(NULLIF(c.youtube_id,''),o.youtube_id) AS yt
       FROM channels c LEFT JOIN channel_observations o ON o.channel_id=c.id AND o.observed_at=(
         SELECT MAX(observed_at) FROM channel_observations WHERE channel_id=c.id)
-      WHERE o.observed_at IS NULL OR substr(o.observed_at,1,10) <= CASE WHEN o.status='failed' THEN ? ELSE ? END
-      ORDER BY o.observed_at, c.id LIMIT ?`).all(yesterday, week, limit);
+      LEFT JOIN creator_reserves r ON r.channel_id=c.id AND r.phase='checking' AND r.checked_at IS NULL
+      WHERE r.channel_id IS NOT NULL OR o.observed_at IS NULL OR substr(o.observed_at,1,10) <= CASE WHEN o.status='failed' THEN ? ELSE ? END
+      ORDER BY r.channel_id IS NULL, o.observed_at, c.id LIMIT ?`).all(yesterday, week, limit);
 }
 
 // Read at most one bounded batch per tick. Retries are accounted for by the
@@ -47,7 +48,11 @@ async function tick({ db, youtube, quota, config }, clock = () => new Date()) {
     const save = db.raw.prepare(`INSERT INTO channel_observations(channel_id,observed_at,youtube_id,status,subscribers,median_views,videos)
       VALUES(?,?,?,?,?,?,?)`);
     const record = (c, state, subs = null, videos = []) => {
-      save.run(c.id, iso(clock()), c.yt || null, state, subs, median(videos.map(v => v.views)), JSON.stringify(videos));
+      const at = iso(clock());
+      db.raw.transaction(() => {
+        save.run(c.id, at, c.yt || null, state, subs, median(videos.map(v => v.views)), JSON.stringify(videos));
+        require('./creator-reserve').observe(db.raw, c.id, state, videos, at);
+      })();
     };
     for (const c of rows) {
       try {
@@ -114,9 +119,12 @@ function comparePotential(a, b) {
 function reader(db, at) {
   const read = db.raw.prepare(`SELECT * FROM channel_observations WHERE channel_id=? AND observed_at<=?
     ORDER BY observed_at DESC LIMIT 2`);
+  const held = db.raw.prepare('SELECT 1 FROM creator_reserves WHERE channel_id=? AND held_at<=?');
   return id => {
     const [last, previous] = read.all(id, at);
-    return trend(last, previous, at);
+    const row = trend(last, previous, at);
+    if (row?.potential && held.get(id, at)) row.potential = false;
+    return row;
   };
 }
 

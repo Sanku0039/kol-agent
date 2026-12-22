@@ -145,6 +145,21 @@ test('earned P1 shows all three comparisons and aggregated learning, without ano
   expect(screen.getByText(/phone reviews/)).toHaveTextContent('Promoted 5/5 · Peers 1/7');
 });
 
+test('the reserve tab enforces the individual P3 spending limit', async () => {
+  show({ ...base, batch: { goal: 'growth', status: 'open', remaining: 10000 },
+    creators: [{ ...creator, reserve: { held_at: '2025-02-02', phase: 'trial', checked_at: '2025-04-12', remaining: 1000 },
+      guidance: { n: 3 } }] });
+  fireEvent.click(await screen.findByRole('button', { name: /Reserve & pilots/ }));
+  expect(screen.getByText('P3 pilot only')).toBeVisible();
+  fireEvent.click(screen.getByText('Negotiation and commitment'));
+  const input = screen.getByLabelText(/Agreed cost/);
+  fireEvent.change(input, { target: { value: '10.01' } });
+  expect(screen.getByText('Record commitment')).toBeDisabled();
+  expect(screen.getByText(/Over this creator/)).toBeVisible();
+  fireEvent.change(input, { target: { value: '10' } });
+  expect(screen.getByText('Record commitment')).toBeEnabled();
+});
+
 test('P3 cost above the available batch balance cannot be committed', async () => {
   show({ ...base, batch: { goal: 'growth', status: 'open', remaining: 3000 },
     creators: [{ ...creator, guidance: { n: 1, prior: 1, usual_users: 5 } }] });

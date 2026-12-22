@@ -434,6 +434,16 @@ function v12(raw) {
   )`);
 }
 
+function v13(raw) {
+  raw.exec(`CREATE TABLE creator_reserves (
+    channel_id TEXT PRIMARY KEY REFERENCES channels(id) ON DELETE CASCADE,
+    market TEXT, phase TEXT NOT NULL CHECK(phase IN ('held','checking','trial')),
+    held_at TEXT NOT NULL, evidence TEXT NOT NULL,
+    requested_at TEXT, trigger_runs TEXT, checked_at TEXT, result TEXT
+  )`);
+  require('./creator-reserve').backfill(raw);
+}
+
 const MIGRATIONS = [
   { version: 2, name: 'roi-feedback lineage and ledgers', up: v2 },
   { version: 3, name: 'channel queue and quota key', up: v3 },
@@ -446,6 +456,7 @@ const MIGRATIONS = [
   { version: 10, name: 'settlement contribution', up: v10 },
   { version: 11, name: 'creator advancements', up: v11 },
   { version: 12, name: 'weekly channel observations', up: v12 },
+  { version: 13, name: 'creator reserve', up: v13 },
 ];
 const LATEST = MIGRATIONS[MIGRATIONS.length - 1].version;
 

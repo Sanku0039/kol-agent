@@ -58,7 +58,7 @@ async function context(db, market) {
     const v = gate.videos;
     const videos = v?.alerts?.includes('spike') && !v.checks && Array.isArray(v.sample)
       ? { ...v, checks: sampleQuality(v.sample).checks } : v;
-    const earned = gate.tier && promoted.get(c.id);
+    const earned = gate.reserve ? null : gate.tier && promoted.get(c.id);
     const tier = earned ? 'P1' : gate.tier;
     const block = earned && gate.block === 'p3' ? 'advanced_review' : gate.block;
     const w = rank.assignment(weights.find(x => x.tier === tier), c.id);
@@ -69,7 +69,7 @@ async function context(db, market) {
       reachable: !!outreachEmailOf(c).email, contact: c.email_status, tier, block,
       trial: gate.trial, risk: gate.risk, decision: gate.decision, fingerprint: gate.fingerprint,
       risks: c.llm_risks, videos, features, fit, llm_score: c.llm_score, rule_score: c.relevance_score,
-      advancement: earned, subscribers: c.subscribers,
+      advancement: earned, reserve: gate.reserve, subscribers: c.subscribers,
       rule_weight: earned || c.relevance_score == null ? 0 : w?.mix.rule ?? 0,
       score: w && !gate.incomplete ? rank.score(features, w.weights) : null,
       version: w?.version, weights: w?.weights, rank_arm: w?.arm, rank_experiment: w?.experiment,
@@ -87,7 +87,7 @@ async function dashboard(db, market, config) {
   const imported = await benchmarks(db, market, ctx.weeks);
   const history = imported.concat(ctx.placements.filter(p => p.settled_at && p.users != null));
   const active = new Set(ctx.placements.filter(p => !p.settled_at).map(p => p.channel_id));
-  const visible = ctx.creators.filter(c => c.tier && c.block !== 'incomplete' && c.block !== 'p3' && !active.has(c.id));
+  const visible = ctx.creators.filter(c => (c.tier || c.reserve) && c.block !== 'incomplete' && c.block !== 'p3' && !active.has(c.id));
   const creators = visible.map(c => c.block === 'sample'
     ? { id: c.id, name: c.name, youtube_id: c.youtube_id, titles: c.titles, videos: c.videos, block: c.block, fingerprint: c.fingerprint }
     : { ...c, guidance: rank.guidance(history, c.id, c.tier) });
@@ -151,6 +151,8 @@ function commit(db, ctx, c, body) {
   policy.reserve(db, market, goal, quote);
   const trial = c.tier === 'P3';
   if (trial) budgets.checkCapacity(batch, goal, body);
+  if (c.reserve) check(trial && c.reserve.phase === 'trial' && quote <= c.reserve.remaining,
+    'RESERVE_CAP', 'Returning creators are limited to 10% of the P3 batch per creator');
   const signed = nowIso();
   const due = new Date(Date.parse(signed) + weeks * 7 * 86400000).toISOString();
   const keyword = db.raw.prepare('SELECT found_keyword FROM channels WHERE id=?').get(c.id).found_keyword;
@@ -158,6 +160,7 @@ function commit(db, ctx, c, body) {
   check(['agent', 'manual', 'unknown'].includes(source), 'SOURCE', 'Choose a contact source');
   const snapshot = JSON.stringify({ keyword, contact_source: source, features: c.features, score: c.score, fit: c.fit, videos: c.videos,
     growth: growth.asOf(db, c.id, signed), titles: c.titles,
+    reserve: c.reserve ? { checked_at: c.reserve.checked_at, cap: Math.floor(batch.cap / 10) } : undefined,
     weeks, subscribers: c.subscribers, rule_score: c.rule_score, llm_score: c.llm_score, rule_weight: c.rule_weight,
     ...policy.lineage(db, c.id, c.tier),
     ...(c.advancement ? { origin: 'P3', advancement: c.advancement.at }
@@ -267,9 +270,11 @@ module.exports = function decisionRoutes(deps) {
     const ev = (await fetchChannelEvidence(youtube, [c.youtube_id]))[c.youtube_id];
     if (!ev?.metrics || ev.failed) return { ok: false };
     check(eligibility(db, [c.id]).get(c.id)?.fingerprint === gate.fingerprint, 'STALE', 'Evidence changed');
+    const quality = videoQuality(ev.metrics);
+    require('../creator-reserve').hold(db.raw, c.id, quality);
     await db.exec(`INSERT INTO creator_evidence(channel_id,state,videos,checked_at) VALUES(?,'ready',?,?)
       ON CONFLICT(channel_id) DO UPDATE SET videos=excluded.videos, checked_at=excluded.checked_at`,
-    [c.id, JSON.stringify(videoQuality(ev.metrics)), nowIso()]);
+    [c.id, JSON.stringify(quality), nowIso()]);
     return { ok: true };
   }));
   r.post('/:market/video', handle(async req => {

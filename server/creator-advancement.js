@@ -59,13 +59,14 @@ function advance(db, rule, rows) {
   const { market, goal } = rule;
   if (!rows.some(p => p.tier === 'P3' && p.goal === goal && p.settled_at)) return;
   const prior = existing(db, market, goal);
+  const limited = new Set(db.raw.prepare('SELECT channel_id FROM creator_reserves').all().map(r => r.channel_id));
   const limits = new Map(db.raw.prepare('SELECT id,limit_cost FROM trial_batches WHERE market=? AND goal=?')
     .all(market, goal).map(b => [b.id, b.limit_cost]));
   const add = db.raw.prepare(`INSERT OR IGNORE INTO creator_advancements(market,goal,channel_id,at,evidence)
     VALUES(?,?,?,?,?)`);
   let count = 0;
   for (const [id, evidence] of candidates(rows, rule, limits)) {
-    if (prior.has(id) || rows.some(p => p.channel_id === id && !p.settled_at)) continue;
+    if (limited.has(id) || prior.has(id) || rows.some(p => p.channel_id === id && !p.settled_at)) continue;
     count += add.run(market, goal, id, nowIso(), JSON.stringify(evidence)).changes;
   }
   if (count) notify(db, market, 'medium', goal + ' · ' + count + ' 位博主连续三次结算达标，P3 晋升 P1');
@@ -79,7 +80,7 @@ function patterns(db, market, goal, weeks) {
     .get(market, goal)?.min_creators || 5);
   const result = { promoted: promoted.size, weeks, minimum, traits: [] };
   if (promoted.size < minimum) return result;
-  const rows = db.raw.prepare("SELECT * FROM placements WHERE market=? AND goal=? AND tier='P3' AND settled_at IS NOT NULL")
+  const rows = db.raw.prepare("SELECT * FROM placements WHERE market=? AND goal=? AND tier='P3' AND settled_at IS NOT NULL AND channel_id NOT IN (SELECT channel_id FROM creator_reserves)")
     .all(market, goal);
   const groups = new Map();
   for (const p of settled(rows, { market, goal })) {

@@ -78,7 +78,11 @@ function rankings(db, market, goal, placements) {
   return TIERS.map(tier => {
     const active = current(db, market, goal, tier);
     const { weights, mix } = active;
-    const group = placements.filter(p => p.tier === tier && p.goal === goal && p.market === market && !parseJson(p.snapshot)?.advancement);
+    const group = placements.filter(p => {
+      if (p.tier !== tier || p.goal !== goal || p.market !== market) return false;
+      const snapshot = parseJson(p.snapshot);
+      return !snapshot?.advancement && !snapshot?.reserve;
+    });
     const rows = group.map(p => {
       const s = parseJson(p.snapshot) || {};
       const fit = source.fit(s.llm_score, s.rule_score, mix);

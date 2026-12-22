@@ -10,7 +10,7 @@ const primary = 'btn btn-primary btn-sm';
 const secondary = 'btn btn-secondary btn-sm';
 const danger = 'btn btn-danger btn-sm';
 
-const holds = ['promotion_warning', 'paused', 'rejected', 'cost_hold', 'monthly_cap', 'creator_cost'];
+const holds = ['reserve','reserve_budget','promotion_warning', 'paused', 'rejected', 'cost_hold', 'monthly_cap', 'creator_cost'];
 
 function Controls({ data, act, t }) {
   const { rule, results, holds: incidents, notices, lark } = data.policy;
@@ -136,10 +136,12 @@ function Creator({ c, data, t, act }) {
   const p3 = c.tier === 'P3';
   const b = data.batch;
   const withinCap = !data.policy?.rule || data.policy.rule.remaining >= cents(quote);
-  const canCommit = withinCap && (!p3 || (b?.goal === data.goal && b?.status === 'open' && b.remaining >= cents(quote)));
+  const withinReserve = !c.reserve || cents(quote) <= c.reserve.remaining;
+  const canCommit = withinCap && withinReserve && (!p3 || (b?.goal === data.goal && b?.status === 'open' && b.remaining >= cents(quote)));
   const review = decision => act({ action: 'review', id: c.id, fingerprint: c.fingerprint, note, decision, false_positive: clear });
   const reasons = {
     sample: t('抽样复核', 'Blind sample'), brand_safety: t('品牌安全', 'Brand safety'), anomaly: t('互动异常', 'Unusual engagement'),
+    reserve: t('暂拒合作', 'On reserve'), reserve_budget: t('等待可用的 P3 试投预算', 'Awaiting P3 pilot budget'),
     advanced_review: t('晋升后资料有变，需重新复核', 'Evidence changed since approval'),
     promotion_warning: t('推广视频互动异常', 'Unusual promotion metrics'),
     cost_hold: t('成本风控暂停', 'Cost hold'), monthly_cap: t('本月预算已用完', 'Monthly cap reached'),
@@ -155,6 +157,18 @@ function Creator({ c, data, t, act }) {
         <span>{c.contact || (c.reachable ? t('有邮箱', 'Email available') : t('缺邮箱', 'No email'))}</span>
       </>}
     </div>
+    {c.reserve && <div className="dc-check">
+      <strong>{c.reserve.phase === 'held' ? t('异常流量暂拒 · 等待同市场连续两次搜索低产出', 'Held for unusual traffic · Waiting for two low-yield searches')
+        : c.reserve.phase === 'checking' ? t('正在等待五条合格的新视频数据', 'Waiting for five qualifying videos')
+        : t('仅限 P3 小额试投', 'P3 pilot only')}</strong>
+      <div className="dc-stats">{t('暂拒日期', 'Held since')} {c.reserve.held_at.slice(0, 10)}
+        {c.reserve.checked_at && <> · {t('最近复查', 'Last check')} {c.reserve.checked_at.slice(0, 10)}</>}
+        {c.reserve.phase === 'trial' && <> · {t('单人上限为本批总预算的 10%，当前可用', '10% cap per creator. Available now')} {money(c.reserve.remaining)}</>}
+      </div>
+      <details><summary>{t('原始异常记录', 'Original anomaly')}</summary>
+        <SpikeChecks checks={c.reserve.evidence} t={t} />
+      </details>
+    </div>}
     {c.advancement && <details>
       <summary>{t('P3 晋升 P1 · 三次结算均达标', 'P3 to P1 · Three qualifying settlements')}</summary>
       <p>{t('原评分和历史签约档位保留。每百元产出与当期其他 P3 比较。', 'Original scores and signed tiers are preserved. Results per ¥100 compared with other P3 creators at settlement.')}</p>
@@ -179,7 +193,7 @@ function Creator({ c, data, t, act }) {
       <button className={secondary} onClick={() => act({ action: 'refresh', id: c.id, fingerprint: c.fingerprint })}>
         {t('获取近期视频（消耗 YouTube 配额，可能需要重新复核）', 'Fetch recent videos (uses quota, may reset approval)')}
       </button>}
-    <SpikeChecks checks={v?.checks} t={t} />
+    {!c.reserve && <SpikeChecks checks={v?.checks} t={t} />}
     {!v?.checks?.length && v?.alerts?.length > 0 && <p className="dc-risk">{t('播放与互动不一致，请核实流量来源。该信号无法证明刷量。', 'Views and engagement diverge. Check traffic sources before judging authenticity.')}</p>}
     {v?.sample?.length > 0 && <details><summary>{t('逐条视频数据', 'Video statistics')}</summary>
       {v.sample.map(item => <div className="dc-line" key={item.id}>
@@ -221,7 +235,8 @@ function Creator({ c, data, t, act }) {
           {quote && data.goal === 'reach' && v?.views > 0 && <span>{t('按普通播放估算千次成本', 'Cost per 1k ordinary views')} {money(cents(quote) * 1000 / v.views)}</span>}
         </div>
         {g.range && cents(quote) > g.range[1] && <p className="dc-risk">{t('高于历史四分位区间，建议核对交付范围，协商置顶或二次展示。', 'Above the historical range. Check scope and discuss a pinned link or second placement.')}</p>}
-        {!canCommit && <p className="dc-risk">{!withinCap ? t('超出该市场当前目标的月预算。', 'Over the monthly market budget.') : t('缺少当前目标的 P3 批次或可用预算不足。', 'Open a matching P3 batch or check the remaining limit.')}</p>}
+        {!withinReserve && <p className="dc-risk">{t('超过该博主本批次的试投限额。', 'Over this creator’s pilot limit for the batch.')}</p>}
+        {withinReserve && !canCommit && <p className="dc-risk">{!withinCap ? t('超出该市场当前目标的月预算。', 'Over the monthly market budget.') : t('缺少当前目标的 P3 批次或可用预算不足。', 'Open a matching P3 batch or check the remaining limit.')}</p>}
         <div className="dc-line">
           <label><input type="checkbox" required /> {t('我已确认价格和交付，登记费用承诺', 'I confirm the terms and commitment')}</label>
           <button className={primary} disabled={!canCommit}>{t('登记合作', 'Record commitment')}</button>
@@ -270,11 +285,12 @@ export default function DecisionsPage() {
     rank: list.filter(c => !c.block),
     review: list.filter(c => c.block && !holds.includes(c.block)),
     held: list.filter(c => holds.includes(c.block)),
+    reserve: list.filter(c => c.reserve),
   };
   const shown = groups[tab]?.filter(c => c.name.toLowerCase().includes(query.trim().toLowerCase()));
   const tabs = {
     rank: t('候选排序', 'Ranking'), review: t('待复核', 'Review'), held: t('已拦截', 'Held'),
-    potential: t('潜力博主', 'Growth watch'), controls: t('成本风控', 'Cost controls'),
+    reserve: t('暂拒与试投', 'Reserve & pilots'), potential: t('潜力博主', 'Growth watch'), controls: t('成本风控', 'Cost controls'),
     deals: t('预算与结算', 'Budget & results'), weights: t('权重学习', 'Learning'),
   };
   return <div className="page-container decisions">
@@ -305,7 +321,8 @@ export default function DecisionsPage() {
         {label}{groups[id] ? ' · ' + groups[id].length : ''}</button>)}</div>
       {shown && <section className="card">
         <div className="dc-line dc-controls">
-          <p className="section-hint">{tab === 'review' ? t('抽样时隐藏原评分。复核通过只解除联系限制，不会立即发信。', 'Scores are hidden for samples. Approval only releases the outreach hold.') :
+          <p className="section-hint">{tab === 'reserve' ? t('两次完整搜索都难以找到新人后，Agent 会自动复查最新五条视频。通过后只允许在 P3 批次内小额试投。', 'After two low-yield searches the agent checks the latest five uploads. Passing only allows a capped P3 pilot.')
+            : tab === 'review' ? t('抽样时隐藏原评分。复核通过只解除联系限制，不会立即发信。', 'Scores are hidden for samples. Approval only releases the outreach hold.') :
             t('目标分只用于推荐。缺少可比数据时保留原档位，普通播放仅作参考。', 'Advisory scores preserve the original tiers. Public views are a proxy.')}
             {' · '}{t('排队或资料不全', 'Queued or incomplete')} {data.incomplete}</p>
           <input className="form-input" placeholder={t('查找博主', 'Find creator')} value={query} onChange={e => setQuery(e.target.value)} />

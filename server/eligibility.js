@@ -15,6 +15,7 @@ function assess(r) {
   const incomplete = !!(r.queued_at || (r.state && r.state !== 'ready') ||
     (r.found_run_id && (!r.checked || !ai)) || (r.status && !ai));
   const key = [tier, r.score, r.scored_at, r.country, r.description, r.recent_titles, r.fit_flags, r.risks, r.state, trial, r.videos];
+  if (r.phase) key.push(r.phase, r.held_at, r.rechecked_at);
   const fingerprint = createHash('sha256').update(JSON.stringify(key)).digest('hex');
   // Rejection persists. New scores or evidence invalidate approval.
   const decision = r.decision === 'reject' || r.fingerprint === fingerprint ? r.decision : null;
@@ -36,20 +37,41 @@ function eligibility(db, ids = null) {
     SELECT c.id, c.country, c.description, c.recent_titles, c.fit_flags, c.found_run_id, c.queued_at,
       x.checked_at AS checked, s.status, s.score, s.risks, s.scored_at,
       e.state, e.videos, e.attempts, v.decision, v.fingerprint,
+      h.market AS held_market, h.phase, h.held_at, h.evidence, h.requested_at, h.checked_at AS rechecked_at, h.result,
       (c.arm = 'agent' AND c.found_keyword = json_extract(a.steps, '$[0].detail.adjacent.keyword')) AS trial
     FROM channels c LEFT JOIN channel_contacts x ON x.channel_id = c.id
     LEFT JOIN scores s ON s.channel_id = c.id
     LEFT JOIN agent_runs a ON a.id = c.found_run_id AND json_valid(a.steps)
     LEFT JOIN creator_evidence e ON e.channel_id = c.id
-    LEFT JOIN creator_reviews v ON v.channel_id = c.id
+    LEFT JOIN creator_reviews v ON v.channel_id=c.id
+    LEFT JOIN creator_reserves h ON h.channel_id=c.id
     ${ids ? 'WHERE c.id IN (' + inList(ids) + ')' : ''}`).all(...(ids || []));
-  const paused = new Map();
+  const batches = new Map();
   const policies = new Map();
   return new Map(rows.map(r => {
     const gate = assess(r);
-    if (gate.tier === 'P3' && !gate.block) {
-      if (!paused.has(r.country)) paused.set(r.country, require('./trial-batches').latest(db, r.country)?.status === 'paused');
-      if (paused.get(r.country)) gate.block = 'paused';
+    if (gate.tier === 'P3' || r.phase) {
+      if (!batches.has(r.country)) {
+        const goal = parseJson(db.raw.prepare('SELECT value FROM settings WHERE key=?').get('goal_' + r.country)?.value, 'growth');
+        batches.set(r.country, { goal, batch: require('./trial-batches').latest(db, r.country) });
+      }
+      const { batch, goal } = batches.get(r.country);
+      if (r.phase && gate.decision !== 'reject') {
+        const reviewed = parseJson(r.result);
+        const age = Date.now() - Date.parse(r.rechecked_at);
+        const fresh = age >= 0 && age <= 9 * 86400000;
+        const passed = r.phase === 'trial' && r.country === r.held_market && fresh && reviewed?.quality != null;
+        const remaining = passed && batch?.goal === goal ? require('./creator-reserve').trialBalance(db, batch, r.id) : 0;
+        gate.reserve = { phase: r.phase, held_at: r.held_at, requested_at: r.requested_at, checked_at: r.rechecked_at,
+          evidence: parseJson(r.evidence, []), remaining };
+        if (!passed || gate.incomplete || !gate.tier || gate.risk) gate.block = 'reserve';
+        else {
+          gate.tier = 'P3';
+          gate.videos = reviewed;
+          gate.block = gate.trial && gate.decision !== 'approve' ? 'adjacent_review' : remaining ? null : 'reserve_budget';
+        }
+      }
+      if (!gate.block && batch?.status === 'paused') gate.block = 'paused';
     }
     if (r.country) {
       if (!policies.has(r.country)) policies.set(r.country, require('./cost-policy').gateFor(db, r.country));

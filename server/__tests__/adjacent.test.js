@@ -88,6 +88,84 @@ test('a failed fixed lookup, a partial run or a productive baseline breaks the l
   assert.equal(signal(), null);
 });
 
+test('ordinary searches may trigger reserve checks without changing the split-test rule', async t => {
+  const { db, run } = await setup(t, { settings: {keyword_agent_enabled:false} });
+  const { lowYield } = require('../adjacent');
+  await run();
+  const last = await run();
+  assert.equal(lowYield(db, 'PK', '', 2), null);
+  assert.equal(lowYield(db, 'PK', '', 2, true).length, 2);
+  await db.exec("UPDATE searches SET status='partial' WHERE id=?", [last.search_id]);
+  assert.equal(lowYield(db, 'PK', '', 2, true), null);
+});
+
+test('traffic holds wait for two later searches and a clean recheck, then allow only a 10% P3 trial', async t => {
+  const { db, run, call } = await setup(t, { script: [finish] });
+  const reserve = require('../creator-reserve');
+  const growth = require('../channel-growth');
+  const { sampleQuality } = require('../video-quality');
+  const { eligibility } = require('../eligibility');
+  const { createQuota } = require('../youtube-quota');
+  const raw = db.raw;
+  const id = 'held';
+  raw.prepare("INSERT INTO channels(id,name,country,url,youtube_id,created_at) VALUES('held','Creator','PK','x','UC1','2020')").run();
+  raw.prepare("INSERT INTO scores(channel_id,status,score) VALUES('held','done',95)").run();
+  raw.prepare(`INSERT INTO emails(id,channel_id,status,created_at,to_email,scheduled_at)
+    VALUES('e','held','scheduled','2020','c@example.test','2030')`).run();
+  const videos = Array.from({length: 5}, (_, i) => ({
+    id: 'new' + i, channelId: 'UC1', published: '2020-01-01', views: 1000, likes: 50, comments: 8,
+  }));
+  const flagged = sampleQuality([...videos.slice(0, 4), { ...videos[4], id: 'bad', views: 90000 }]);
+  const gate = () => eligibility(db, [id]).get(id);
+  const read = async () => (await call('GET', '/decisions/PK')).body;
+  const post = async body => call('POST', '/decisions/PK', {goal: 'growth', ...body});
+  await run();
+  const held = new Date().toISOString();
+  assert.ok(reserve.hold(raw, id, flagged, held));
+  assert.equal(gate().block, 'reserve');
+  assert.deepEqual(raw.prepare("SELECT status,scheduled_at FROM emails WHERE id='e'").get(), {status: 'draft', scheduled_at: null});
+  assert.equal((await post({ action: 'review', id, decision: 'approve', note: 'skip', fingerprint: gate().fingerprint })).status, 400);
+  await run();
+  assert.equal(gate().reserve.phase, 'held', 'past searches are not counted');
+  await run({ market: 'BD' });
+  assert.equal(gate().reserve.phase, 'held');
+  await run();
+  assert.equal(gate().reserve.phase, 'checking');
+  assert.equal(gate().block, 'reserve');
+  const pending = raw.prepare('SELECT * FROM creator_reserves').get();
+  assert.equal(JSON.parse(pending.trigger_runs).length, 2);
+  reserve.observe(raw, id, 'ok', videos, pending.requested_at);
+  assert.equal(gate().reserve.phase, 'checking', 'a cached result cannot release the creator');
+  const youtube = {
+    isConfigured: () => true,
+    channels: async () => [{ id: 'UC1', contentDetails: { relatedPlaylists: { uploads: 'p' } } }],
+    playlistItems: async () => videos,
+    videoStats: async () => new Map(videos.map(v => [v.id, v])),
+  };
+  const quota = createQuota({ db });
+  // Even if the regular weekly observation isn't due, recheck after the trigger.
+  raw.prepare("INSERT INTO channel_observations VALUES('held',?,'UC1','ok',1000,1000,?)").run(held, JSON.stringify(videos));
+  await growth.tick({db, youtube, quota, config: {youtube: {growthQuota: 100}}});
+  assert.equal(gate().reserve.phase, 'trial');
+  assert.equal(gate().block, 'reserve_budget');
+  assert.equal((await post({action:'open', cap:10009, limit_cost:2000})).status, 200);
+  const current = await read();
+  const c = current.creators.find(x => x.id === id);
+  assert.equal(c.tier, 'P3');
+  assert.equal(c.block, null);
+  assert.equal(c.reserve.remaining, 1000);
+  assert.equal(c.llm_score, 95);
+  const sign = { action: 'commit', id, fingerprint: c.fingerprint, confirmed: true, version: c.version, batch_id: current.batch.id };
+  assert.equal((await post({...sign, quote:1001})).body.code, 'RESERVE_CAP');
+  assert.equal((await post({...sign, quote:1000})).status, 200);
+  assert.equal(gate().block, 'reserve_budget');
+  const p = raw.prepare("SELECT * FROM placements WHERE channel_id='held'").get();
+  assert.equal(p.tier, 'P3');
+  assert.equal(JSON.parse(p.snapshot).reserve.cap, 1000);
+  assert.equal(raw.prepare("SELECT status FROM emails WHERE id='e'").get().status, 'draft');
+  assert.equal(raw.prepare('SELECT COUNT(*) n FROM creator_advancements').get().n, 0);
+});
+
 test('one-shot trial: only offered topics, with a reason, one slot, no promotion or ordinary history replay', async t => {
   const script = [
     trial('unknown'), { ...trial(), reason: '' },

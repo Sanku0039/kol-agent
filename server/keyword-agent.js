@@ -289,7 +289,7 @@ async function searchEvents(db, market, rates, { exceptRun = null } = {}) {
     let expected = 0;
     for (const c of mine) {
       const r = ranked.get(c.id);
-      if (r && !gates.get(c.id).incomplete && !gates.get(c.id).risk && gates.get(c.id).decision !== 'reject' && outreachEmailOf(r).email) { withEmail++; expected += rates[r.priority] || 0; }
+      if (r && !gates.get(c.id).incomplete && !gates.get(c.id).risk && !gates.get(c.id).reserve && gates.get(c.id).decision !== 'reject' && outreachEmailOf(r).email) { withEmail++; expected += rates[r.priority] || 0; }
     }
     const pending = mine.some(c => c.queued_at);
     const ev = {

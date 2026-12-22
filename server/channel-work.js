@@ -32,10 +32,12 @@ async function enrichChannels({ db, youtube }, rows, { onEvidence } = {}) {
     const ev = byYoutube[row.youtube_id];
     if (!row.youtube_id) continue;
     const ok = ev && !ev.failed;
+    const quality = ok && ev.metrics ? videoQuality(ev.metrics) : null;
+    require('./creator-reserve').hold(db.raw, row.id, quality);
     await db.exec(`INSERT INTO creator_evidence (channel_id, state, videos, attempts, checked_at)
       VALUES (?, ?, ?, 1, ?) ON CONFLICT(channel_id) DO UPDATE SET state = excluded.state,
       videos = excluded.videos, checked_at = excluded.checked_at, attempts = creator_evidence.attempts + 1`,
-    [row.id, ok ? 'ready' : 'failed', ok && ev.metrics ? JSON.stringify(videoQuality(ev.metrics)) : null, nowIso()]);
+    [row.id, ok ? 'ready' : 'failed', quality ? JSON.stringify(quality) : null, nowIso()]);
     if (!ok) continue;
     evidence[row.id] = ev;
     await db.exec('UPDATE channels SET recent_titles = ?, updated_at = ? WHERE id = ?', [JSON.stringify(ev.titles), nowIso(), row.id]);

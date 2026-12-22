@@ -29,9 +29,9 @@ const TOPICS = [
  * market, with ALL fixed searches completed. Do not skip over a failure,
  * quota stop or a run without the split. An outage can look like saturation.
  */
-function lowYield(db, market, runId, threshold) {
+function lowYield(db, market, runId, threshold, includePlain = false) {
   const last = db.raw.prepare(
-    `SELECT r.status, r.steps, s.status AS search_status, s.error
+    `SELECT r.id, r.created_at, r.status, r.steps, s.status AS search_status, s.error
      FROM agent_runs r LEFT JOIN searches s ON s.id = r.search_id
      WHERE r.market = ? AND r.id != ? ORDER BY r.created_at DESC, r.rowid DESC LIMIT 2`
   ).all(market, runId);
@@ -40,11 +40,15 @@ function lowYield(db, market, runId, threshold) {
   for (const r of last) {
     if (r.status !== 'done' || r.search_status !== 'complete' || r.error) return null;
     const step = parseJson(r.steps, []).find(s => s.key === 'search');
-    const fixed = step?.detail?.arms?.fixed;
-    if (step?.status !== 'done' || !fixed?.keywords?.length || fixed.units < 100 ||
-        !Number.isFinite(fixed.units) || !Number.isInteger(fixed.new) || fixed.new < 0 ||
-        fixed.new * 100 >= threshold * fixed.units) return null;
-    evidence.push({ new: fixed.new, units: fixed.units });
+    const plan = step?.detail;
+    const fixed = plan?.arms?.fixed;
+    const plain = includePlain && !plan?.arms;
+    if (step?.status !== 'done' || !plan || plan.quota_exhausted || (!plain && !fixed?.keywords?.length)) return null;
+    const units = plain ? plan.quota_used : fixed.units;
+    const added = plain ? plan.new : fixed.new;
+    if (!Number.isFinite(units) || units < 100 || !Number.isInteger(added) || added < 0 ||
+        added * 100 >= threshold * units) return null;
+    evidence.push({ new: added, units, ...(includePlain ? { id: r.id, at: r.created_at } : {}) });
   }
   return evidence;
 }
@@ -65,7 +69,7 @@ function options(market, events, { now, cooldownMs, blocked }) {
   return choices;
 }
 
-const qualified = (r, gate) => r?.priority_source === 'ai' && !gate?.risk && !gate?.incomplete &&
+const qualified = (r, gate) => r?.priority_source === 'ai' && !gate?.risk && !gate?.incomplete && !gate?.reserve &&
   gate?.decision !== 'reject' && r.priority !== 'P3' && !!outreachEmailOf(r).email;
 
 /** Recompute on read. The search count in the plan precedes A/B attribution;
