@@ -44,18 +44,29 @@ function rankCandidates(rows) {
 async function rankLive(db, rows) {
   const ranking = require('./ranking');
   const { fit } = require('./score-mix');
-  const goals = new Map(), versions = new Map();
+  const goals = new Map(), versions = new Map(), promoted = new Map();
   const ranked = rows.map(annotate);
   for (const c of ranked) {
-    if (c.priority_source !== 'ai' || !c.country || c.relevance_score == null) continue;
-    if (!goals.has(c.country)) goals.set(c.country, await ranking.goalOf(db, c.country));
+    if (c.priority_source !== 'ai' || !c.country) continue;
+    if (!goals.has(c.country)) {
+      const goal = await ranking.goalOf(db, c.country);
+      goals.set(c.country, goal);
+      promoted.set(c.country, require('./creator-advancement').existing(db, c.country, goal));
+    }
+    if (promoted.get(c.country).has(c.id)) {
+      c.priority = 'P1';
+      c.advanced_from = 'P3';
+      continue;
+    }
+    if (c.relevance_score == null) continue;
     const key = c.country + ':' + c.priority;
     if (!versions.has(key)) versions.set(key, ranking.current(db, c.country, goals.get(c.country), c.priority));
     const w = ranking.assignment(versions.get(key), c.id);
     c.rule_weight = w.mix.rule;
     if (w.mix.rule) c.priority_score = fit(c.llm_score, c.relevance_score, w.mix);
   }
-  return ranked.sort(compare);
+  return ranked.sort((a, b) => (a.priority_source === 'ai' && b.priority_source === 'ai'
+    ? a.priority.localeCompare(b.priority) : 0) || compare(a, b));
 }
 
 /** Tier counts over AI-scored rows, plus how many still only have a rule score. */

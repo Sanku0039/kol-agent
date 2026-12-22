@@ -63,6 +63,7 @@ const scopeOf = (origin, tier) => origin && origin > tier ? origin + '>' + tier 
 function gateFor(db, market) {
   const goal = parseJson(db.raw.prepare('SELECT value FROM settings WHERE key=?').get('goal_' + market)?.value, 'growth');
   const holds = new Set(holdsFor(db, market, goal).map(r => r.scope));
+  const promoted = require('./creator-advancement').existing(db, market, goal);
   const b = budget(db, market, goal);
   const paused = new Set();
   const flagged = new Set();
@@ -80,6 +81,7 @@ function gateFor(db, market) {
     if (paused.has(id)) return 'creator_cost';
     if (b?.remaining === 0) return 'monthly_cap';
     if (!holds.size) return null;
+    if (promoted.has(id) && ['P3', 'P1', 'P3>P1'].some(scope => holds.has(scope))) return 'cost_hold';
     if (holds.has('all') || holds.has('budget') || affected.has(id) || holds.has(tier) ||
         holds.has(scopeOf(lineage(db, id, tier).origin, tier))) return 'cost_hold';
     return null;
@@ -178,6 +180,9 @@ async function monitor(db, rule, placements) {
     await compare(db, rule, rows, 'prompt', weights);
   }
   if (holdsFor(db, market, goal).length || !b.remaining) return;
+  if (require('./trial-batches').latest(db, market)?.status !== 'paused') {
+    require('./creator-advancement').advance(db, rule, placements);
+  }
   for (const w of weights) {
     const floor = goal === 'growth' ? 10000 : 10000000;
     if (w.sources.proposal && w.sources.after.per100 * rule.unit_limit >= floor) {

@@ -416,6 +416,15 @@ function v10(raw) {
   addColumn(raw, 'placements', 'contribution INTEGER');
 }
 
+function v11(raw) {
+  raw.exec(`CREATE TABLE creator_advancements (
+    market TEXT NOT NULL, goal TEXT NOT NULL,
+    channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+    at TEXT NOT NULL, evidence TEXT NOT NULL,
+    PRIMARY KEY (market, goal, channel_id)
+  )`);
+}
+
 const MIGRATIONS = [
   { version: 2, name: 'roi-feedback lineage and ledgers', up: v2 },
   { version: 3, name: 'channel queue and quota key', up: v3 },
@@ -426,6 +435,7 @@ const MIGRATIONS = [
   { version: 8, name: 'creator decisions and trial budgets', up: v8 },
   { version: 9, name: 'weekly feedback and policy controls', up: v9 },
   { version: 10, name: 'settlement contribution', up: v10 },
+  { version: 11, name: 'creator advancements', up: v11 },
 ];
 const LATEST = MIGRATIONS[MIGRATIONS.length - 1].version;
 

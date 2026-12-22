@@ -212,6 +212,10 @@ DeepSeek 会自动缓存提示词的前缀，命中缓存的输入 token 价格�
 - 新签约在 `snapshot` 中保存观察期、规则分、模型分和实际使用的规则权重。历史记录缺少双评分时不参与组合学习。已发布的权重及换算表保存在 `ranking_versions.evidence`，旧版本默认沿用模型原分。
 - 迁移不修改市场、成本规则和发信设置。使用方法见[合作决策](creator-decisions.md)。
 
+## 第 11 版　P3 晋升记录
+
+新增 `creator_advancements`，按市场、目标和频道唯一保存晋升时间、三次结算证据、各期同行中位数和成本上限。迁移本身不晋升博主，不修改历史合作、原评分、发信配置或试投账目。晋升从下一次符合条件的风控检查生效。详见[合作决策](creator-decisions.md)。
+
 ## 通用邮箱过滤（不改表结构）
 
 - `customercare@`、`support@`、`info@`、`help@`、`noreply@`、`no-reply@` 这类通用邮箱不再当作博主邮箱，另存在联系方式的 `generic_emails` 里。只看 @ 前面的完整名字：`info.creator@` 仍算博主自己的。

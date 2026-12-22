@@ -78,7 +78,7 @@ function rankings(db, market, goal, placements) {
   return TIERS.map(tier => {
     const active = current(db, market, goal, tier);
     const { weights, mix } = active;
-    const group = placements.filter(p => p.tier === tier && p.goal === goal && p.market === market);
+    const group = placements.filter(p => p.tier === tier && p.goal === goal && p.market === market && !parseJson(p.snapshot)?.advancement);
     const rows = group.map(p => {
       const s = parseJson(p.snapshot) || {};
       const fit = source.fit(s.llm_score, s.rule_score, mix);
@@ -152,7 +152,9 @@ async function keywordFeedback(db, market) {
     GROUP BY keyword, tier HAVING keyword IS NOT NULL AND COUNT(DISTINCT channel_id)>=5 ORDER BY n DESC LIMIT 20`).all(market, goal);
   const exploring = db.raw.prepare(`SELECT scope FROM cost_holds WHERE market=? AND goal=? AND resumed_at IS NULL`)
     .all(market, goal).map(r => r.scope);
-  return { goal, observed: rows, exploring };
+  const { mature_weeks } = await require('./roi-analysis').analysisParams(db);
+  const learning = require('./creator-advancement').patterns(db, market, goal, mature_weeks);
+  return { goal, observed: rows, exploring, p3_traits: learning.traits };
 }
 
 module.exports = { goalOf, features, score, guidance, GOALS, TIERS, propose, current, assignment, rankings, changeWeights, keywordFeedback };

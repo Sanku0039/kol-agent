@@ -233,7 +233,7 @@ function fmtTime(v) {
 }
 
 function TierBadge({ item }) {
-  return <span className={`badge ${TIER_BADGE[item.priority] || 'badge-gray'}`} style={{ whiteSpace: 'nowrap' }}>{item.priority} · {item.priority_score}</span>;
+  return <span className={`badge ${TIER_BADGE[item.priority] || 'badge-gray'}`} style={{ whiteSpace: 'nowrap' }}>{item.advanced_from ? 'P3 → P1' : item.priority} · {item.priority_score}</span>;
 }
 
 function DraftCard({ item, t, onSaved }) {

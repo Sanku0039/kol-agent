@@ -96,6 +96,23 @@ test('weekly recovery appears before a final settlement can be confirmed', async
   expect(screen.queryByText('Settle')).toBeNull();
 });
 
+test('earned P1 shows all three comparisons and aggregated learning, without another P3 trial', async () => {
+  const advancement = { at: '2025-03-30', checks: [1, 2, 3].map(id => ({
+    id, at: '2025-0' + id + '-28', per100: 12, median: 8, peers: 5, limit: 2000,
+  })) };
+  show({ ...base, creators: [{ ...creator, tier: 'P1', advancement, guidance: { n: 0 } }],
+    p3_learning: { weeks: 4, minimum: 5, promoted: 5, traits: [
+      { metric: 'keyword', keyword: 'phone reviews', matches: 5, n: 5, peer_matches: 1, peer_n: 7 },
+    ] } });
+  fireEvent.click(await screen.findByText(/Three qualifying settlements/));
+  expect(screen.getAllByText(/Median 8.00/)).toHaveLength(3);
+  fireEvent.click(screen.getByText('Negotiation and commitment'));
+  fireEvent.change(screen.getByLabelText(/Agreed cost/), { target: { value: '50' } });
+  expect(screen.getByText('Record commitment')).toBeEnabled();
+  fireEvent.click(screen.getByText('Learning'));
+  expect(screen.getByText(/phone reviews/)).toHaveTextContent('Promoted 5/5 · Peers 1/7');
+});
+
 test('P3 cost above the available batch balance cannot be committed', async () => {
   show({ ...base, batch: { goal: 'growth', status: 'open', remaining: 3000 },
     creators: [{ ...creator, guidance: { n: 1, prior: 1, usual_users: 5 } }] });

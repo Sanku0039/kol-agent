@@ -117,6 +117,7 @@ function Creator({ c, data, t, act }) {
   const review = decision => act({ action: 'review', id: c.id, fingerprint: c.fingerprint, note, decision, false_positive: clear });
   const reasons = {
     sample: t('抽样复核', 'Blind sample'), brand_safety: t('品牌安全', 'Brand safety'), anomaly: t('互动异常', 'Unusual engagement'),
+    advanced_review: t('晋升后资料有变，需重新复核', 'Evidence changed since approval'),
     promotion_warning: t('推广视频互动异常', 'Unusual promotion metrics'),
     cost_hold: t('成本风控暂停', 'Cost hold'), monthly_cap: t('本月预算已用完', 'Monthly cap reached'),
     creator_cost: t('跨赛道获客成本超线', 'Activation cost above limit'),
@@ -131,6 +132,14 @@ function Creator({ c, data, t, act }) {
         <span>{c.contact || (c.reachable ? t('有邮箱', 'Email available') : t('缺邮箱', 'No email'))}</span>
       </>}
     </div>
+    {c.advancement && <details>
+      <summary>{t('P3 晋升 P1 · 三次结算均达标', 'P3 to P1 · Three qualifying settlements')}</summary>
+      <p>{t('原评分和历史签约档位保留。每百元产出与当期其他 P3 比较。', 'Original scores and signed tiers are preserved. Results per ¥100 compared with other P3 creators at settlement.')}</p>
+      {c.advancement.checks.map(x => <p key={x.id} className="dc-stats">
+        {x.at.slice(0, 10)} · {x.per100.toFixed(2)} &gt; {t('中位数', 'Median')} {x.median.toFixed(2)}
+        {' · '}{x.peers} {t('位同行', 'peers')} · {t('成本上限', 'Cost limit')} {money(x.limit)}
+      </p>)}
+    </details>}
     {c.llm_score != null && c.rule_score != null && <p className="dc-stats">
       {t('规则原分', 'Rule')} {c.rule_score} · {t('模型原分', 'Model')} {c.llm_score} · {t('匹配度', 'Fit')} {c.fit}
       {' · '}{t('规则权重', 'Rule weight')} {c.rule_weight}%
@@ -176,7 +185,7 @@ function Creator({ c, data, t, act }) {
       <p>{t('同市场同档历史', 'Market and tier history')} · {g.n} {t('单', 'deals')} · {t('费用中位数', 'Median fee')} {money(g.median)}
         {' · '}{t('中间 50% 区间', 'Middle 50%')} {g.range?.map(money).join(' – ') ?? t('样本不足', 'Insufficient data')} · CPA {money(g.cpa)}</p>
       <p>{t('该博主已结算', 'Prior deals')} {g.prior} · CPA {money(g.previous_cpa)} · {t('有效新用户中位数', 'Median activated users')} {g.usual_users ?? '—'}</p>
-      <form onSubmit={e => { e.preventDefault(); act({ action: 'commit', id: c.id, version: c.version, batch_id: b?.id, fingerprint: c.fingerprint, quote: cents(quote), contact_source: new FormData(e.target).get('source'), confirmed: true }); }}>
+      <form onSubmit={e => { e.preventDefault(); act({ action: 'commit', id: c.id, version: c.version, advanced_at: c.advancement?.at, batch_id: b?.id, fingerprint: c.fingerprint, quote: cents(quote), contact_source: new FormData(e.target).get('source'), confirmed: true }); }}>
         <div className="dc-line">
           <label>{t('首次有效联系', 'First successful contact')} <select className="form-input" name="source" defaultValue="unknown">
             <option value="unknown">{t('待核实', 'Unverified')}</option>
@@ -298,6 +307,7 @@ export default function DecisionsPage() {
           '拉新优先选择同等预算下完成首次任务人数更多的组合。月预算和获客成本上限仍然生效，ROI 仅供参考。',
           'Growth prioritizes more first-task completions at equal spend. Monthly budget and CPA limits apply. ROI is informational.'
         )}</p>}
+        {data.p3_learning && <AdvancementReport info={data.p3_learning} t={t} />}
         {data.weights.map(w => <div className="dc-creator" key={w.tier}><div className="dc-line">
           <b>{w.tier}</b><span>{w.weights.join('% / ')}%</span>
           <span>{t('可用样本', 'Eligible')} {w.n} · {t('版本', 'Version')} {w.version}</span>
@@ -320,6 +330,25 @@ export default function DecisionsPage() {
         </div>)}
       </section>}
     </fieldset>}
+  </div>;
+}
+
+function AdvancementReport({ info, t }) {
+  const labels = {
+    views: t('播放量', 'Views'), like_rate: t('点赞率', 'Like rate'), comment_rate: t('评论率', 'Comment rate'),
+    confidence: t('数据可信度', 'Confidence'), subscribers: t('订阅数', 'Subscribers'),
+    keyword: t('首次发现词', 'Discovery keyword'),
+  };
+  return <div className="dc-creator">
+    <strong>{t('P3 晋升 P1', 'P3 to P1')} · {info.promoted}</strong>
+    <p>{t('连续三次成熟结算均符合成本上限，且每次每百元产出都高于同期 P3 中位数。', 'Three consecutive mature results must each meet the cost limit and beat the peer median per ¥100.')}</p>
+    <p className="section-hint">{t('按首次签约资料比较晋升组和其他复购 P3。每组至少', 'Compare first-signing traits of promoted and other repeat P3 creators. Minimum per group')}
+      {' '}{info.minimum} · {info.weeks} {t('周', 'weeks')}</p>
+    {!info.traits.length && <p>{t('尚无足够证据提取共同特征。', 'Insufficient evidence for common traits.')}</p>}
+    {info.traits.map(x => <p key={x.metric}>
+      {labels[x.metric]} · {x.keyword || (x.direction === 'above' ? t('高于对照组中位数', 'Above peer median') : t('低于对照组中位数', 'Below peer median'))}
+      {' · '}{t('晋升组', 'Promoted')} {x.matches}/{x.n} · {t('对照组', 'Peers')} {x.peer_matches}/{x.peer_n}
+    </p>)}
   </div>;
 }
 

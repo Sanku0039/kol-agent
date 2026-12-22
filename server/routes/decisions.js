@@ -12,6 +12,7 @@ const { setSetting } = require('../settings');
 const { analysisParams } = require('../roi-analysis');
 const { currentRates } = require('../fx');
 const rank = require('../ranking');
+const advancement = require('../creator-advancement');
 const scoreMix = require('../score-mix');
 const policy = require('../cost-policy');
 const weekly = require('../weekly-feedback');
@@ -46,20 +47,25 @@ async function context(db, market) {
   const placements = db.raw.prepare(`SELECT p.*, c.name FROM placements p JOIN channels c ON c.id=p.channel_id
     WHERE p.market=? ORDER BY p.signed_at DESC`).all(market);
   const weights = rank.rankings(db, market, goal, placements);
+  const promoted = advancement.existing(db, market, goal);
   const candidates = await listCandidates(db, 'country=?', [market]);
   const gates = eligibility(db, candidates.map(c => c.id));
   const creators = candidates.map(c => {
     const gate = gates.get(c.id);
-    const { tier, videos, block } = gate;
+    const { videos } = gate;
+    const earned = gate.tier && promoted.get(c.id);
+    const tier = earned ? 'P1' : gate.tier;
+    const block = earned && gate.block === 'p3' ? 'advanced_review' : gate.block;
     const w = rank.assignment(weights.find(x => x.tier === tier), c.id);
-    const fit = scoreMix.fit(c.llm_score, c.relevance_score, w?.mix);
+    const fit = earned ? c.llm_score : scoreMix.fit(c.llm_score, c.relevance_score, w?.mix);
     const features = rank.features(fit, videos, goal);
     return {
       id: c.id, market, name: c.channel_name, youtube_id: c.youtube_id, titles: c.recent_titles.slice(0, 5),
       reachable: !!outreachEmailOf(c).email, contact: c.email_status, tier, block,
       trial: gate.trial, risk: gate.risk, decision: gate.decision, fingerprint: gate.fingerprint,
       risks: c.llm_risks, videos, features, fit, llm_score: c.llm_score, rule_score: c.relevance_score,
-      rule_weight: c.relevance_score == null ? 0 : w?.mix.rule ?? 0,
+      advancement: earned, subscribers: c.subscribers,
+      rule_weight: earned || c.relevance_score == null ? 0 : w?.mix.rule ?? 0,
       score: w && !gate.incomplete ? rank.score(features, w.weights) : null,
       version: w?.version, weights: w?.weights, rank_arm: w?.arm, rank_experiment: w?.experiment,
     };
@@ -80,7 +86,9 @@ async function dashboard(db, market, config) {
   const creators = visible.map(c => c.block === 'sample'
     ? { id: c.id, name: c.name, youtube_id: c.youtube_id, titles: c.titles, videos: c.videos, block: c.block, fingerprint: c.fingerprint }
     : { ...c, guidance: rank.guidance(history, c.id, c.tier) });
-  creators.sort((a, b) => (b.score ?? -1) - (a.score ?? -1) || (b.fit ?? -1) - (a.fit ?? -1));
+  const first = c => c.tier === 'P1' && !c.block;
+  const prioritize = creators.some(c => c.advancement && !c.block);
+  creators.sort((a, b) => (prioritize && Number(first(b)) - Number(first(a))) || (b.score ?? -1) - (a.score ?? -1) || (b.fit ?? -1) - (a.fit ?? -1));
   const choices = weekly.available(db, market);
   const placements = ctx.placements.map(({ snapshot, ...p }) => {
     const feedback = parseJson(p.feedback);
@@ -105,6 +113,7 @@ async function dashboard(db, market, config) {
         AND p.signed_at>=s.sampled_at AND p.tier='P3' AND p.settled_at IS NOT NULL) THEN 1 END) AS settled
     FROM sampled s LEFT JOIN emails e ON e.channel_id=s.channel_id AND e.sent_at>=s.sampled_at`).get(market);
   return { ...ctx, creators, placements, funnel,
+    p3_learning: advancement.patterns(db, market, ctx.goal, ctx.weeks),
     policy: { ...policy.report(db, market, ctx.goal), lark: notices.configured(config) },
     pool: ctx.creators.filter(canSample).length,
     incomplete: ctx.creators.filter(c => c.block === 'incomplete').length };
@@ -126,6 +135,7 @@ function review(db, c, decision, note) {
 function commit(db, ctx, c, body) {
   const { market, goal, weeks, batch, placements } = ctx;
   check(c.tier && !c.block && body.version === c.version && body.confirmed === true, 'HELD', 'Confirm the current recommendation first');
+  check((body.advanced_at ?? null) === (c.advancement?.at ?? null), 'STALE', 'Refresh the performance tier');
   check(!placements.some(p => p.channel_id === c.id && !p.settled_at), 'DUPLICATE', 'Already committed');
   const quote = budgets.money(body.quote);
   policy.reserve(db, market, goal, quote);
@@ -137,8 +147,10 @@ function commit(db, ctx, c, body) {
   const source = body.contact_source ?? 'unknown';
   check(['agent', 'manual', 'unknown'].includes(source), 'SOURCE', 'Choose a contact source');
   const snapshot = JSON.stringify({ keyword, contact_source: source, features: c.features, score: c.score, fit: c.fit, videos: c.videos,
-    weeks, rule_score: c.rule_score, llm_score: c.llm_score, rule_weight: c.rule_weight,
-    ...policy.lineage(db, c.id, c.tier), rank_arm: c.rank_arm, rank_experiment: c.rank_experiment,
+    weeks, subscribers: c.subscribers, rule_score: c.rule_score, llm_score: c.llm_score, rule_weight: c.rule_weight,
+    ...policy.lineage(db, c.id, c.tier),
+    ...(c.advancement ? { origin: 'P3', advancement: c.advancement.at }
+      : { rank_arm: c.rank_arm, rank_experiment: c.rank_experiment }),
     version: c.version, weights: c.weights, trial: c.trial, approval: c.decision, fingerprint: c.fingerprint });
   db.raw.prepare(`INSERT INTO placements(id,channel_id,market,tier,goal,batch_id,quote,snapshot,signed_at,due_at)
     VALUES(?,?,?,?,?,?,?,?,?,?)`).run(newId(), c.id, market, c.tier, goal, trial ? batch.id : null, quote, snapshot, signed, due);
@@ -217,7 +229,7 @@ async function apply(db, market, body) {
       if (action === 'commit') return commit(db, ctx, c, body);
       check(note && ['reject', 'approve'].includes(body.decision), 'REVIEW', 'Choose a decision and record why');
       if (body.decision === 'approve') {
-        check(['brand_safety','sample','adjacent_review','anomaly'].includes(c.block), 'HELD', 'Approval unavailable');
+        check(['brand_safety','sample','adjacent_review','advanced_review','anomaly'].includes(c.block), 'HELD', 'Approval unavailable');
         check(!c.risk || c.block === 'sample' || body.false_positive === true, 'RISK', 'Confirm a false positive before releasing');
       }
       const clear = c.tier === 'P3' && c.block === 'brand_safety' && body.decision === 'approve';
@@ -259,7 +271,7 @@ module.exports = function decisionRoutes(deps) {
       const { market } = req.params;
       const body = req.body || {};
       await apply(tx, market, body);
-      if (['limits', 'settle', 'link_deal', 'commit', 'goal'].includes(body.action)) await policy.cycle(tx, market);
+      if (['limits', 'settle', 'link_deal', 'commit', 'goal', 'resume_cost', 'open'].includes(body.action)) await policy.cycle(tx, market);
     });
     return { ok: true };
   }));

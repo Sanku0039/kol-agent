@@ -31,6 +31,7 @@ function itemOf(r, e) {
     source: r.source,
     priority: r.priority,
     priority_score: r.priority_score,
+    advanced_from: r.advanced_from,
     rule_weight: r.rule_weight || 0,
     priority_source: r.priority_source,
     email,
