@@ -84,6 +84,7 @@ function trend(latest, previous, at) {
     median_views: latest.median_views, videos: parseJson(latest.videos, []), potential: false };
   const current = sampleQuality(row.videos);
   row.alerts = current.alerts;
+  if (current.checks) row.checks = current.checks;
   row.engagement = current.quality == null ? null : median(row.videos.map(v => (v.likes + v.comments) / v.views));
   if (!previous || previous.youtube_id !== latest.youtube_id ||
       Date.parse(at) - Date.parse(row.at) > 9 * DAY) return row;
@@ -97,6 +98,7 @@ function trend(latest, previous, at) {
   if (row.view_growth > 0) {
     const prior = sampleQuality(parseJson(previous.videos, []));
     row.prior_alert = prior.alerts.length > 0;
+    if (prior.checks) row.prior_checks = prior.checks;
     row.potential = row.engagement != null && !row.alerts.length && !row.prior_alert;
   }
   return row;

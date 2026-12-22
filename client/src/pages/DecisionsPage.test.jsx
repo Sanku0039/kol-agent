@@ -24,6 +24,20 @@ test('campaign goal changes by market without changing the outreach settings', a
   await waitFor(() => expect(write).toHaveBeenCalledWith('PK', { goal: 'growth', action: 'goal', next: 'reach' }));
 });
 
+test('anomaly review explains the spike directly without starting a new lookup or deciding for the operator', async () => {
+  const checks = [{ number: 4, id: 'fourth', peers: 4, high: true,
+    views: 500000, likes: .0024, comments: .000204, baseline: { views: 13000, likes: .051, comments: .00662 } }];
+  const write = show({ ...base, creators: [{ ...creator, block: 'anomaly', videos: { alerts: ['spike'], checks } }] });
+  fireEvent.click(await screen.findByRole('button', { name: /Review · 1/ }));
+  expect(screen.getByText('Highly unusual')).toBeVisible();
+  expect(screen.getByText(/38.5×/)).toBeVisible();
+  expect(screen.getByText('Like rate 0.24% / 5.10%')).toBeVisible();
+  expect(screen.getByText('Comment rate 0.02% / 0.66%')).toBeVisible();
+  expect(screen.getByRole('link', { name: /Video 4/ })).toHaveAttribute('href', 'https://www.youtube.com/watch?v=fourth');
+  expect(screen.getByRole('button', { name: 'Allow outreach' })).toBeDisabled();
+  expect(write).not.toHaveBeenCalled();
+});
+
 test('a safety hold needs explicit verification and a reason', async () => {
   const write = show({ ...base, creators: [{ ...creator, risk: true, block: 'brand_safety' }] });
   fireEvent.click(await screen.findByRole('button', { name: /Review · 1/ }));

@@ -104,6 +104,29 @@ function Trial({ data, act, t }) {
   </section>;
 }
 
+function SpikeChecks({ checks, t, date }) {
+  if (!checks?.length) return null;
+  return <div className="dc-check">
+    {checks.map(x => <div key={x.number}>
+      <div className="dc-line">
+        <strong className="dc-risk">{x.high ? t('高度可疑', 'Highly unusual') : t('互动偏低', 'Low engagement')}</strong>
+        {date && <span>{date.slice(0, 10)}</span>}
+        <a href={'https://www.youtube.com/watch?v=' + encodeURIComponent(x.id)} target="_blank" rel="noreferrer">
+          {t('视频', 'Video')} {x.number} ↗
+        </a>
+        <span>{t('播放量为其余视频中位数的', 'Views vs. other videos')} {(x.views / x.baseline.views).toFixed(1)}×</span>
+      </div>
+      <div className="dc-line dc-stats">
+        <span>{t('本条 / 其余视频中位数', 'This video / median of others')} (n={x.peers})</span>
+        <span>{t('播放', 'Views')} {x.views.toLocaleString()} / {x.baseline.views.toLocaleString()}</span>
+        <span>{t('点赞率', 'Like rate')} {percent(x.likes)} / {percent(x.baseline.likes)}</span>
+        <span>{t('评论率', 'Comment rate')} {percent(x.comments)} / {percent(x.baseline.comments)}</span>
+      </div>
+    </div>)}
+    <span className="section-hint">{t('仅依据已有视频数据快查，异常不能证明刷量。', 'Quick check using saved video data. Unusual engagement alone cannot establish fraud.')}</span>
+  </div>;
+}
+
 function Creator({ c, data, t, act }) {
   const [note, setNote] = useState('');
   const [clear, setClear] = useState(false);
@@ -156,7 +179,8 @@ function Creator({ c, data, t, act }) {
       <button className={secondary} onClick={() => act({ action: 'refresh', id: c.id, fingerprint: c.fingerprint })}>
         {t('获取近期视频（消耗 YouTube 配额，可能需要重新复核）', 'Fetch recent videos (uses quota, may reset approval)')}
       </button>}
-    {v?.alerts?.length > 0 && <p className="dc-risk">{t('播放与互动不一致，请核实流量来源。该信号无法证明刷量。', 'Views and engagement diverge. Check traffic sources before judging authenticity.')}</p>}
+    <SpikeChecks checks={v?.checks} t={t} />
+    {!v?.checks?.length && v?.alerts?.length > 0 && <p className="dc-risk">{t('播放与互动不一致，请核实流量来源。该信号无法证明刷量。', 'Views and engagement diverge. Check traffic sources before judging authenticity.')}</p>}
     {v?.sample?.length > 0 && <details><summary>{t('逐条视频数据', 'Video statistics')}</summary>
       {v.sample.map(item => <div className="dc-line" key={item.id}>
         <a href={'https://www.youtube.com/watch?v=' + encodeURIComponent(item.id)} target="_blank" rel="noreferrer">{item.published?.slice(0, 10)} ↗</a>
@@ -344,11 +368,13 @@ function Observation({ row, t }) {
       <span>{t('互动率中位数', 'Median engagement')} {percent(row.engagement)}</span>
       <span>{t('订阅', 'Subscribers')} {display(row.subscribers)} · {percent(row.subscriber_growth)}</span>
       {row.potential && <strong>{t('播放增长', 'Views rising')}</strong>}
-      {(!!row.alerts?.length || row.prior_alert) && <strong className="dc-risk">{t('互动异常，需核查', 'Check unusual engagement')}</strong>}
+      {!row.checks?.length && !row.prior_checks?.length && (!!row.alerts?.length || row.prior_alert) && <strong className="dc-risk">{t('互动异常，需核查', 'Check unusual engagement')}</strong>}
       {row.view_growth > 0 && row.engagement == null && !row.potential && <span>{t('互动数据不足', 'Incomplete engagement data')}</span>}
       {row.status === 'failed' && <span>{t('读取失败，稍后重试', 'Read failed. Retry pending.')}</span>}
       {row.status === 'unavailable' && <span>{t('频道不可用', 'Channel unavailable')}</span>}
     </div>
+    <SpikeChecks checks={row.checks} t={t} />
+    <SpikeChecks checks={row.prior_checks} date={row.previous_at} t={t} />
     {row.videos?.length > 0 && <details>
       <summary>{t('最近视频播放量', 'Recent video views')} · {row.videos.length}/5</summary>
       {row.videos.map(v => <div className="dc-line" key={v.id}>

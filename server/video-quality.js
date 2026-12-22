@@ -27,19 +27,45 @@ function videoQuality(items, now = Date.now()) {
   return sampleQuality(sample);
 }
 
+const rate = (v, k) => v.views > 0 && Number.isFinite(v[k]) ? v[k] / v.views : null;
+const weak = (value, typical) => value != null && typical > 0 && value < typical / 3;
+
+// Keep the existing spike trigger. For the explanation exclude the video
+// being checked from its own baseline. No new reads, labels or score changes.
+function spikeChecks(sample, views, likes, comments) {
+  if (sample.length < 3 || !(views > 0)) return [];
+  const checks = [];
+  for (const [i, video] of sample.entries()) {
+    const likeRate = rate(video, 'likes');
+    const commentRate = rate(video, 'comments');
+    if (!(video.views >= views * 4) || !(weak(likeRate, likes) || weak(commentRate, comments))) continue;
+    const others = sample.filter((_, index) => index !== i);
+    const baseline = {
+      views: median(others.map(v => v.views)),
+      likes: median(others.map(v => rate(v, 'likes'))),
+      comments: median(others.map(v => rate(v, 'comments'))),
+    };
+    const complete = others.length === 4 && others.every(v => rate(v, 'likes') != null && rate(v, 'comments') != null);
+    checks.push({
+      id: video.id, number: i + 1, views: video.views, likes: likeRate, comments: commentRate,
+      peers: others.length, baseline,
+      high: complete && weak(likeRate, baseline.likes) && weak(commentRate, baseline.comments),
+    });
+  }
+  return checks;
+}
+
 // Weekly observations already contain the five uploads shown on the watchlist.
 // Apply the same per-video checks without selecting a different age window.
 function sampleQuality(sample) {
-  const rate = (v, k) => v.views > 0 && Number.isFinite(v[k]) ? v[k] / v.views : null;
   const views = median(sample.map(v => v.views));
   const likes = median(sample.map(v => rate(v, 'likes')));
   const comments = median(sample.map(v => rate(v, 'comments')));
   const full = sample.length === 5 && sample.every(v => Number.isFinite(v.views) &&
     rate(v, 'likes') != null && rate(v, 'comments') != null);
   const alerts = [];
-  if (sample.length >= 3 && views > 0 && sample.some(v => v.views >= views * 4 &&
-    (rate(v, 'likes') != null && rate(v, 'likes') < likes / 3 ||
-     rate(v, 'comments') != null && rate(v, 'comments') < comments / 3))) alerts.push('spike');
+  const checks = spikeChecks(sample, views, likes, comments);
+  if (checks.length) alerts.push('spike');
   if (full && views >= 10000 && likes < 0.001 && comments < 0.0001) alerts.push('low_engagement');
   if (sample.some(v => v.views != null && v.likes > v.views)) alerts.push('inconsistent');
   // Initial hypotheses. Missing counts do not become zero or imputed engagement.
@@ -47,7 +73,7 @@ function sampleQuality(sample) {
     30 * Math.min(1, likes / 0.05) + 20 * Math.min(1, comments / 0.005)) : null;
   const stability = full ? median(sample.map(v => Math.abs(v.views - views))) / views : null;
   const confidence = full ? clamp(100 - 45 * Math.min(1, stability) - 30 * alerts.length) : null;
-  return { sample, views, likes, comments, quality, confidence, alerts };
+  return { sample, views, likes, comments, quality, confidence, alerts, ...(checks.length ? { checks } : {}) };
 }
 
 module.exports = { videoQuality, sampleQuality, median };

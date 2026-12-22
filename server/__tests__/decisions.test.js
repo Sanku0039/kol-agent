@@ -115,6 +115,31 @@ for (const fail of ['lookup', 'score']) test(fail + ' failure is retried twice t
   if (fail === 'lookup') assert.equal(llm.calls.filter(a => promptKind(a) === 'review').length, 0);
 });
 
+test('spike check compares the suspect video only with its peers and never treats hidden counts as zero', () => {
+  const stats = [[12000,650,83], [15000,720,95], [11000,580,76], [500000,1200,102], [14000,690,88]];
+  const rows = videos().map((v, i) => ({ ...v, views: stats[i][0], likes: stats[i][1], comments: stats[i][2] }));
+  const v = videoQuality(rows);
+  assert.deepEqual(v.alerts, ['spike']);
+  assert.equal(v.checks.length, 1);
+  const [x] = v.checks;
+  assert.equal(x.high, true);
+  assert.equal(x.number, 4);
+  assert.equal(x.peers, 4);
+  assert.equal(x.baseline.views, 13000);
+  assert.equal(x.likes, 1200 / 500000);
+  assert.equal(x.comments, 102 / 500000);
+  assert.equal(x.baseline.likes, (690 / 14000 + 580 / 11000) / 2);
+  assert.equal(x.baseline.comments, (95 / 15000 + 76 / 11000) / 2);
+  assert.equal(v.views, 14000, 'the ordinary five-upload score is unchanged');
+  rows[3].comments = null;
+  const partial = videoQuality(rows).checks[0];
+  assert.equal(partial.comments, null);
+  assert.equal(partial.high, false);
+  rows[3].likes = 25000;
+  rows[3].comments = 3600;
+  assert.deepEqual(videoQuality(rows).alerts, [], 'a breakout with proportional engagement is not suspicious');
+});
+
 test('recent comparable uploads use robust engagement, flag spikes and retain hidden counts as unknown', () => {
   const rows = videos(6);
   rows[0].duration = 'PT10S';

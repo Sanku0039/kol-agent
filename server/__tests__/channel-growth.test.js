@@ -105,6 +105,12 @@ test('B outranks A by views even when A triples its subscriber count, subject to
   record('b', 7, 14000, 65000, 2000, 400, true);
   const flagged = growth.asOf(db, 'b', at(7));
   assert.ok(flagged.alerts.includes('spike'));
+  assert.equal(flagged.checks[0].high, true);
+  assert.equal(flagged.checks[0].baseline.views, 65000);
+  record('b', 14, 16000, 80000, 2200, 430);
+  const next = growth.asOf(db, 'b', at(14));
+  assert.equal(next.prior_checks[0].id, flagged.checks[0].id);
+  assert.equal(next.potential, false);
   assert.equal(flagged.potential, false);
   record('a', 7, 50000, 40000, 900, null);
   const unknown = growth.asOf(db, 'a', at(7));

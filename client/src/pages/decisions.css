@@ -15,6 +15,7 @@
 .dc-creator summary, .dc-creator a { color: var(--accent); cursor: pointer; }
 .dc-creator details { font-size: 13px; padding-top: 6px; }
 .dc-creator form, .dc-creator details .dc-line, .dc-creator label + .dc-line { margin-top: 12px; }
+.dc-check { margin: 10px 0; padding: 10px 12px; border-left: 3px solid var(--danger); background: var(--danger-bg); border-radius: 5px; }
 .decisions .dc-risk { color: var(--danger); }
 .decisions [role=alert] { position: sticky; top: 8px; background: var(--danger-bg); padding: 10px; z-index: 1; }
 .decisions progress { width: 100%; accent-color: var(--accent); height: 9px; margin-top: 12px; }

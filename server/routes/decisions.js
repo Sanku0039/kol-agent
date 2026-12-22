@@ -5,7 +5,7 @@ const { fail, nowIso, newId, parseJson } = require('../util');
 const { listCandidates } = require('../channels');
 const { outreachEmailOf } = require('../outreach');
 const { marketOf } = require('../outreach-email');
-const { videoQuality } = require('../video-quality');
+const { videoQuality, sampleQuality } = require('../video-quality');
 const { fetchChannelEvidence } = require('../youtube-discovery');
 const { eligibility } = require('../eligibility');
 const { setSetting } = require('../settings');
@@ -53,7 +53,11 @@ async function context(db, market) {
   const gates = eligibility(db, candidates.map(c => c.id));
   const creators = candidates.map(c => {
     const gate = gates.get(c.id);
-    const { videos } = gate;
+    // Show the same quick check for older saved samples without changing
+    // their review fingerprint or requesting refreshed channel data.
+    const v = gate.videos;
+    const videos = v?.alerts?.includes('spike') && !v.checks && Array.isArray(v.sample)
+      ? { ...v, checks: sampleQuality(v.sample).checks } : v;
     const earned = gate.tier && promoted.get(c.id);
     const tier = earned ? 'P1' : gate.tier;
     const block = earned && gate.block === 'p3' ? 'advanced_review' : gate.block;
