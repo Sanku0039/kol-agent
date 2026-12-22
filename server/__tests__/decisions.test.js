@@ -266,11 +266,17 @@ test('weekly import drives adjacent eligibility before maturity and never change
   const [c] = (await get()).creators;
   await post('review', { id: c.id, fingerprint: c.fingerprint, decision: 'approve', note: 'good audience' });
   await post('limits', { monthly_cap: 200000, unit_limit: 2000, min_creators: 5 });
+  const observation = db.raw.prepare(`INSERT INTO channel_observations(channel_id,observed_at,status,subscribers,videos)
+    VALUES(?,?,'partial',?,'[]')`);
+  observation.run(c.id, '2020-02-01T00:00:00.000Z', 10000);
+  observation.run(c.id, '2099-02-01T00:00:00.000Z', 100000);
   const sign = { id: c.id, fingerprint: c.fingerprint, confirmed: true, quote: 200001, version: 0 };
   assert.equal((await post('commit', sign, 400)).code, 'OVER_BUDGET');
   await post('commit', { ...sign, quote: 60000, contact_source: 'agent' });
   assert.equal((await get()).placements[0].contact_source, 'agent');
   const snap = JSON.parse((await db.queryOne('SELECT snapshot FROM placements')).snapshot);
+  assert.equal(snap.growth.subscribers, 10000);
+  assert.equal((await get()).placements[0].signed_growth.subscribers, 10000);
   assert.equal(snap.rule_score, c.rule_score);
   assert.equal(snap.llm_score, 72);
   assert.equal(snap.weeks, 4);

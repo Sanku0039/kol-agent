@@ -252,7 +252,7 @@ async function createProposal(db, f, { author = 'human' } = {}) {
 /** A backtest whose scoring calls mostly went through, on both sides. */
 function backtestComplete(b) {
   if (!b || !b.population) return false;
-  if (b.llm_unavailable) return false;
+  if (b.llm_unavailable || (b.population.excluded_by_time > 0 && !b.population.scored_inputs)) return false;
   const n = b.population.scored_inputs || 0;
   const sides = ['candidate', 'current'].every(k => (b.errors?.[k] || 0) <= LIMITS.max_error_share * n);
   // The noise run (reports from before it existed have none).
@@ -622,34 +622,38 @@ function fieldsFromInput(input) {
   };
 }
 
-/**
- * What a channel is backtested on: the input saved when it was scored, or
- * else the text stored when it was found (description, recent titles). The
- * channel's text may have been refreshed by a later search: when its
- * updated_at is after `outcomeAt`, it is flagged (channels has no separate
- * time for the description, so a titles-only update counts too). With no
- * updated_at at all (rows migrated from the old app and not written since)
- * it can't be told: refresh_known is false.
- */
+// Even a previous deal without a settlement is an observation boundary.
+async function firstEvents(db) {
+  const { rows } = await db.query(`SELECT channel_id, MIN(at) AS at FROM (
+    SELECT channel_id, signed_at AS at FROM placements UNION ALL
+    SELECT channel_id, deal_date FROM deals UNION ALL
+    SELECT channel_id, sent_at FROM emails
+  ) WHERE channel_id IS NOT NULL AND at IS NOT NULL GROUP BY channel_id`);
+  return new Map(rows.map(r => [r.channel_id, r.at]));
+}
+
+// Replay only information available strictly before first contact or signing.
+// For date-only agreements the cutoff is the start of that day in UTC.
 async function frozenInput(db, channelId, outcomeAt) {
-  const h = await db.queryOne(
-    "SELECT input, scored_at FROM score_history WHERE channel_id = ? AND input IS NOT NULL AND status = 'done' ORDER BY id DESC LIMIT 1", [channelId]
-  );
-  const saved = h ? fieldsFromInput(parseJson(h.input, null)) : null;
-  if (saved) return { fields: saved, source: 'saved_input', titles: saved.recent_titles.length > 0,
-    refreshed: !!(outcomeAt && h.scored_at > outcomeAt), refresh_known: !!h.scored_at };
+  const cutoff = Date.parse(outcomeAt);
+  if (!Number.isFinite(cutoff)) return null;
+  const rows = (await db.query(`SELECT input,scored_at,score,prompt_version FROM score_history
+    WHERE channel_id=? AND status='done' AND backfilled=0 AND input IS NOT NULL
+    AND julianday(scored_at)<julianday(?) ORDER BY julianday(scored_at) DESC,id DESC`, [channelId, outcomeAt])).rows;
+  for (const h of rows) {
+    const fields = fieldsFromInput(parseJson(h.input));
+    if (fields) return { fields, source: 'saved_input', titles: fields.recent_titles.length > 0,
+      stored: { score: h.score, prompt_version: h.prompt_version }, at: h.scored_at, refreshed: false, refresh_known: true };
+  }
   const c = await db.queryOne('SELECT * FROM channels WHERE id = ?', [channelId]);
-  if (!c) return null;
+  if (!c || !(Date.parse(c.updated_at) < cutoff) || !(Date.parse(c.created_at) < cutoff)) return null;
   const titles = parseJson(c.recent_titles, []) || [];
   return {
     fields: {
       channel_name: c.name, channel_url: c.url, country: c.country, subscribers: c.subscribers, avg_views: c.avg_views,
       description: c.description || '', recent_titles: titles, relevance_score: c.rule_score || 0, fit_reasons: parseJson(c.fit_reasons, []) || [],
     },
-    source: 'channel_row',
-    titles: titles.length > 0,
-    refreshed: !!(outcomeAt && c.updated_at && c.updated_at > outcomeAt),
-    refresh_known: !!c.updated_at,
+    source: 'channel_row', titles: titles.length > 0, at: c.updated_at, refreshed: false, refresh_known: true,
   };
 }
 
@@ -686,16 +690,19 @@ async function runBacktest(deps, id, { splitAt = null, maxUsd = null, now = new 
   const note = (cid, at) => { if (!outcomeAt.has(cid) || at < outcomeAt.get(cid)) outcomeAt.set(cid, at); };
   for (const d of data.deals) note(d.channel_id, d.date);
   for (const e of data.sent) note(e.channel_id, e.sent_at);
-  const ids = [...outcomeAt.keys()];
+  const limits = await firstEvents(db);
+  for (const [id, at] of limits) if (outcomeAt.has(id)) note(id, at);
   const inputs = new Map();
-  for (const cid of ids) {
+  for (const cid of outcomeAt.keys()) {
     const f = await frozenInput(db, cid, outcomeAt.get(cid));
     if (f) inputs.set(cid, f);
   }
 
-  // The scores in use; their tiers stratify the noise sample.
-  const stored = new Map((await db.query("SELECT channel_id, score, prompt_version FROM scores WHERE status = 'done' AND score IS NOT NULL")).rows
-    .filter(r => outcomeAt.has(r.channel_id)).map(r => [r.channel_id, r]));
+  const ids = [...inputs.keys()];
+  data.deals = data.deals.filter(d => inputs.has(d.channel_id));
+  data.sent = data.sent.filter(e => inputs.has(e.channel_id));
+  // Use the historical score from the same input, including for stratification.
+  const stored = new Map(ids.filter(cid => inputs.get(cid).stored?.score != null).map(cid => [cid, inputs.get(cid).stored]));
   const noiseSample = stratifiedSample(
     new Map([...inputs.keys()].map(cid => [cid, stored.has(cid) ? tierOf(stored.get(cid).score) : 'none'])),
     LIMITS.noise_sample, seedOf(`${p.version}|noise`, LIMITS.seed)
@@ -795,6 +802,7 @@ async function runBacktest(deps, id, { splitAt = null, maxUsd = null, now = new 
     population: {
       channels: ids.length,
       scored_inputs: inputs.size,
+      excluded_by_time: outcomeAt.size - inputs.size,
       deals: data.deals.length,
       sent: data.sent.length,
       inputs_saved: flags.filter(f => f.source === 'saved_input').length,
@@ -822,7 +830,7 @@ async function runBacktest(deps, id, { splitAt = null, maxUsd = null, now = new 
     model,
     notes: [
       'no_youtube_calls: every input is text stored before the backtest',
-      'current is re-scored on the same inputs, so the comparison is the prompt alone; current_stored is the score in use',
+      'current is re-scored on the same inputs, so the comparison is the prompt alone; current_stored is the paired score recorded before first contact or signing',
       ...(flags.some(f => f.source === 'channel_row') ? ['history_inputs: channels without a saved input are scored on their stored description and video titles only'] : []),
       ...(flags.some(f => !f.titles) ? ['some inputs have no video titles: description only'] : []),
       ...(flags.some(f => f.refreshed) ? ['history_inputs_may_have_been_refreshed: channels.updated_at is later than the outcome for some; channels keeps no separate time for the description, so a titles-only update counts too'] : []),
@@ -877,8 +885,21 @@ async function calibrationReport(db, { splitAt = null, now = new Date() } = {}) 
   const params = await ra.analysisParams(db, { bootstrap_iterations: 200 });
   const data = await ra.loadData(db);
   const split = splitAt || (await backtestData(db, { now })).split_at;
-  data.deals = data.deals.filter(d => d.deal_date && d.deal_date < split);
-  data.emails = data.emails.filter(e => !e.sent_at || e.sent_at.slice(0, 10) < split);
+  const first = await firstEvents(db);
+  const historical = new Map();
+  for (const [id, at] of first) {
+    if (at.slice(0, 10) >= split) continue;
+    const f = await frozenInput(db, id, at);
+    if (f) historical.set(id, { tier: tierOf(f.stored?.score ?? f.fields.relevance_score),
+      tier_source: f.stored?.score == null ? 'rule' : 'ai', prompt_version: f.stored?.prompt_version || null });
+  }
+  data.deals = data.deals.filter(d => d.deal_date && d.deal_date < split && historical.has(d.channel_id))
+    .map(d => ({ ...d, tier_at_signing: historical.get(d.channel_id).tier }));
+  data.emails = data.emails.filter(e => e.sent_at && e.sent_at.slice(0, 10) < split && historical.has(e.channel_id));
+  const contacted = new Set(data.emails.map(e => e.channel_id));
+  data.channels = data.channels.filter(c => historical.has(c.id)).map(c => ({
+    ...c, ...historical.get(c.id), has_email: contacted.has(c.id),
+  }));
   const a = ra.analyze(data, params);
   const pick = (t) => ({
     found: t.funnel.found, with_email: t.funnel.with_email, sent: t.funnel.sent,

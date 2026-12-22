@@ -216,6 +216,10 @@ DeepSeek 会自动缓存提示词的前缀，命中缓存的输入 token 价格�
 
 新增 `creator_advancements`，按市场、目标和频道唯一保存晋升时间、三次结算证据、各期同行中位数和成本上限。迁移本身不晋升博主，不修改历史合作、原评分、发信配置或试投账目。晋升从下一次符合条件的风控检查生效。详见[合作决策](creator-decisions.md)。
 
+## 第 12 版　频道周检
+
+`channel_observations` 按频道和实际采集时间追加订阅量、频道 ID、播放中位数、视频明细和采集状态。迁移不回填历史周检，不修改已签约记录。下一次正常启动后，配置密钥并开启后台任务的服务开始[分批采集](creator-decisions.md)。
+
 ## 通用邮箱过滤（不改表结构）
 
 - `customercare@`、`support@`、`info@`、`help@`、`noreply@`、`no-reply@` 这类通用邮箱不再当作博主邮箱，另存在联系方式的 `generic_emails` 里。只看 @ 前面的完整名字：`info.creator@` 仍算博主自己的。

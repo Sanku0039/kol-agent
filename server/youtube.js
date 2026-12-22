@@ -97,6 +97,11 @@ function createYouTube({ apiKey, quota, fetchImpl = fetch }) {
     return out;
   }
 
+  async function channelByHandle(handle) {
+    const data = await call('channels', { part: 'statistics,contentDetails', forHandle: handle });
+    return data.items?.[0] || null;
+  }
+
   /** Newest uploads in a playlist (title + description per video). */
   async function playlistItems(playlistId, maxResults = 8) {
     const data = await call('playlistItems', { part: 'snippet', playlistId, maxResults: Math.min(50, maxResults) });
@@ -135,7 +140,7 @@ function createYouTube({ apiKey, quota, fetchImpl = fetch }) {
     return out;
   }
 
-  return { isConfigured, search, searchPage, channels, playlistItems, videoChannels, videoStats, quota };
+  return { isConfigured, search, searchPage, channels, channelByHandle, playlistItems, videoChannels, videoStats, quota };
 }
 
 module.exports = { createYouTube };

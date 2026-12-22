@@ -3,7 +3,7 @@
 const { nowIso, parseJson } = require('./util');
 const { median } = require('./video-quality');
 const { notify } = require('./policy-notices');
-const METRICS = ['views', 'like_rate', 'comment_rate', 'confidence', 'subscribers'];
+const METRICS = ['views', 'like_rate', 'comment_rate', 'confidence', 'subscribers', 'subscriber_growth', 'view_growth'];
 
 function existing(db, market, goal) {
   const rows = db.raw.prepare('SELECT * FROM creator_advancements WHERE market=? AND goal=?').all(market, goal);
@@ -94,6 +94,11 @@ function patterns(db, market, goal, weeks) {
     const v = s.videos?.sample?.length === 5 && !s.videos.alerts?.length ? s.videos : {};
     const features = { views: v.views, like_rate: v.likes, comment_rate: v.comments,
       confidence: v.confidence, subscribers: s.subscribers };
+    if (s.growth?.at <= group[0].signed_at) {
+      features.subscribers = s.growth.subscribers ?? s.subscribers;
+      features.subscriber_growth = s.growth.subscriber_growth;
+      features.view_growth = s.growth.view_growth;
+    }
     if (typeof s.keyword === 'string') features.keyword = s.keyword.trim().toLowerCase();
     (promoted.has(id) ? winners : peers).push(features);
   }

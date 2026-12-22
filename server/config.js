@@ -21,7 +21,7 @@ function loadConfig(overrides = {}, env = process.env) {
     sessionSecret: str('SESSION_SECRET'),
     mailboxKey: str('MAILBOX_ENCRYPTION_KEY'),
     // keyLabel: what quota_ledger.key_id records (default: a short hash of the key)
-    youtube: { apiKey: str('YOUTUBE_API_KEY'), dailyQuota: int('YOUTUBE_QUOTA_DAILY', 10000), keyLabel: str('YOUTUBE_KEY_LABEL') },
+    youtube: { growthQuota: Math.max(0, int('YOUTUBE_GROWTH_DAILY', 1000)), apiKey: str('YOUTUBE_API_KEY'), dailyQuota: int('YOUTUBE_QUOTA_DAILY', 10000), keyLabel: str('YOUTUBE_KEY_LABEL') },
     llm: {
       apiKey: str('OPENAI_API_KEY'),
       baseUrl: str('OPENAI_BASE_URL', 'https://api.deepseek.com/v1').replace(/\/+$/, ''),

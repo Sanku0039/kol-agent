@@ -77,7 +77,9 @@ function createQuota({ db, dailyLimit = 10000, cap = () => null, now = () => new
     const used = usedOn.get(pacificDay(now())).used;
     const cost = costOf(endpoint, count);
     const max = limit();
-    return { allowed: used + cost <= max, used, cost, dailyLimit: max };
+    const tag = tags.getStore();
+    const withinRun = tag?.runLimit == null || (tag.runId && runUsed(tag.runId) + cost <= tag.runLimit);
+    return { allowed: !!withinRun && used + cost <= max, used, cost, dailyLimit: max };
   }
 
   function record(endpoint, count = 1) {

@@ -13,6 +13,7 @@ const { analysisParams } = require('../roi-analysis');
 const { currentRates } = require('../fx');
 const rank = require('../ranking');
 const advancement = require('../creator-advancement');
+const growth = require('../channel-growth');
 const scoreMix = require('../score-mix');
 const policy = require('../cost-policy');
 const weekly = require('../weekly-feedback');
@@ -95,7 +96,7 @@ async function dashboard(db, market, config) {
     const last = feedback?.periods.at(-1);
     const linked = p.deal_id && !feedback?.stale && last?.users != null && last.cost > 0
       ? [{ id: p.deal_id, deal_date: last.date, users: last.users, cost: last.cost }] : [];
-    return { ...p, feedback, contact_source: parseJson(snapshot)?.contact_source || 'unknown', promotion: parseJson(p.promotion), origin: parseJson(snapshot)?.origin,
+    return { ...p, feedback, signed_growth: parseJson(snapshot)?.growth, contact_source: parseJson(snapshot)?.contact_source || 'unknown', promotion: parseJson(p.promotion), origin: parseJson(snapshot)?.origin,
       choices: p.settled_at || p.deal_id ? [] : choices.filter(d => weekly.matches(d, p)),
       imports: p.settled_at ? [] : p.deal_id ? linked :
         matchingDeals(imported, p).map(({ id, deal_date, cost, users }) => ({ id, deal_date, cost, users })) };
@@ -114,6 +115,7 @@ async function dashboard(db, market, config) {
     FROM sampled s LEFT JOIN emails e ON e.channel_id=s.channel_id AND e.sent_at>=s.sampled_at`).get(market);
   return { ...ctx, creators, placements, funnel,
     p3_learning: advancement.patterns(db, market, ctx.goal, ctx.weeks),
+    growth: growth.report(db, market, nowIso()),
     policy: { ...policy.report(db, market, ctx.goal), lark: notices.configured(config) },
     pool: ctx.creators.filter(canSample).length,
     incomplete: ctx.creators.filter(c => c.block === 'incomplete').length };
@@ -147,6 +149,7 @@ function commit(db, ctx, c, body) {
   const source = body.contact_source ?? 'unknown';
   check(['agent', 'manual', 'unknown'].includes(source), 'SOURCE', 'Choose a contact source');
   const snapshot = JSON.stringify({ keyword, contact_source: source, features: c.features, score: c.score, fit: c.fit, videos: c.videos,
+    growth: growth.asOf(db, c.id, signed), titles: c.titles,
     weeks, subscribers: c.subscribers, rule_score: c.rule_score, llm_score: c.llm_score, rule_weight: c.rule_weight,
     ...policy.lineage(db, c.id, c.tier),
     ...(c.advancement ? { origin: 'P3', advancement: c.advancement.at }

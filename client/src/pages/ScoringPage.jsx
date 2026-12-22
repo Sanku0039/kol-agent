@@ -55,7 +55,7 @@ function BacktestReport({ b, complete, t }) {
       <div style={{ color: 'var(--text-secondary)' }}>{t('scoring.population', {
         channels: b.population.channels, deals: h?.deals ?? 0, sent: h?.sent ?? 0,
         saved: b.population.inputs_saved, row: b.population.inputs_from_channel_row, notitles: b.population.inputs_without_titles, refreshed: b.population.inputs_maybe_refreshed,
-      })}{b.population.inputs_refresh_unknown != null && ` ${t('scoring.refresh_states', { yes: b.population.inputs_maybe_refreshed, no: b.population.inputs_not_refreshed, unknown: b.population.inputs_refresh_unknown })}`}</div>
+      })}{b.population.excluded_by_time != null ? ' ' + t('scoring.cutoff', { count: b.population.excluded_by_time }) : b.population.inputs_refresh_unknown != null && ` ${t('scoring.refresh_states', { yes: b.population.inputs_maybe_refreshed, no: b.population.inputs_not_refreshed, unknown: b.population.inputs_refresh_unknown })}`}</div>
       {h && h.sent_before != null && (
         <div style={{ color: 'var(--text-secondary)' }}>{t('scoring.reply_sources', { date: b.reply_verification?.compare_before, before: h.sent_before, legacy: h.sent_legacy ?? h.sent - (h.sent_verified || 0), synced: h.sent_synced ?? h.sent_verified ?? 0 })}</div>
       )}

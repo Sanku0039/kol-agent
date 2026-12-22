@@ -250,7 +250,7 @@ export default function DecisionsPage() {
   const shown = groups[tab]?.filter(c => c.name.toLowerCase().includes(query.trim().toLowerCase()));
   const tabs = {
     rank: t('候选排序', 'Ranking'), review: t('待复核', 'Review'), held: t('已拦截', 'Held'),
-    controls: t('成本风控', 'Cost controls'),
+    potential: t('潜力博主', 'Growth watch'), controls: t('成本风控', 'Cost controls'),
     deals: t('预算与结算', 'Budget & results'), weights: t('权重学习', 'Learning'),
   };
   return <div className="page-container decisions">
@@ -290,6 +290,7 @@ export default function DecisionsPage() {
         {!shown.length && <p>{t('暂无匹配的博主', 'No matching creators')}</p>}
         {shown.length > limit && <button className={secondary} onClick={() => setLimit(limit + 10)}>{t('加载更多', 'Load more')}</button>}
       </section>}
+      {tab === 'potential' && <GrowthWatch rows={data.growth || []} t={t} query={query} setQuery={setQuery} limit={limit} setLimit={setLimit} />}
       {tab === 'deals' && <>
         <Trial data={data} act={act} t={t} />
         <section className="card"><h3 className="section-title">{t('合作记录', 'Placements')} · {data.placements.length}</h3>
@@ -333,11 +334,49 @@ export default function DecisionsPage() {
   </div>;
 }
 
+function Observation({ row, t }) {
+  if (!row.at) return <span>{t('等待首次周检', 'Awaiting first check')}</span>;
+  const display = n => n == null ? '—' : n.toLocaleString();
+  return <>
+    <div className="dc-line dc-stats">
+      <span>{row.at.slice(0, 10)}</span>
+      <span>{t('订阅', 'Subscribers')} {display(row.subscribers)} · {percent(row.subscriber_growth)}</span>
+      <span>{t('播放中位数', 'Median views')} {display(row.median_views)} · {percent(row.view_growth)}</span>
+      {row.potential && <strong>{t('两项均增长', 'Both rising')}</strong>}
+      {row.status === 'failed' && <span>{t('读取失败，稍后重试', 'Read failed. Retry pending.')}</span>}
+      {row.status === 'unavailable' && <span>{t('频道不可用', 'Channel unavailable')}</span>}
+    </div>
+    {row.videos?.length > 0 && <details>
+      <summary>{t('最近视频播放量', 'Recent video views')} · {row.videos.length}/5</summary>
+      {row.videos.map(v => <div className="dc-line" key={v.id}>
+        <a href={'https://www.youtube.com/watch?v=' + encodeURIComponent(v.id)} target="_blank" rel="noreferrer">{v.published.slice(0, 10)} · {v.id}</a>
+        <span>{display(v.views)}</span>
+      </div>)}
+    </details>}
+  </>;
+}
+
+function GrowthWatch({ rows, t, query, setQuery, limit, setLimit }) {
+  const filtered = rows.filter(r => r.name.toLowerCase().includes(query.trim().toLowerCase()));
+  return <section className="card">
+    <div className="dc-line">
+      <h3 className="section-title">{t('每周增长观察', 'Weekly growth')} · {rows.filter(r => r.potential).length}/{rows.length} {t('两项均增长', 'both rising')}</h3>
+      <input className="form-input" placeholder={t('查找博主', 'Find creator')} value={query} onChange={e => setQuery(e.target.value)} />
+    </div>
+    <p className="section-hint">{t('比较相邻两周的订阅量和最近五条视频的播放中位数。两项都增长时优先展示。首周或数据不足时增长率留空。周检不会修改过去的评分和合作记录。', 'Compare subscribers and median views on the latest five uploads each week. Creators growing on both measures appear first. Missing comparisons are blank. Earlier scores and commitments remain unchanged.')}</p>
+    {filtered.slice(0, limit).map(r => <article className="dc-creator" key={r.id}>
+      <b>{r.name}</b><Observation row={r} t={t} />
+    </article>)}
+    {filtered.length > limit && <button className={secondary} onClick={() => setLimit(limit + 10)}>{t('加载更多', 'Load more')}</button>}
+  </section>;
+}
+
 function AdvancementReport({ info, t }) {
   const labels = {
     views: t('播放量', 'Views'), like_rate: t('点赞率', 'Like rate'), comment_rate: t('评论率', 'Comment rate'),
     confidence: t('数据可信度', 'Confidence'), subscribers: t('订阅数', 'Subscribers'),
-    keyword: t('首次发现词', 'Discovery keyword'),
+    keyword: t('首次发现词', 'Discovery keyword'), subscriber_growth: t('订阅周增幅', 'Subscriber growth'),
+    view_growth: t('播放周增幅', 'View growth'),
   };
   return <div className="dc-creator">
     <strong>{t('P3 晋升 P1', 'P3 to P1')} · {info.promoted}</strong>
@@ -409,6 +448,9 @@ function Placement({ p, act, t }) {
       {p.settled_at ? <span>{t('已结算', 'Settled')} {money(p.cost)} · {growth ? p.users : p.views}</span>
         : <span>{t('观察截止', 'Matures')} {new Date(p.due_at).toLocaleString()}</span>}
     </div>
+    {p.signed_growth && <details><summary>{t('签约时可见的周检数据', 'Weekly data available at signing')}</summary>
+      <Observation row={p.signed_growth} t={t} />
+    </details>}
     {p.settled_at && p.contribution != null && <p>{t('合作利润', 'Contribution after creator cost')} {money(p.contribution - p.cost)} · ROI {percent((p.contribution - p.cost) / p.cost)}</p>}
     <Weekly p={p} act={act} t={t} />
     {!p.settled_at && Date.parse(p.due_at) <= Date.now() && <form className="dc-line" onSubmit={submit}>

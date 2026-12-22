@@ -96,6 +96,23 @@ test('weekly recovery appears before a final settlement can be confirmed', async
   expect(screen.queryByText('Settle')).toBeNull();
 });
 
+test('weekly watch distinguishes rising channels and missing evidence from signed observations', async () => {
+  const row = { ...creator, status: 'ok', at: '2026-01-15', potential: true, subscribers: 11000,
+    median_views: 3500, subscriber_growth: 0.1, view_growth: 0.4 };
+  show({ ...base, growth: [row, { id: 'x', name: 'Pending' }],
+    placements: [{ ...creator, goal: 'growth', settled_at: '2026-01-13', signed_growth: {
+      at: '2026-01-08', status: 'ok', subscribers: 10000, median_views: 2500,
+    } }] });
+  fireEvent.click(await screen.findByText('Growth watch'));
+  expect(screen.getByText('Both rising')).toBeVisible();
+  expect(screen.getByText(/Subscribers.*10.00%/)).toBeVisible();
+  expect(screen.getByText('Awaiting first check')).toBeVisible();
+  fireEvent.click(screen.getByText('Budget & results'));
+  fireEvent.click(screen.getByText('Weekly data available at signing'));
+  expect(screen.getByText('2026-01-08')).toBeVisible();
+  expect(screen.queryByText('2026-01-15')).toBeNull();
+});
+
 test('earned P1 shows all three comparisons and aggregated learning, without another P3 trial', async () => {
   const advancement = { at: '2025-03-30', checks: [1, 2, 3].map(id => ({
     id, at: '2025-0' + id + '-28', per100: 12, median: 8, peers: 5, limit: 2000,

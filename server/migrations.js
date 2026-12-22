@@ -425,6 +425,15 @@ function v11(raw) {
   )`);
 }
 
+function v12(raw) {
+  raw.exec(`CREATE TABLE channel_observations (
+    channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+    observed_at TEXT NOT NULL, youtube_id TEXT, status TEXT NOT NULL,
+    subscribers INTEGER, median_views REAL, videos TEXT NOT NULL,
+    PRIMARY KEY(channel_id, observed_at)
+  )`);
+}
+
 const MIGRATIONS = [
   { version: 2, name: 'roi-feedback lineage and ledgers', up: v2 },
   { version: 3, name: 'channel queue and quota key', up: v3 },
@@ -436,6 +445,7 @@ const MIGRATIONS = [
   { version: 9, name: 'weekly feedback and policy controls', up: v9 },
   { version: 10, name: 'settlement contribution', up: v10 },
   { version: 11, name: 'creator advancements', up: v11 },
+  { version: 12, name: 'weekly channel observations', up: v12 },
 ];
 const LATEST = MIGRATIONS[MIGRATIONS.length - 1].version;
 
