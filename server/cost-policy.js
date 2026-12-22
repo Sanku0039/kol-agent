@@ -6,6 +6,7 @@ const { notify } = require('./policy-notices');
 const { money } = require('./trial-batches');
 const rank = require('./ranking');
 const weekly = require('./weekly-feedback');
+const loss = require('./loss-budget');
 
 const month = () => nowIso().slice(0, 7);
 const ruleFor = (db, market, goal) => db.raw.prepare('SELECT * FROM cost_rules WHERE market=? AND goal=?').get(market, goal);
@@ -41,6 +42,9 @@ function resume(db, market, goal, id, reason) {
   if (!reason || !Number.isSafeInteger(id) || (b && b.reserved > b.monthly_cap)) {
     throw fail('REVIEW', 'Resolve any budget overrun and record a restart reason');
   }
+  const incident = db.raw.prepare('SELECT scope FROM cost_holds WHERE id=? AND market=? AND goal=?').get(id,market,goal);
+  if (incident?.scope === 'loss' && !loss.report(db,market,goal)?.available)
+    throw fail('REVIEW','Resolve the loss overrun before resuming');
   const r = db.raw.prepare(`UPDATE cost_holds SET resumed_at=?, reason=?
     WHERE id=? AND market=? AND goal=? AND resumed_at IS NULL`).run(nowIso(), reason, id, market, goal);
   if (!r.changes) throw fail('STALE', 'Refresh the alert', 409);
@@ -65,6 +69,7 @@ function gateFor(db, market) {
   const holds = new Set(holdsFor(db, market, goal).map(r => r.scope));
   const promoted = require('./creator-advancement').existing(db, market, goal);
   const b = budget(db, market, goal);
+  const lossBudget = loss.report(db,market,goal);
   const paused = new Set();
   const flagged = new Set();
   const seen = new Set();
@@ -79,6 +84,7 @@ function gateFor(db, market) {
   return (id, tier) => {
     if (flagged.has(id)) return 'promotion_warning';
     if (paused.has(id)) return 'creator_cost';
+    if (holds.has('loss') || lossBudget?.available === 0) return 'loss_cap';
     if (b?.remaining === 0) return 'monthly_cap';
     if (!holds.size) return null;
     if (promoted.has(id) && ['P3', 'P1', 'P3>P1'].some(scope => holds.has(scope))) return 'cost_hold';
@@ -198,10 +204,11 @@ async function monitor(db, rule, placements) {
 async function cycle(db, market) {
   return db.transaction(async tx => {
     const rows = tx.raw.prepare('SELECT * FROM placements WHERE market=?').all(market);
-    if (!rows.length) return;
     const rules = tx.raw.prepare('SELECT * FROM cost_rules WHERE market=?').all(market);
     weekly.refresh(tx, market, rows, rules.find(r => r.goal === 'growth')?.unit_limit);
-    for (const rule of rules) await monitor(tx, rule, rows);
+    for (const {goal} of tx.raw.prepare('SELECT goal FROM loss_rules WHERE market=?').all(market))
+      loss.refresh(tx,market,goal,rows);
+    if (rows.length) for (const rule of rules) await monitor(tx, rule, rows);
   });
 }
 
@@ -217,7 +224,7 @@ function report(db, market, goal) {
   }
   const notices = db.raw.prepare(`SELECT id,level,message,at,sent_at,error,attempts FROM policy_notices
     WHERE market=? OR market IS NULL ORDER BY rowid DESC LIMIT 20`).all(market);
-  return { rule, results, notices, holds: holdsFor(db, market, goal).map(h => ({ ...h, evidence: parseJson(h.evidence) })) };
+  return { rule, loss:loss.report(db,market,goal), results, notices, holds: holdsFor(db, market, goal).map(h => ({ ...h, evidence: parseJson(h.evidence) })) };
 }
 
 // Also pick up weekly rows written by an external import process.

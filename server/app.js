@@ -23,6 +23,9 @@ function createApp(deps) {
 
   const api = express.Router();
   api.use(auth.requireAuth);
+  api.use('/blind',require('./routes/blind')(deps));
+  api.use((req,res,next) => req.user.role === 'negotiator'
+    ? res.status(403).json({code:'FORBIDDEN',error:'Negotiations only'}) : next());
   for (const mount of deps.routes || []) api.use(mount.path, mount.router);
   app.use('/api', api);
   app.use('/api', (req, res) => res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' }));

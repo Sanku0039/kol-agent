@@ -52,6 +52,9 @@ const qs = (o) => {
 
 export const api = {
   trackProfile: (market, body) => request('/decisions/' + market + '/profile', { method: 'POST', body }),
+  blind: market => request('/blind/' + market),
+  recordBlind: (market, body) => request('/blind/' + market, { method: 'POST', body }),
+  lossEstimate: (market, body) => request('/decisions/' + market + '/estimate', { method: 'POST', body }),
   decisions: market => request('/decisions/' + market),
   trackVideo: (market, body) => request('/decisions/' + market + '/video', { method: 'POST', body }),
   refreshCreator: (market, body) => request('/decisions/' + market + '/refresh', { method: 'POST', body }),

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { useI18n } from '../i18n';
+import { BlindAdmin, LossControls, Forecast, forecastFields } from './Negotiations';
 import TrackPanel, { trackName } from './TrackPanel';
 import './decisions.css';
 
@@ -11,7 +12,7 @@ const primary = 'btn btn-primary btn-sm';
 const secondary = 'btn btn-secondary btn-sm';
 const danger = 'btn btn-danger btn-sm';
 
-const holds = ['track_budget','pilot_budget','reserve','reserve_budget','promotion_warning', 'paused', 'rejected', 'cost_hold', 'monthly_cap', 'creator_cost'];
+const holds = ['loss_cap','blind','track_budget','pilot_budget','reserve','reserve_budget','promotion_warning', 'paused', 'rejected', 'cost_hold', 'monthly_cap', 'creator_cost'];
 
 function Controls({ data, act, t }) {
   const { rule, results, holds: incidents, notices, lark } = data.policy;
@@ -21,7 +22,7 @@ function Controls({ data, act, t }) {
     const f = new FormData(e.target);
     act({ action: 'limits', monthly_cap: cents(f.get('cap')), unit_limit: cents(f.get('limit')), min_creators: Number(f.get('n')) });
   }
-  const scope = key => key === 'all' ? t('整体', 'Overall') : key === 'budget' ? t('预算', 'Budget') : key.replace('>', ' → ');
+  const scope = key => key === 'loss' ? t('亏损','Loss') : key === 'all' ? t('整体', 'Overall') : key === 'budget' ? t('预算', 'Budget') : key.replace('>', ' → ');
   const level = { small: t('小', 'Small'), medium: t('中', 'Medium'), large: t('大', 'Large'), critical: t('紧急', 'Urgent') };
   return <>
     <section className="card">
@@ -47,6 +48,7 @@ function Controls({ data, act, t }) {
         <button className={secondary}>{t('复核后恢复', 'Resume after review')}</button>
       </form>)}
     </section>
+    <LossControls data={data} act={act} t={t}/>
     <section className="card">
       <h3 className="section-title">{t('近 90 天已结算合作', 'Settlements in the last 90 days')}</h3>
       {!results.length && <p className="section-hint">{t('设置规则后，在这里查看同期分组数据。', 'Set limits to see comparable cohorts here.')}</p>}
@@ -131,17 +133,24 @@ function SpikeChecks({ checks, t, date }) {
 function Creator({ c, data, t, act }) {
   const [note, setNote] = useState('');
   const [clear, setClear] = useState(false);
-  const [quote, setQuote] = useState('');
+  const agreement = data.blind?.cases.find(r=>r.channel_id===c.id && r.state==='agreed' && !r.placement_id);
+  const waiting = c.strategy?.arm==='blind' && !agreement;
+  const [price, setQuote] = useState('');
+  const quote = agreement ? String(agreement.agreed/100) : price;
+  const [forecast,setForecast] = useState({reward:'',users:'',unit:''});
+  const insured = !!data.policy?.loss;
+  const estimated = cents(quote) + (insured ? cents(forecast.reward) : 0);
   const v = c.videos;
   const g = c.guidance;
-  const p3 = c.tier === 'P3';
+  const p3 = c.tier === 'P3' || !!agreement;
   const b = data.batch;
-  const withinCap = !data.policy?.rule || data.policy.rule.remaining >= cents(quote);
-  const withinReserve = !c.reserve || cents(quote) <= c.reserve.remaining;
-  const withinTrack = !c.strategy || cents(quote) <= c.strategy.remaining;
-  const canCommit = withinCap && withinTrack && withinReserve && (!p3 || (b?.goal === data.goal && b?.status === 'open' && b.remaining >= cents(quote)));
+  const withinCap = !data.policy?.rule || data.policy.rule.remaining >= estimated;
+  const withinReserve = !c.reserve || estimated <= c.reserve.remaining;
+  const withinTrack = !c.strategy || estimated <= c.strategy.remaining;
+  const canCommit = withinCap && withinTrack && withinReserve && (!p3 || (b?.goal === data.goal && b?.status === 'open' && b.remaining >= estimated));
   const review = decision => act({ action: 'review', id: c.id, fingerprint: c.fingerprint, note, decision, false_positive: clear });
   const reasons = {
+    loss_cap: t('亏损额度不足或已暂停','Loss budget exhausted or paused'), blind: t('独立谈判中','Blinded negotiation'),
     track_budget: t('赛道预算已用完','Track budget exhausted'), pilot_budget: t('等待 P3 批次','Awaiting P3 batch'),
     sample: t('抽样复核', 'Blind sample'), brand_safety: t('品牌安全', 'Brand safety'), anomaly: t('互动异常', 'Unusual engagement'),
     reserve: t('暂拒合作', 'On reserve'), reserve_budget: t('等待可用的 P3 试投预算', 'Awaiting P3 pilot budget'),
@@ -224,22 +233,24 @@ function Creator({ c, data, t, act }) {
         <button className={danger} disabled={!note.trim()} onClick={() => review('reject')}>{t('拒绝并撤下待发邮件', 'Reject and cancel scheduled email')}</button>
       </div>
     </details>}
-    {!c.block && g && <details><summary>{t('谈判参考与合作登记', 'Negotiation and commitment')}</summary>
+    {!c.block && waiting && <p className="dc-stats">{t('仅在人工谈妥后可登记。请在独立议价页查看进度。','Agreement required. See the negotiation study for progress.')}</p>}
+    {!c.block && !waiting && g && <details><summary>{t('谈判参考与合作登记', 'Negotiation and commitment')}</summary>
       <p>{t('同市场同档历史', 'Market and tier history')} · {g.n} {t('单', 'deals')} · {t('费用中位数', 'Median fee')} {money(g.median)}
         {' · '}{t('中间 50% 区间', 'Middle 50%')} {g.range?.map(money).join(' – ') ?? t('样本不足', 'Insufficient data')} · CPA {money(g.cpa)}</p>
       <p>{t('该博主已结算', 'Prior deals')} {g.prior} · CPA {money(g.previous_cpa)} · {t('有效新用户中位数', 'Median activated users')} {g.usual_users ?? '—'}</p>
-      <form onSubmit={e => { e.preventDefault(); act({ action: 'commit', id: c.id, version: c.version, advanced_at: c.advancement?.at, batch_id: b?.id, fingerprint: c.fingerprint, quote: cents(quote), contact_source: new FormData(e.target).get('source'), confirmed: true }); }}>
+      <form onSubmit={e => { e.preventDefault(); act({ action: 'commit', id: c.id, version: c.version, advanced_at: c.advancement?.at, batch_id: b?.id, fingerprint: c.fingerprint, quote: cents(quote), ...(insured ? forecastFields(forecast) : {}), contact_source: agreement ? 'manual' : new FormData(e.target).get('source'), confirmed: true }); }}>
         <div className="dc-line">
-          <label>{t('首次有效联系', 'First successful contact')} <select className="form-input" name="source" defaultValue="unknown">
+          <label>{t('首次有效联系', 'First successful contact')} <select className="form-input" name="source" disabled={!!agreement} defaultValue={agreement?"manual":"unknown"}>
             <option value="unknown">{t('待核实', 'Unverified')}</option>
             <option value="agent">Agent</option>
             <option value="manual">{t('人工', 'Manual')}</option>
           </select></label>
-          <label>{t('谈定费用', 'Agreed cost')} ¥ <input className="form-input" type="number" required min="0.01" step="0.01" value={quote} onChange={e => setQuote(e.target.value)} /></label>
-          {quote && g.usual_users > 0 && <span>{t('按历史用户量估算 CPA', 'CPA at past volume')} {money(cents(quote) / g.usual_users)}</span>}
-          {quote && data.goal === 'reach' && v?.views > 0 && <span>{t('按普通播放估算千次成本', 'Cost per 1k ordinary views')} {money(cents(quote) * 1000 / v.views)}</span>}
+          <label>{insured ? t('谈妥预付费','Agreed prepayment') : t('谈定费用', 'Agreed cost')} ¥ <input className="form-input" type="number" required min="0.01" step="0.01" readOnly={!!agreement} value={quote} onChange={e => setQuote(e.target.value)} /></label>
+          {quote && g.usual_users > 0 && <span>{t('按历史用户量估算 CPA', 'CPA at past volume')} {money(estimated / g.usual_users)}</span>}
+          {quote && data.goal === 'reach' && v?.views > 0 && <span>{t('按普通播放估算千次成本', 'Cost per 1k ordinary views')} {money(estimated * 1000 / v.views)}</span>}
         </div>
-        {g.range && cents(quote) > g.range[1] && <p className="dc-risk">{t('高于历史四分位区间，建议核对交付范围，协商置顶或二次展示。', 'Above the historical range. Check scope and discuss a pinned link or second placement.')}</p>}
+        {insured && <Forecast market={data.market} goal={data.goal} id={c.id} quote={quote} values={forecast} setValues={setForecast} t={t}/>}
+        {g.range && estimated > g.range[1] && <p className="dc-risk">{t('高于历史四分位区间，建议核对交付范围，协商置顶或二次展示。', 'Above the historical range. Check scope and discuss a pinned link or second placement.')}</p>}
         {!withinReserve && <p className="dc-risk">{t('超过该博主本批次的试投限额。', 'Over this creator’s pilot limit for the batch.')}</p>}
         {!withinTrack && <p className="dc-risk">{t('超过赛道或单人试投余额','Exceeds track or pilot balance')}</p>}
           {withinTrack && withinReserve && !canCommit && <p className="dc-risk">{!withinCap ? t('超出该市场当前目标的月预算。', 'Over the monthly market budget.') : t('缺少当前目标的 P3 批次或可用预算不足。', 'Open a matching P3 batch or check the remaining limit.')}</p>}
@@ -282,7 +293,7 @@ export default function DecisionsPage() {
       const next = await api.decisions(market);
       setData(next);
       if (body.action === 'sample' || body.action === 'track_sample') { setTab('review'); setQuery(''); setSize(1); }
-      if (body.action === 'commit') setTab('deals');
+      if (body.action === 'commit' || body.action === 'allocate_blind') setTab('deals');
     } catch (e) { setError(e.message); }
     finally { setBusy(false); }
   }
@@ -296,7 +307,7 @@ export default function DecisionsPage() {
   const shown = groups[tab]?.filter(c => c.name.toLowerCase().includes(query.trim().toLowerCase()));
   const tabs = {
     rank: t('候选排序', 'Ranking'), review: t('待复核', 'Review'), held: t('已拦截', 'Held'),
-    tracks: t('赛道策略','Tracks'), reserve: t('暂拒与试投', 'Reserve & pilots'), potential: t('潜力博主', 'Growth watch'), controls: t('成本风控', 'Cost controls'),
+    blind: t('独立议价','Blind study'), tracks: t('赛道策略','Tracks'), reserve: t('暂拒与试投', 'Reserve & pilots'), potential: t('潜力博主', 'Growth watch'), controls: t('成本风控', 'Cost controls'),
     deals: t('预算与结算', 'Budget & results'), weights: t('权重学习', 'Learning'),
   };
   return <div className="page-container decisions">
@@ -345,6 +356,7 @@ export default function DecisionsPage() {
           {data.placements.map(p => <Placement key={p.id} p={p} act={act} t={t} />)}
         </section>
       </>}
+      {tab === 'blind' && data.blind && <BlindAdmin key={market+data.goal} data={data} act={act} t={t}/>}
       {tab === 'tracks' && data.strategy && <TrackPanel key={market+data.goal+(data.strategy.plan?.revision || '')} data={data} act={act} t={t}/>}
       {tab === 'controls' && data.policy && <Controls key={market + data.goal} data={data} act={act} t={t} />}
       {tab === 'weights' && <section className="card">

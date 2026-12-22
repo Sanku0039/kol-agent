@@ -463,6 +463,34 @@ function v14(raw) {
   `);
 }
 
+function v15(raw) {
+  raw.exec(`
+    CREATE TABLE loss_rules (
+      market TEXT NOT NULL, goal TEXT NOT NULL, cap INTEGER NOT NULL, buffer INTEGER NOT NULL,
+      stage TEXT NOT NULL, competition TEXT NOT NULL, minimum INTEGER NOT NULL, started TEXT NOT NULL,
+      PRIMARY KEY(market,goal)
+    );
+    CREATE TABLE loss_forecasts (
+      placement_id TEXT NOT NULL REFERENCES placements(id), week INTEGER NOT NULL,
+      at TEXT NOT NULL, base INTEGER NOT NULL, reserved INTEGER NOT NULL, data TEXT NOT NULL,
+      PRIMARY KEY(placement_id,week)
+    );
+    CREATE TABLE blind_cases (
+      id TEXT PRIMARY KEY, cohort TEXT NOT NULL, channel_id TEXT NOT NULL REFERENCES channels(id),
+      market TEXT NOT NULL, goal TEXT NOT NULL, position INTEGER NOT NULL,
+      terms TEXT NOT NULL, followups INTEGER NOT NULL, weeks INTEGER NOT NULL,
+      original REAL NOT NULL, tier TEXT NOT NULL, created_at TEXT NOT NULL,
+      UNIQUE(market,goal,channel_id)
+    );
+    CREATE TABLE negotiation_rounds (
+      case_id TEXT NOT NULL REFERENCES blind_cases(id), round INTEGER NOT NULL CHECK(round IN (1,2)),
+      state TEXT NOT NULL, position INTEGER NOT NULL, first_offer INTEGER, asking INTEGER, agreed INTEGER,
+      followups INTEGER NOT NULL DEFAULT 0, reason TEXT, contacted_at TEXT, finished_at TEXT, operator TEXT,
+      PRIMARY KEY(case_id,round)
+    );
+  `);
+}
+
 const MIGRATIONS = [
   { version: 2, name: 'roi-feedback lineage and ledgers', up: v2 },
   { version: 3, name: 'channel queue and quota key', up: v3 },
@@ -477,6 +505,7 @@ const MIGRATIONS = [
   { version: 12, name: 'weekly channel observations', up: v12 },
   { version: 13, name: 'creator reserve', up: v13 },
   { version: 14, name: 'track strategy and trials', up: v14 },
+  { version: 15, name: 'blind negotiations and loss reserves', up: v15 },
 ];
 const LATEST = MIGRATIONS[MIGRATIONS.length - 1].version;
 

@@ -32,10 +32,11 @@ function assess(r) {
   if (r.allocation?.pilot && !risk && !incomplete && tier && decision !== 'reject') {
     if (decision !== 'approve') block = videos?.alerts?.length ? 'anomaly' : 'sample';
   }
-  return { tier:r.allocation?.pilot && tier ? 'P3' : tier, risk, trial, incomplete, videos, decision, fingerprint, block, attempts: r.attempts || 0 };
+  const blindTier = r.allocation?.arm==='blind' && tier && tierOf(r.allocation.original);
+  return { tier:blindTier || (r.allocation?.pilot && tier ? 'P3' : tier), risk, trial, incomplete, videos, decision, fingerprint, block, attempts: r.attempts || 0 };
 }
 
-function eligibility(db, ids = null, plans = new Map()) {
+function eligibility(db, ids = null, plans = new Map(), negotiation = false) {
   if (ids && !ids.length) return new Map();
   const rows = db.raw.prepare(`
     SELECT c.id, c.country, c.found_keyword, c.description, c.recent_titles, c.fit_flags, c.found_run_id, c.queued_at,
@@ -52,6 +53,9 @@ function eligibility(db, ids = null, plans = new Map()) {
     ${ids ? 'WHERE c.id IN (' + inList(ids) + ')' : ''}`).all(...(ids || []));
   const batches = new Map();
   const policies = new Map();
+  const controlled = new Set(db.raw.prepare(`SELECT b.channel_id FROM blind_cases b
+    JOIN track_trials t ON t.cohort=b.cohort AND t.channel_id=b.channel_id
+    WHERE t.placement_id IS NULL OR ?=0`).all(Number(negotiation)).map(r => r.channel_id));
   const strategy = require('./track-strategy');
   const weeks = require('./roi-analysis').cleanAnalysisParams(parseJson(db.raw.prepare("SELECT value FROM settings WHERE key='analysis'").get()?.value,{})).mature_weeks;
   return new Map(rows.map(r => {
@@ -63,7 +67,7 @@ function eligibility(db, ids = null, plans = new Map()) {
     }
     const gate = assess(r);
     if (r.allocation) gate.allocation = r.allocation;
-    if (gate.tier === 'P3' || r.phase) {
+    if (gate.tier === 'P3' || r.phase || r.allocation?.pilot) {
       if (!batches.has(r.country)) {
         const goal = parseJson(db.raw.prepare('SELECT value FROM settings WHERE key=?').get('goal_' + r.country)?.value, 'growth');
         batches.set(r.country, { goal, batch: require('./trial-batches').latest(db, r.country) });
@@ -92,6 +96,7 @@ function eligibility(db, ids = null, plans = new Map()) {
       if (!policies.has(r.country)) policies.set(r.country, require('./cost-policy').gateFor(db, r.country));
       gate.block = policies.get(r.country)(r.id, gate.tier) || gate.block;
     }
+    if (controlled.has(r.id) && (!negotiation || !r.allocation?.pilot) && !gate.block) gate.block='blind';
     return [r.id, gate];
   }));
 }

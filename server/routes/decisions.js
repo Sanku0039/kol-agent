@@ -18,6 +18,8 @@ const weekly = require('../weekly-feedback');
 const notices = require('../policy-notices');
 const budgets = require('../trial-batches');
 const tracks = require('../track-strategy');
+const loss = require('../loss-budget');
+const blind = require('../blind');
 
 function check(ok, code, message) {
   if (!ok) throw fail(code, message);
@@ -100,6 +102,8 @@ function review(db, c, decision, note) {
   db.raw.prepare(`INSERT INTO creator_reviews(channel_id,decision,fingerprint,note,at) VALUES(?,?,?,?,?)
     ON CONFLICT(channel_id) DO UPDATE SET decision=excluded.decision, fingerprint=excluded.fingerprint,
       note=excluded.note, at=excluded.at`).run(c.id, decision, c.fingerprint, note, at);
+  if (decision === 'reject') db.raw.prepare(`UPDATE negotiation_rounds SET state='excluded',reason=?,finished_at=?
+    WHERE finished_at IS NULL AND case_id IN (SELECT id FROM blind_cases WHERE channel_id=?)`).run(note,at,c.id);
   if (decision === 'reject') db.raw.prepare(`UPDATE emails SET status='draft', scheduled_at=NULL,
     sender_key=NULL WHERE channel_id=? AND status='scheduled'`).run(c.id);
 }
@@ -109,22 +113,24 @@ function commit(db, ctx, c, body) {
   check(c.tier && !c.block && body.version === c.version && body.confirmed === true, 'HELD', 'Confirm the current recommendation first');
   check((body.advanced_at ?? null) === (c.advancement?.at ?? null), 'STALE', 'Refresh the performance tier');
   check(!placements.some(p => p.channel_id === c.id && !p.settled_at), 'DUPLICATE', 'Already committed');
-  const quote = budgets.money(body.quote);
+  const agreement = blind.agreement(db,ctx,c,body);
+  const {quote,f,fits} = loss.estimate(db,ctx,c,body);
+  check(!f || fits,'LOSS_CAP','Reduce the commitment to fit the remaining ordinary loss budget');
   policy.reserve(db, market, goal, quote);
-  const trial = c.tier === 'P3';
-  if (trial) budgets.checkCapacity(batch, goal, body);
+  const trial = c.tier === 'P3' || !!agreement;
+  if (trial) budgets.checkCapacity(batch, goal, {...body,quote});
   if (c.reserve) check(trial && c.reserve.phase === 'trial' && quote <= c.reserve.remaining,
     'RESERVE_CAP', 'Returning creators are limited to 10% of the P3 batch per creator');
   if (c.strategy) {
-    check(!c.strategy.pilot || (trial && weeks === c.strategy.weeks), 'TRIAL', 'Pilot requires P3 and the original observation period');
+    check(!c.strategy.pilot || (trial && weeks === c.strategy.weeks), 'TRIAL', 'Pilot requires the trial batch and original observation period');
     check(quote <= c.strategy.remaining,'TRACK_CAP','Track or pilot budget exceeded');
   }
   const signed = nowIso();
   const due = new Date(Date.parse(signed) + weeks * 7 * 86400000).toISOString();
   const keyword = db.raw.prepare('SELECT found_keyword FROM channels WHERE id=?').get(c.id).found_keyword;
-  const source = body.contact_source ?? 'unknown';
+  const source = agreement ? 'manual' : body.contact_source ?? 'unknown';
   check(['agent', 'manual', 'unknown'].includes(source), 'SOURCE', 'Choose a contact source');
-  const snapshot = JSON.stringify({ keyword, strategy:c.strategy || undefined, contact_source: source, features: c.features, score: c.score, fit: c.fit, videos: c.videos,
+  const snapshot = JSON.stringify({ keyword, negotiation:agreement, forecast:f?.data, strategy:c.strategy || undefined, contact_source: source, features: c.features, score: c.score, fit: c.fit, videos: c.videos,
     growth: growth.asOf(db, c.id, signed), titles: c.titles,
     reserve: c.reserve ? { checked_at: c.reserve.checked_at, cap: Math.floor(batch.cap / 10) } : undefined,
     weeks, subscribers: c.subscribers, rule_score: c.rule_score, llm_score: c.llm_score, rule_weight: c.rule_weight,
@@ -135,11 +141,48 @@ function commit(db, ctx, c, body) {
   const placement = newId();
   db.raw.prepare(`INSERT INTO placements(id,channel_id,market,tier,goal,batch_id,quote,snapshot,signed_at,due_at)
     VALUES(?,?,?,?,?,?,?,?,?,?)`).run(placement, c.id, market, c.tier, goal, trial ? batch.id : null, quote, snapshot, signed, due);
+  if (f) loss.insert(db,placement,f);
   if (c.strategy?.pilot) {
     const saved = db.raw.prepare(`UPDATE track_trials SET placement_id=? WHERE market=? AND goal=? AND channel_id=?
       AND cohort=? AND selected=1 AND placement_id IS NULL`).run(placement,market,goal,c.id,c.strategy.pilot);
     check(saved.changes === 1, 'STALE','Pilot changed');
   }
+}
+
+// A cohort has one track. Use the same transactional gates as a single
+// placement, shrinking all shared balances as each offer is accepted.
+function allocate(db,ctx,body) {
+  const {offers}=body;
+  check(ctx.goal==='growth' && body.confirmed===true && loss.read(db,ctx.market,ctx.goal) &&
+    Array.isArray(offers) && offers.length && offers.length<=60 &&
+    new Set(offers.map(o=>o?.id)).size===offers.length,'BATCH','Choose distinct negotiated offers');
+  const batch=ctx.batch;
+  check(batch?.id && body.batch_id===batch.id && batch.status==='open' && batch.goal===ctx.goal,
+    'NO_BATCH','Open the matching trial batch');
+  const cases=blind.report(db,ctx.market,ctx.goal).cases.filter(r=>r.cohort===body.cohort &&
+    r.state==='agreed' && !r.placement_id);
+  const entries=offers.map(o=>{
+    const r=cases.find(r=>r.channel_id===o?.id);
+    const c=ctx.creators.find(x=>x.id===o?.id);
+    check(r && r.agreed===o.quote && c?.strategy?.pilot===body.cohort && !c.block &&
+      c.fingerprint===o.fingerprint && c.version===o.version,'STALE','Refresh the agreed offers');
+    const {quote,f}=loss.estimate(db,ctx,c,o);
+    return {c,o,quote,reserved:f.reserved};
+  });
+  // Prefer volume, then lower loss. Ties preserve the shuffled contact order.
+  entries.sort((a,b)=>b.o.expected_users-a.o.expected_users || a.reserved-b.reserved);
+  let room=loss.report(db,ctx.market,ctx.goal).available;
+  let spend=ctx.strategy.totals[entries[0].c.strategy.bucket].left;
+  let accepted=0;
+  for (const {c,o,quote,reserved} of entries) {
+    if (!o.expected_users || !room || reserved>room || quote>Math.min(spend,batch.remaining,c.strategy.remaining)) continue;
+    commit(db,ctx,c,{...o,batch_id:batch.id,confirmed:true});
+    room-=reserved;
+    spend-=quote;
+    batch.remaining-=quote;
+    accepted++;
+  }
+  check(accepted,'NO_FIT','No positive-growth offer fits the remaining budgets');
 }
 
 async function settle(db, ctx, body) {
@@ -178,7 +221,16 @@ async function apply(db, market, body) {
       tracks.configure(db,market,ctx.goal,body);
       break;
     case 'track_sample':
-      require('../track-trials').draw(db,ctx,body.track,body.design,body.size);
+      if (body.design==='blind') blind.create(db,ctx,body);
+      else require('../track-trials').draw(db,ctx,body.track,body.design,body.size);
+      break;
+    case 'allocate_blind':
+      return allocate(db,ctx,body);
+    case 'loss_limits':
+      loss.configure(db,market,ctx.goal,body);
+      break;
+    case 'second_round':
+      blind.second(db,ctx,body.cohort);
       break;
     case 'limits':
       policy.configure(db, market, ctx.goal, body);
@@ -236,7 +288,19 @@ module.exports = function decisionRoutes(deps) {
   const { db, config } = deps;
   const r = express.Router();
   r.post('/:market/profile', handle(req => require('../track-profile').preview(deps,req.params.market,req.body || {})));
-  r.get('/:market', handle(req => dashboard(db, req.params.market, config)));
+  r.get('/:market', handle(async req => {
+    const data = await dashboard(db, req.params.market, config);
+    data.blind = {enabled:!!deps.auth.negotiatorEnabled,...blind.report(db,data.market,data.goal)};
+    return data;
+  }));
+  r.post('/:market/estimate',handle(async req => {
+    const ctx=await context(db,req.params.market);
+    const c=ctx.creators.find(c=>c.id===req.body?.id);
+    check(c && !c.block && ctx.goal===req.body.goal,'HELD','Refresh the current candidate');
+    const {quote,available,fits,f}=loss.estimate(db,ctx,c,req.body);
+    check(f,'LOSS_RULE','Set a loss ceiling first');
+    return {quote,available,fits,reserved:f.reserved,base:f.base,n:f.data.n};
+  }));
   // Explicit refresh for pre-migration creators. No score, draft or send.
   r.post('/:market/refresh', handle(async req => {
     const { youtube } = deps;
@@ -265,8 +329,10 @@ module.exports = function decisionRoutes(deps) {
     await db.transaction(async tx => {
       const { market } = req.params;
       const body = req.body || {};
+      if (body.action==='track_sample' && body.design==='blind')
+        check(deps.auth.negotiatorEnabled,'NEGOTIATOR','Configure an independent negotiator first');
       await apply(tx, market, body);
-      if (['limits', 'settle', 'link_deal', 'commit', 'goal', 'resume_cost', 'open'].includes(body.action)) await policy.cycle(tx, market);
+      if (['allocate_blind','loss_limits','limits', 'settle', 'link_deal', 'commit', 'goal', 'resume_cost', 'open'].includes(body.action)) await policy.cycle(tx, market);
     });
     return { ok: true };
   }));

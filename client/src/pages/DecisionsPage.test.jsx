@@ -3,6 +3,7 @@ import { afterEach, expect, test, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { I18nProvider } from '../i18n';
 import { api } from '../api/client';
+import NegotiationDesk from './Negotiations';
 import DecisionsPage from './DecisionsPage';
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
@@ -56,6 +57,41 @@ function show(response) {
   render(<I18nProvider><DecisionsPage /></I18nProvider>);
   return write;
 }
+
+test('negotiator logs a manual price without loading admin scores', async ()=>{
+  const read=vi.spyOn(api,'decisions');
+  const c={id:'case',name:'Test name',terms:'trial',email:'test@example.test',weeks:4,round:1,state:'ready',done:0,limit:2};
+  vi.spyOn(api,'blind').mockResolvedValue({items:[c]});
+  const log=vi.spyOn(api,'recordBlind').mockResolvedValue({ok:true});
+  render(<I18nProvider><NegotiationDesk /></I18nProvider>);
+  fireEvent.change(await screen.findByLabelText(/First offer/),{target:{value:'321.23'}});
+  fireEvent.click(screen.getByText('Log manual contact'));
+  await waitFor(()=>expect(log).toHaveBeenCalledWith('PK',{action:'contact',id:c.id,round:1,state:'ready',done:0,offer:32123}));
+  expect(read).not.toHaveBeenCalled();
+});
+
+test('loss budget form converts the included contingency separately',async ()=>{
+  const write=show({...base,policy:{notices:[],holds:[],results:[]}});
+  fireEvent.click(await screen.findByText('Cost controls'));
+  fireEvent.change(screen.getByLabelText(/Loss ceiling/),{target:{value:'100.89'}});
+  fireEvent.change(screen.getByLabelText(/Included contingency/),{target:{value:'20'}});
+  fireEvent.click(screen.getByText('Save loss budget'));
+  await waitFor(()=>expect(write).toHaveBeenCalledWith('PK',{goal:'growth',action:'loss_limits',cap:10089,buffer:2000,minimum:20,stage:'growth',competition:'normal'}));
+});
+
+test('batch registration only sends agreed prices and independent forecasts',async ()=>{
+  const c={...creator,strategy:{pilot:'set',arm:'blind'}};
+  const write=show({...base,creators:[c],policy:{loss:{}},batch:{id:'pilot',status:'open'},blind:{enabled:true,groups:[],
+    cases:[{id:'case',cohort:'set',channel_id:c.id,round:1,created_at:'2026-01-01',name:c.name,terms:'R1',state:'agreed',agreed:1200}]}});
+  fireEvent.click(await screen.findByText('Blind study'));
+  fireEvent.click(screen.getByText(/Allocate by projected/));
+  fireEvent.change(screen.getByLabelText(/Rewards/),{target:{value:'6'}});
+  fireEvent.change(screen.getByLabelText(/Activations/),{target:{value:'200'}});
+  fireEvent.change(screen.getByLabelText(/Contribution per user/),{target:{value:'0.08'}});
+  fireEvent.click(screen.getByText('Allocate and record within budget'));
+  await waitFor(()=>expect(write).toHaveBeenCalledWith('PK',expect.objectContaining({action:'allocate_blind',cohort:'set',
+    offers:[{id:'c',fingerprint:'abc',version:0,quote:1200,reward:600,expected_users:200,unit_value:8}]})));
+});
 
 test('campaign goal changes by market without changing the outreach settings', async () => {
   const write = show(base);

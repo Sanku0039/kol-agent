@@ -10,12 +10,12 @@ function shuffle(rows) {
   return rows;
 }
 
-// The two designs answer different questions. Random strata include low
-// scores. The randomized ranking test must not condition its pool on a tier.
+// The trial designs answer different questions. Random strata include low
+// scores. Blind draws balance the three original tiers. The randomized ranking test must not condition its pool on a tier.
 function draw(db,ctx,track,design,size,automatic=false) {
   const s = ctx.strategy;
   if (!s?.perTrack.some(t => t.id === track) || !Number.isSafeInteger(size) || size<1 || size>20 ||
-      !['stratified','compare'].includes(design)) throw fail('TRIAL','Invalid pilot design');
+      !['stratified','compare','blind'].includes(design)) throw fail('TRIAL','Invalid pilot design');
   const prior = new Set([...s.trials,...ctx.placements].map(r => r.channel_id));
   const pool = shuffle(ctx.creators.filter(c => c.strategy?.track === track && !prior.has(c.id) &&
     !c.contact && c.reachable && !c.risk && !c.reserve && !c.advancement && !c.incomplete &&
@@ -34,7 +34,13 @@ function draw(db,ctx,track,design,size,automatic=false) {
     insert.run(ctx.market,ctx.goal,track,c.id,cohort,at,arm,experimentBand(c.llm_score),c.llm_score,c.rule_score,Number(selected),cap,ctx.weeks);
     if (selected) count++;
   };
-  if (design === 'compare') {
+  if (design === 'blind') {
+    for (const tier of ['P1','P2','P3']) {
+      const picks=pool.filter(c=>require('./priority').tierOf(c.llm_score)===tier).slice(0,size);
+      if (picks.length!==size) throw fail('POOL','Not enough eligible creators in every tier');
+      picks.forEach(c=>enroll(c,'blind',true));
+    }
+  } else if (design === 'compare') {
     // Each arm ranks a disjoint random half. Retain the non-selected
     // denominator so the same channel cannot be reassigned in a later draw.
     if (pool.length < 2*(size+1)) throw fail('POOL','Need more candidates than pilot slots in each arm');
@@ -81,6 +87,8 @@ function earlyResults(rows,cohort,rule) {
 function report(db,trials,rows,rule) {
   const placements = new Map(rows.map(p => [p.id,p]));
   const sent = new Set(db.raw.prepare("SELECT channel_id FROM emails WHERE sent_at IS NOT NULL").all().map(r => r.channel_id));
+  const manual = new Set(db.raw.prepare(`SELECT DISTINCT b.channel_id,b.cohort FROM blind_cases b
+    JOIN negotiation_rounds r ON r.case_id=b.id WHERE r.contacted_at IS NOT NULL`).all().map(r=>r.cohort+'/'+r.channel_id));
   const groups = new Map();
   const histories = new Map();
   for (const p of rows) {
@@ -98,7 +106,7 @@ function report(db,trials,rows,rule) {
     r.assigned++;
     if (!t.selected) continue;
     r.selected++;
-    if (sent.has(t.channel_id)) r.contacted++;
+    if (t.arm==='blind' ? manual.has(t.cohort+'/'+t.channel_id) : sent.has(t.channel_id)) r.contacted++;
     if (!p) continue;
     r.signed++;
     if (!p.settled_at || p.settled_at < p.due_at || p.settled_at > nowIso()) { r.pending++; continue; }
@@ -122,4 +130,4 @@ function report(db,trials,rows,rule) {
       max_without_one:costs.length && !costs.includes(null) ? Math.max(...costs) : null};
   });
 }
-module.exports = {draw,earlyResults,report};
+module.exports = {shuffle,draw,earlyResults,report};

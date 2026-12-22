@@ -228,6 +228,10 @@ DeepSeek 会自动缓存提示词的前缀，命中缓存的输入 token 价格�
 
 新增 `track_plans`、`track_events`、`track_trials`，分别保存市场与目标的策略、变更和搜索依据、试投抽样及签约关联。升级时不创建默认投放计划，不回填过去的赛道或实验归属。新合作在原有签约快照里保存策略信息。详见[赛道策略](track-strategy.md)。
 
+## 第 15 版　独立议价与亏损预算
+
+新增 `blind_cases` 和 `negotiation_rounds` 保存抽样时的评分与人工谈判记录。`loss_rules` 和 `loss_forecasts` 保存每个市场与目标的亏损规则和每笔合作各周的预测。迁移不启用预算，不回填虚构的历史预测，不修改发信配置。详见[独立议价与亏损控制](negotiations.md)。
+
 ## 通用邮箱过滤（不改表结构）
 
 - `customercare@`、`support@`、`info@`、`help@`、`noreply@`、`no-reply@` 这类通用邮箱不再当作博主邮箱，另存在联系方式的 `generic_emails` 里。只看 @ 前面的完整名字：`info.creator@` 仍算博主自己的。

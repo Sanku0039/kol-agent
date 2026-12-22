@@ -18,6 +18,7 @@ function loadConfig(overrides = {}, env = process.env) {
     dbPath: path.resolve(ROOT, str('KOL_DB_PATH', './data/kol-agent.db')),
     demo: str('KOL_DEMO') === 'true',
     admin: { email: str('ADMIN_EMAIL').toLowerCase(), password: str('ADMIN_PASSWORD') },
+    negotiator: { email: str('NEGOTIATOR_EMAIL').trim().toLowerCase(), password: str('NEGOTIATOR_PASSWORD') },
     sessionSecret: str('SESSION_SECRET'),
     mailboxKey: str('MAILBOX_ENCRYPTION_KEY'),
     // keyLabel: what quota_ledger.key_id records (default: a short hash of the key)

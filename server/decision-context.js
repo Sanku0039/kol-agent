@@ -22,7 +22,7 @@ async function context(db, market) {
   const weights = rank.rankings(db, market, goal, placements);
   const promoted = advancement.existing(db, market, goal);
   const candidates = await listCandidates(db, 'country=?', [market]);
-  const gates = eligibility(db, candidates.map(c => c.id), new Map([[market,strategy]]));
+  const gates = eligibility(db, candidates.map(c => c.id), new Map([[market,strategy]]),true);
   const creators = candidates.map(c => {
     const gate = gates.get(c.id);
     // Show the same quick check for older saved samples without changing

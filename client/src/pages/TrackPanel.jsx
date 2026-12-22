@@ -6,7 +6,7 @@ const labels = {
   main: ['主力 60%', 'Main 60%'], manual: ['人工推荐', 'Local picks'], transfer: ['跨市场', 'Transferred'],
   unknown: ['未知探索 10%', 'Unknown 10%'], core: ['核心词', 'Core'], games: ['手游', 'Games'],
   android: ['手机工具', 'Android'], study: ['学习工具', 'Study'], other: ['未归类','Unmapped'],
-  rule: ['规则分', 'Rule score'], model: ['模型分', 'Model score'],
+  blind: ['独立议价','Blind study'], rule: ['规则分', 'Rule score'], model: ['模型分', 'Model score'],
   runs: ['连续完整搜索次数','Consecutive runs'], terms: ['至少尝试多少个搜索词','Distinct terms'],
   hits: ['每轮最少命中','Minimum hits per run'], low: ['饱和时新增占比上限 %','Maximum new share %'],
   high: ['低合格率时新增占比下限 %','Minimum new share %'], qualified: ['合格率上限 %','Maximum qualified %'],

@@ -1,5 +1,5 @@
 /**
- * One operator, one account. The email and password come from the
+ * Admin login and an optional, restricted negotiator account. The email and password come from the
  * environment (ADMIN_EMAIL / ADMIN_PASSWORD); a login returns a signed,
  * expiring token, so there is no session table to keep.
  *
@@ -17,13 +17,14 @@ function sameString(a, b) {
   return crypto.timingSafeEqual(x, y);
 }
 
-function createAuth({ email, password, secret }) {
+function createAuth({ email, password, secret, negotiator }) {
+  const enabled = !!(negotiator?.email && negotiator.password && negotiator.email !== email && negotiator.password !== password);
   // Without a configured secret, tokens are good until the server restarts.
   const key = secret || crypto.randomBytes(32).toString('hex');
   const sign = (payload) => b64(crypto.createHmac('sha256', key).update(payload).digest());
 
-  function issue(sub, now = Date.now()) {
-    const payload = b64(JSON.stringify({ sub, exp: now + TTL_MS }));
+  function issue(sub, now = Date.now(), role) {
+    const payload = b64(JSON.stringify({ sub, role, exp: now + TTL_MS }));
     return `${payload}.${sign(payload)}`;
   }
 
@@ -40,6 +41,10 @@ function createAuth({ email, password, secret }) {
 
   function login(inputEmail, inputPassword) {
     if (!email || !password) return { ok: false, code: 'NOT_CONFIGURED' };
+    if (enabled && sameString(String(inputEmail || '').trim().toLowerCase(),negotiator.email) &&
+        sameString(String(inputPassword || ''),negotiator.password)) {
+      return {ok:true, token:issue(negotiator.email,Date.now(),'negotiator'),user:{email:negotiator.email,role:'negotiator'}};
+    }
     const okEmail = sameString(String(inputEmail || '').trim().toLowerCase(), email);
     const okPass = sameString(String(inputPassword || ''), password);
     if (!okEmail || !okPass) return { ok: false, code: 'BAD_LOGIN' };
@@ -51,11 +56,13 @@ function createAuth({ email, password, secret }) {
     const m = /^Bearer\s+(.+)$/i.exec(req.headers.authorization || '');
     const data = m && verify(m[1]);
     if (!data) return res.status(401).json({ error: 'Login required', code: 'UNAUTHORIZED' });
-    req.user = { email: data.sub };
+    if (data.role === 'negotiator' && (!enabled || data.sub !== negotiator.email))
+      return res.status(401).json({error:'Login required',code:'UNAUTHORIZED'});
+    req.user = data.role === 'negotiator' ? {email:data.sub,role:data.role} : { email: data.sub };
     next();
   }
 
-  return { issue, verify, login, requireAuth };
+  return { issue, verify, login, requireAuth, negotiatorEnabled:enabled };
 }
 
 module.exports = { createAuth, TTL_MS };

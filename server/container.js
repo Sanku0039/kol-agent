@@ -27,7 +27,7 @@ function buildDeps(config, overrides = {}) {
   const deps = {
     config,
     db,
-    auth: overrides.auth || createAuth({ email: config.admin.email, password: config.admin.password, secret: config.sessionSecret }),
+    auth: overrides.auth || createAuth({ email: config.admin.email, password: config.admin.password, negotiator: config.demo ? null : config.negotiator, secret: config.sessionSecret }),
     secrets,
     llm: overrides.llm || createLlm({ config, db }),
     quota,

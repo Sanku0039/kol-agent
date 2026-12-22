@@ -7,6 +7,7 @@ import { useI18n } from './i18n';
 import BrandIcon from './components/BrandIcon';
 import AgentStatusBar from './components/AgentStatusBar';
 import ErrorCard from './components/ErrorCard';
+import NegotiationDesk from './pages/Negotiations';
 import LoginPage from './pages/LoginPage';
 
 const AgentPage = lazy(() => import('./pages/AgentPage'));
@@ -173,6 +174,10 @@ export default function App() {
   }, [check]);
 
   if (session.checking) return null;
+  if (session.user?.role === 'negotiator') return <NegotiationDesk onLogout={() => {
+    setToken(null);
+    setSession({ checking: false, user: null, demo: false });
+  }} />;
   return (
     <BrowserRouter>
       {session.user
