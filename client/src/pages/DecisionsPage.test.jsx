@@ -98,13 +98,14 @@ test('weekly recovery appears before a final settlement can be confirmed', async
 
 test('weekly watch distinguishes rising channels and missing evidence from signed observations', async () => {
   const row = { ...creator, status: 'ok', at: '2026-01-15', potential: true, subscribers: 11000,
-    median_views: 3500, subscriber_growth: 0.1, view_growth: 0.4 };
+    median_views: 3500, subscriber_growth: 0.1, view_growth: 0.4, engagement: 0.06 };
   show({ ...base, growth: [row, { id: 'x', name: 'Pending' }],
     placements: [{ ...creator, goal: 'growth', settled_at: '2026-01-13', signed_growth: {
       at: '2026-01-08', status: 'ok', subscribers: 10000, median_views: 2500,
     } }] });
   fireEvent.click(await screen.findByText('Growth watch'));
-  expect(screen.getByText('Both rising')).toBeVisible();
+  expect(screen.getByText('Views rising')).toBeVisible();
+  expect(screen.getByText('Median engagement 6.00%')).toBeVisible();
   expect(screen.getByText(/Subscribers.*10.00%/)).toBeVisible();
   expect(screen.getByText('Awaiting first check')).toBeVisible();
   fireEvent.click(screen.getByText('Budget & results'));

@@ -340,9 +340,12 @@ function Observation({ row, t }) {
   return <>
     <div className="dc-line dc-stats">
       <span>{row.at.slice(0, 10)}</span>
-      <span>{t('订阅', 'Subscribers')} {display(row.subscribers)} · {percent(row.subscriber_growth)}</span>
       <span>{t('播放中位数', 'Median views')} {display(row.median_views)} · {percent(row.view_growth)}</span>
-      {row.potential && <strong>{t('两项均增长', 'Both rising')}</strong>}
+      <span>{t('互动率中位数', 'Median engagement')} {percent(row.engagement)}</span>
+      <span>{t('订阅', 'Subscribers')} {display(row.subscribers)} · {percent(row.subscriber_growth)}</span>
+      {row.potential && <strong>{t('播放增长', 'Views rising')}</strong>}
+      {(!!row.alerts?.length || row.prior_alert) && <strong className="dc-risk">{t('互动异常，需核查', 'Check unusual engagement')}</strong>}
+      {row.view_growth > 0 && row.engagement == null && !row.potential && <span>{t('互动数据不足', 'Incomplete engagement data')}</span>}
       {row.status === 'failed' && <span>{t('读取失败，稍后重试', 'Read failed. Retry pending.')}</span>}
       {row.status === 'unavailable' && <span>{t('频道不可用', 'Channel unavailable')}</span>}
     </div>
@@ -350,7 +353,7 @@ function Observation({ row, t }) {
       <summary>{t('最近视频播放量', 'Recent video views')} · {row.videos.length}/5</summary>
       {row.videos.map(v => <div className="dc-line" key={v.id}>
         <a href={'https://www.youtube.com/watch?v=' + encodeURIComponent(v.id)} target="_blank" rel="noreferrer">{v.published.slice(0, 10)} · {v.id}</a>
-        <span>{display(v.views)}</span>
+        <span>{t('播放', 'Views')} {display(v.views)} · {t('点赞', 'Likes')} {display(v.likes)} · {t('评论', 'Comments')} {display(v.comments)}</span>
       </div>)}
     </details>}
   </>;
@@ -360,10 +363,10 @@ function GrowthWatch({ rows, t, query, setQuery, limit, setLimit }) {
   const filtered = rows.filter(r => r.name.toLowerCase().includes(query.trim().toLowerCase()));
   return <section className="card">
     <div className="dc-line">
-      <h3 className="section-title">{t('每周增长观察', 'Weekly growth')} · {rows.filter(r => r.potential).length}/{rows.length} {t('两项均增长', 'both rising')}</h3>
+      <h3 className="section-title">{t('每周增长观察', 'Weekly growth')} · {rows.filter(r => r.potential).length}/{rows.length} {t('优先观察', 'to watch')}</h3>
       <input className="form-input" placeholder={t('查找博主', 'Find creator')} value={query} onChange={e => setQuery(e.target.value)} />
     </div>
-    <p className="section-hint">{t('比较相邻两周的订阅量和最近五条视频的播放中位数。两项都增长时优先展示。首周或数据不足时增长率留空。周检不会修改过去的评分和合作记录。', 'Compare subscribers and median views on the latest five uploads each week. Creators growing on both measures appear first. Missing comparisons are blank. Earlier scores and commitments remain unchanged.')}</p>
+    <p className="section-hint">{t('优先展示近五条视频播放中位数上升、互动数据完整且未发现异常的博主。按播放增幅排序，同增幅比较播放量和互动率。订阅量仅供参考。普通视频播放不计入 App 推广曝光。', 'Prioritize rising median views across five uploads with complete engagement and no detected anomalies. Break growth ties by views and engagement. Subscriber counts are informational. Ordinary views do not count as app campaign exposure.')}</p>
     {filtered.slice(0, limit).map(r => <article className="dc-creator" key={r.id}>
       <b>{r.name}</b><Observation row={r} t={t} />
     </article>)}
@@ -374,8 +377,8 @@ function GrowthWatch({ rows, t, query, setQuery, limit, setLimit }) {
 function AdvancementReport({ info, t }) {
   const labels = {
     views: t('播放量', 'Views'), like_rate: t('点赞率', 'Like rate'), comment_rate: t('评论率', 'Comment rate'),
-    confidence: t('数据可信度', 'Confidence'), subscribers: t('订阅数', 'Subscribers'),
-    keyword: t('首次发现词', 'Discovery keyword'), subscriber_growth: t('订阅周增幅', 'Subscriber growth'),
+    confidence: t('数据可信度', 'Confidence'),
+    keyword: t('首次发现词', 'Discovery keyword'),
     view_growth: t('播放周增幅', 'View growth'),
   };
   return <div className="dc-creator">

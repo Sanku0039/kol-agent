@@ -31,8 +31,9 @@ function priorityOf(row) {
 }
 
 const annotate = r => ({ ...r, ...priorityOf(r) });
-const compare = (a, b) => (a.priority_source === 'ai' ? 0 : 1) - (b.priority_source === 'ai' ? 0 : 1)
-  || b.priority_score - a.priority_score || (b.subscribers || 0) - (a.subscribers || 0);
+const byScore = (a, b) => (a.priority_source === 'ai' ? 0 : 1) - (b.priority_source === 'ai' ? 0 : 1)
+  || b.priority_score - a.priority_score;
+const compare = (a, b) => byScore(a, b) || (b.subscribers || 0) - (a.subscribers || 0);
 
 /** Historical scores and the original tier at signing. */
 function rankCandidates(rows) {
@@ -65,8 +66,16 @@ async function rankLive(db, rows) {
     c.rule_weight = w.mix.rule;
     if (w.mix.rule) c.priority_score = fit(c.llm_score, c.relevance_score, w.mix);
   }
+  const growth = require('./channel-growth');
+  const read = growth.reader(db, new Date().toISOString());
+  const trends = new Map();
+  const observed = id => {
+    if (!trends.has(id)) trends.set(id, read(id));
+    return trends.get(id);
+  };
   return ranked.sort((a, b) => (a.priority_source === 'ai' && b.priority_source === 'ai'
-    ? a.priority.localeCompare(b.priority) : 0) || compare(a, b));
+    ? a.priority.localeCompare(b.priority) : 0) || byScore(a, b) ||
+    growth.comparePotential(observed(a.id), observed(b.id)));
 }
 
 /** Tier counts over AI-scored rows, plus how many still only have a rule score. */

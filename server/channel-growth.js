@@ -1,6 +1,6 @@
 // Historical decisions never join to a mutable channel counter. Each weekly
 // observation is append-only, timestamped after the public reads complete.
-const { median } = require('./video-quality');
+const { median, sampleQuality } = require('./video-quality');
 const { parseJson } = require('./util');
 
 const DAY = 86400000;
@@ -70,7 +70,8 @@ async function tick({ db, youtube, quota, config }, clock = () => new Date()) {
     for (const { c, subs, ids } of pending) {
       const videos = ids.map(id => stats.get(id)).filter(v => v && v.channelId === c.yt && !v.live &&
         count(v.views) != null && Date.parse(v.published) <= clock().getTime())
-        .map(v => ({ id: v.id, published: v.published, views: count(v.views) }));
+        .map(v => ({ id: v.id, published: v.published, views: count(v.views),
+          likes: count(v.likes), comments: count(v.comments) }));
       record(c, videos.length === 5 ? 'ok' : 'partial', subs, videos);
     }
     return rows.length;
@@ -81,6 +82,9 @@ function trend(latest, previous, at) {
   if (!latest || latest.observed_at > at) return null;
   const row = { at: latest.observed_at, status: latest.status, subscribers: latest.subscribers,
     median_views: latest.median_views, videos: parseJson(latest.videos, []), potential: false };
+  const current = sampleQuality(row.videos);
+  row.alerts = current.alerts;
+  row.engagement = current.quality == null ? null : median(row.videos.map(v => (v.likes + v.comments) / v.views));
   if (!previous || previous.youtube_id !== latest.youtube_id ||
       Date.parse(at) - Date.parse(row.at) > 9 * DAY) return row;
   const gap = Date.parse(latest.observed_at) - Date.parse(previous.observed_at);
@@ -90,27 +94,38 @@ function trend(latest, previous, at) {
   row.subscriber_growth = delta(latest.subscribers, previous.subscribers);
   if (latest.status === 'ok' && previous.status === 'ok')
     row.view_growth = delta(latest.median_views, previous.median_views);
-  row.potential = row.subscriber_growth > 0 && row.view_growth > 0;
+  if (row.view_growth > 0) {
+    const prior = sampleQuality(parseJson(previous.videos, []));
+    row.prior_alert = prior.alerts.length > 0;
+    row.potential = row.engagement != null && !row.alerts.length && !row.prior_alert;
+  }
   return row;
 }
 
+// Only verified comparisons can improve priority. Hidden subscriber counts
+// and the absolute size of a following have no bearing on this comparison.
+function comparePotential(a, b) {
+  if (!a?.potential || !b?.potential) return Number(!!b?.potential) - Number(!!a?.potential);
+  return b.view_growth - a.view_growth || b.median_views - a.median_views || b.engagement - a.engagement;
+}
+
+function reader(db, at) {
+  const read = db.raw.prepare(`SELECT * FROM channel_observations WHERE channel_id=? AND observed_at<=?
+    ORDER BY observed_at DESC LIMIT 2`);
+  return id => {
+    const [last, previous] = read.all(id, at);
+    return trend(last, previous, at);
+  };
+}
+
 function asOf(db, id, at) {
-  const rows = db.raw.prepare(`SELECT * FROM channel_observations WHERE channel_id=? AND observed_at<=?
-    ORDER BY observed_at DESC LIMIT 2`).all(id, at);
-  return trend(rows[0], rows[1], at);
+  return reader(db, at)(id);
 }
 
 function report(db, market, at) {
   const rows = db.raw.prepare(`SELECT id,COALESCE(name,url) AS name FROM channels WHERE country=? ORDER BY name`).all(market);
-  const read = db.raw.prepare(`SELECT * FROM channel_observations WHERE channel_id=? AND observed_at<=?
-    ORDER BY observed_at DESC LIMIT 2`);
-  const items = rows.map(c => {
-    const [last, previous] = read.all(c.id, at);
-    return { ...c, ...trend(last, previous, at) };
-  });
-  items.sort((a, b) => (Number(!!b.potential) - Number(!!a.potential)) ||
-    (b.subscriber_growth ?? -Infinity) - (a.subscriber_growth ?? -Infinity));
-  return items;
+  const read = reader(db, at);
+  return rows.map(c => ({ ...c, ...read(c.id) })).sort(comparePotential);
 }
 
 function start(deps) {
@@ -129,4 +144,4 @@ function start(deps) {
   return () => clearInterval(timer);
 }
 
-module.exports = { asOf, report, tick, start };
+module.exports = { asOf, reader, comparePotential, report, tick, start };

@@ -24,6 +24,12 @@ function videoQuality(items, now = Date.now()) {
   const sets = [...groups.values()].flatMap(group => group.map((v, i) =>
     group.slice(i, i + 5).filter(x => x.days - v.days <= 30)));
   const sample = sets.sort((a, b) => b.length - a.length || a[0].days - b[0].days)[0] || [];
+  return sampleQuality(sample);
+}
+
+// Weekly observations already contain the five uploads shown on the watchlist.
+// Apply the same per-video checks without selecting a different age window.
+function sampleQuality(sample) {
   const rate = (v, k) => v.views > 0 && Number.isFinite(v[k]) ? v[k] / v.views : null;
   const views = median(sample.map(v => v.views));
   const likes = median(sample.map(v => rate(v, 'likes')));
@@ -44,4 +50,4 @@ function videoQuality(items, now = Date.now()) {
   return { sample, views, likes, comments, quality, confidence, alerts };
 }
 
-module.exports = { videoQuality, median };
+module.exports = { videoQuality, sampleQuality, median };

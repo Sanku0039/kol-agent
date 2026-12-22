@@ -35,7 +35,7 @@ function setup(t, cap = 100) {
       items = Array.from({length: 5}, (_, i) => ({ snippet: { resourceId: { videoId: q.get('playlistId') + '-' + i } } }));
     } else if (endpoint === 'videos') {
       items = ids.map(id => ({ id, snippet: { channelId: clock.missing && id.endsWith('4') ? 'other' : id.split('-')[0],
-        publishedAt: '2025-12-23' }, statistics: { viewCount: String(clock.week * 100 + Number(id.slice(-1))) } }));
+        publishedAt: '2025-12-23' }, statistics: { likeCount: '5', commentCount: '1', viewCount: String(clock.week * 100 + Number(id.slice(-1))) } }));
     } else throw new Error('unexpected request');
     return { ok: true, json: async () => ({items}) };
   }});
@@ -62,7 +62,8 @@ test('weekly checks batch videos, resolve handles once, keep raw history and com
   assert.equal(a.subscriber_growth, 1);
   assert.equal(a.view_growth, 100 / 102);
   assert.equal(a.potential, true);
-  assert.equal(b.potential, false);
+  assert.equal(b.potential, true, 'hidden subscribers do not suppress growth');
+  assert.equal(b.engagement, 6 / 202);
   assert.equal(growth.asOf(db, 'a', first).subscribers, 1000);
   assert.equal(db.raw.prepare("SELECT subscribers FROM channels WHERE id='a'").get().subscribers, 900);
   assert.equal(db.raw.prepare("SELECT COUNT(*) n FROM channel_observations").get().n, 4);
@@ -74,6 +75,43 @@ test('weekly checks batch videos, resolve handles once, keep raw history and com
   assert.equal(partial.videos.length, 4);
   assert.equal(partial.view_growth, undefined);
   assert.equal(partial.potential, false);
+});
+
+test('B outranks A by views even when A triples its subscriber count, subject to interaction checks', async t => {
+  const { db } = setup(t);
+  const put = db.raw.prepare(`INSERT INTO channel_observations
+    (channel_id, observed_at, youtube_id, status, subscribers, median_views, videos)
+    VALUES(?,?,?,'ok',?,?,?)`);
+  const day = 86400000;
+  const now = Date.now();
+  const at = offset => new Date(now + offset * day).toISOString();
+  const record = (id, offset, subs, views, likes, comments, spike = false) => {
+    const videos = Array.from({ length: 5 }, (_, i) => spike && i === 0
+      ? { views: 10 * views, likes: 1, comments: 0 } : { views, likes, comments });
+    put.run(id, at(offset), id, subs, views, JSON.stringify(videos));
+  };
+  for (const id of ['a', 'b']) record(id, -7, 10000, 10000, 200, 20);
+  record('a', 0, 30000, 11000, 30, 3);
+  record('b', 0, 13000, 25000, 1400, 100);
+  const [b, a] = growth.report(db, 'PK', at(0));
+  assert.deepEqual([b.id, b.view_growth, b.engagement], ['b', 1.5, 0.06]);
+  assert.deepEqual([a.id, a.subscriber_growth, a.engagement], ['a', 2, 0.003]);
+  assert.equal(growth.comparePotential({ ...b, subscribers: 1 }, b), 0);
+  assert.ok(growth.comparePotential(b, { ...b, engagement: 0.01 }) < 0);
+  const ranked = await require('../priority').rankLive(db, [a, b].map(x => ({
+    id: x.id, country: 'PK', subscribers: x.subscribers, llm_status: 'done', llm_score: 80,
+  })));
+  assert.equal(ranked[0].id, 'b');
+  record('b', 7, 14000, 65000, 2000, 400, true);
+  const flagged = growth.asOf(db, 'b', at(7));
+  assert.ok(flagged.alerts.includes('spike'));
+  assert.equal(flagged.potential, false);
+  record('a', 7, 50000, 40000, 900, null);
+  const unknown = growth.asOf(db, 'a', at(7));
+  assert.equal(unknown.engagement, null);
+  assert.equal(unknown.potential, false);
+  assert.deepEqual(unknown.alerts, []);
+  assert.equal(growth.asOf(db, 'b', at(0)).potential, true);
 });
 
 test('weekly quota is shared, survives restart and resumes without duplicating observations', async t => {

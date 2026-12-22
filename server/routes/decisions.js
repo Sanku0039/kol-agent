@@ -87,9 +87,13 @@ async function dashboard(db, market, config) {
   const creators = visible.map(c => c.block === 'sample'
     ? { id: c.id, name: c.name, youtube_id: c.youtube_id, titles: c.titles, videos: c.videos, block: c.block, fingerprint: c.fingerprint }
     : { ...c, guidance: rank.guidance(history, c.id, c.tier) });
+  const watch = growth.report(db, market, nowIso());
+  const trends = new Map(watch.map(r => [r.id, r]));
   const first = c => c.tier === 'P1' && !c.block;
   const prioritize = creators.some(c => c.advancement && !c.block);
-  creators.sort((a, b) => (prioritize && Number(first(b)) - Number(first(a))) || (b.score ?? -1) - (a.score ?? -1) || (b.fit ?? -1) - (a.fit ?? -1));
+  creators.sort((a, b) => (prioritize && Number(first(b)) - Number(first(a))) || (b.score ?? -1) - (a.score ?? -1)
+    || (b.fit ?? -1) - (a.fit ?? -1)
+    || growth.comparePotential(!a.block && trends.get(a.id), !b.block && trends.get(b.id)));
   const choices = weekly.available(db, market);
   const placements = ctx.placements.map(({ snapshot, ...p }) => {
     const feedback = parseJson(p.feedback);
@@ -115,7 +119,7 @@ async function dashboard(db, market, config) {
     FROM sampled s LEFT JOIN emails e ON e.channel_id=s.channel_id AND e.sent_at>=s.sampled_at`).get(market);
   return { ...ctx, creators, placements, funnel,
     p3_learning: advancement.patterns(db, market, ctx.goal, ctx.weeks),
-    growth: growth.report(db, market, nowIso()),
+    growth: watch,
     policy: { ...policy.report(db, market, ctx.goal), lark: notices.configured(config) },
     pool: ctx.creators.filter(canSample).length,
     incomplete: ctx.creators.filter(c => c.block === 'incomplete').length };
