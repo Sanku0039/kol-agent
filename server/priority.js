@@ -47,13 +47,33 @@ async function rankLive(db, rows) {
   const { fit } = require('./score-mix');
   const goals = new Map(), versions = new Map(), promoted = new Map();
   const limited = new Set(db.raw.prepare('SELECT channel_id FROM creator_reserves').all().map(r => r.channel_id));
+  const strategy = require('./track-strategy');
+  const plans = new Map();
+  const channels = db.raw.prepare('SELECT found_keyword FROM channels WHERE id=?');
   const ranked = rows.map(annotate);
   for (const c of ranked) {
     if (c.priority_source !== 'ai' || !c.country) continue;
     if (!goals.has(c.country)) {
       const goal = await ranking.goalOf(db, c.country);
       goals.set(c.country, goal);
+      const params = await require('./roi-analysis').analysisParams(db);
+      plans.set(c.country,strategy.build(db,c.country,goal,params.mature_weeks));
       promoted.set(c.country, require('./creator-advancement').existing(db, c.country, goal));
+    }
+    const plan = plans.get(c.country);
+    if (plan) {
+      const a = strategy.allocation(plan,c.id,channels.get(c.id)?.found_keyword);
+      const model = strategy.weights(plan,a.track,c.priority);
+      if (model && !limited.has(c.id) && !promoted.get(c.country).has(c.id)) {
+        const v = db.raw.prepare('SELECT videos FROM creator_evidence WHERE channel_id=?').get(c.id);
+        const version = ranking.assignment(ranking.current(db,c.country,goals.get(c.country),c.priority),c.id);
+        const features = ranking.features(fit(c.llm_score,c.relevance_score,version.mix),require('./util').parseJson(v?.videos),goals.get(c.country));
+        if (features) {
+          c.priority_score = ranking.score(features,model.weights);
+          if (!a.pilot) continue;
+        }
+      }
+      if (a.pilot) { c.priority = 'P3'; continue; }
     }
     if (limited.has(c.id)) {
       c.priority = 'P3';

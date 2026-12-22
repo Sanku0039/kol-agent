@@ -179,6 +179,8 @@ async function monitor(db, rule, placements) {
     await compare(db, rule, rows, 'rank', weights);
     await compare(db, rule, rows, 'prompt', weights);
   }
+  const {mature_weeks} = await require('./roi-analysis').analysisParams(db);
+  require('./track-strategy').learn(db,rule,placements,mature_weeks);
   if (holdsFor(db, market, goal).length || !b.remaining) return;
   if (require('./trial-batches').latest(db, market)?.status !== 'paused') {
     require('./creator-advancement').advance(db, rule, placements);
@@ -238,4 +240,4 @@ function start({ db, youtube }) {
   return () => { clearInterval(timer); clearInterval(videoTimer); };
 }
 
-module.exports = { start, configure, resume, gateFor, reserve, lineage, cycle, report, summarize };
+module.exports = { budget, holdsFor, start, configure, resume, gateFor, reserve, lineage, cycle, report, summarize };

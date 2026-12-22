@@ -51,6 +51,7 @@ const qs = (o) => {
 };
 
 export const api = {
+  trackProfile: (market, body) => request('/decisions/' + market + '/profile', { method: 'POST', body }),
   decisions: market => request('/decisions/' + market),
   trackVideo: (market, body) => request('/decisions/' + market + '/video', { method: 'POST', body }),
   refreshCreator: (market, body) => request('/decisions/' + market + '/refresh', { method: 'POST', body }),

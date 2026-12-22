@@ -10,6 +10,45 @@ afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 const base = {
   market: 'PK', goal: 'growth', placements: [], weights: [], creators: [], pool: 1, incomplete: 2, weeks: 4,
 };
+const trackFixtures = [{id:'core',terms:['alpha','beta'],manual:false},{id:'games',terms:['games'],manual:true}];
+
+test('track setup sends local evidence, terms and thresholds only on save', async () => {
+  const write=show({...base,policy:{rule:{remaining:50000}},strategy:{plan:null,tracks:trackFixtures,
+    defaults:{runs:3,terms:2},foreign:[]}});
+  fireEvent.click(await screen.findByText('Tracks'));
+  fireEvent.change(screen.getByLabelText('Local evidence'),{target:{value:'interviews 2026'}});
+  fireEvent.change(screen.getByLabelText('Consecutive runs'),{target:{value:'4'}});
+  expect(write).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText('Enable track strategy'));
+  await waitFor(()=>expect(write).toHaveBeenCalledWith('PK',expect.objectContaining({
+    action:'tracks',main:'core',profile:'interviews 2026',options:{runs:4,terms:2},tracks:trackFixtures,
+  })));
+});
+
+test('Indonesia profile preview cannot save research into the active market', async () => {
+  const write=show({...base,policy:{rule:{remaining:1000}},strategy:{plan:null,tracks:trackFixtures,foreign:[],defaults:{terms:2}}});
+  const preview=vi.spyOn(api,'trackProfile').mockResolvedValue({target:'ID',terms:['local'],hypothesis:'Test only',counterexample:'Missing'});
+  fireEvent.click(await screen.findByText('Tracks'));
+  fireEvent.change(screen.getByLabelText('Preview market'),{target:{value:'ID'}});
+  fireEvent.change(screen.getByLabelText('Local evidence'),{target:{value:'Survey in Jakarta'}});
+  fireEvent.click(screen.getByText('Preview hypothesis'));
+  expect(await screen.findByText('Test only')).toBeVisible();
+  expect(preview).toHaveBeenCalledWith('PK',{goal:'growth',target:'ID',evidence:'Survey in Jakarta'});
+  expect(screen.getByText('Enable track strategy')).toBeDisabled();
+  fireEvent.change(screen.getByLabelText('Preview market'),{target:{value:'PK'}});
+  expect(screen.getByLabelText('Local evidence')).toHaveValue('');
+  expect(write).not.toHaveBeenCalled();
+});
+
+test('a track comparison is distinct from random sampling', async () => {
+  const plan={tracks:trackFixtures,main:'core',options:{perBand:2},streak:[],models:{},revision:'r'};
+  const write=show({...base,policy:{rule:{remaining:100000}},strategy:{plan,foreign:[],totals:{},perTrack:[],trials:[],events:[]}});
+  fireEvent.click(await screen.findByText('Tracks'));
+  fireEvent.change(screen.getByLabelText('Sampling method'),{target:{value:'compare'}});
+  fireEvent.click(screen.getByText('Draw pilot sample'));
+  await waitFor(()=>expect(write).toHaveBeenCalledWith('PK',{action:'track_sample',goal:'growth',size:2,design:'compare',track:'core'}));
+});
+
 const creator = { id: 'c', name: 'Game Creator', fingerprint: 'abc', titles: ['Review'], tier: 'P3', version: 0 };
 function show(response) {
   vi.spyOn(api, 'decisions').mockResolvedValue(response);

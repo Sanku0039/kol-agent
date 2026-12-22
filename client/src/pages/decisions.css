@@ -18,4 +18,9 @@
 .dc-check { margin: 10px 0; padding: 10px 12px; border-left: 3px solid var(--danger); background: var(--danger-bg); border-radius: 5px; }
 .decisions .dc-risk { color: var(--danger); }
 .decisions [role=alert] { position: sticky; top: 8px; background: var(--danger-bg); padding: 10px; z-index: 1; }
+.dc-track { display:grid; gap:16px; min-width:0; overflow-wrap:anywhere; }
+.dc-track .dc-line, .dc-track details { margin:14px 0; }
+.dc-track textarea { width:100%; resize:vertical; }
+.dc-track summary { color:var(--accent); cursor:pointer; }
+.dc-budgets { display:grid; grid-template-columns:repeat(auto-fit,minmax(145px,1fr)); gap:16px; margin-top:20px; }
 .decisions progress { width: 100%; accent-color: var(--accent); height: 9px; margin-top: 12px; }

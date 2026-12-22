@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { useI18n } from '../i18n';
+import TrackPanel, { trackName } from './TrackPanel';
 import './decisions.css';
 
 const money = n => n == null ? '—' : '¥' + (n / 100).toFixed(2);
@@ -10,7 +11,7 @@ const primary = 'btn btn-primary btn-sm';
 const secondary = 'btn btn-secondary btn-sm';
 const danger = 'btn btn-danger btn-sm';
 
-const holds = ['reserve','reserve_budget','promotion_warning', 'paused', 'rejected', 'cost_hold', 'monthly_cap', 'creator_cost'];
+const holds = ['track_budget','pilot_budget','reserve','reserve_budget','promotion_warning', 'paused', 'rejected', 'cost_hold', 'monthly_cap', 'creator_cost'];
 
 function Controls({ data, act, t }) {
   const { rule, results, holds: incidents, notices, lark } = data.policy;
@@ -137,9 +138,11 @@ function Creator({ c, data, t, act }) {
   const b = data.batch;
   const withinCap = !data.policy?.rule || data.policy.rule.remaining >= cents(quote);
   const withinReserve = !c.reserve || cents(quote) <= c.reserve.remaining;
-  const canCommit = withinCap && withinReserve && (!p3 || (b?.goal === data.goal && b?.status === 'open' && b.remaining >= cents(quote)));
+  const withinTrack = !c.strategy || cents(quote) <= c.strategy.remaining;
+  const canCommit = withinCap && withinTrack && withinReserve && (!p3 || (b?.goal === data.goal && b?.status === 'open' && b.remaining >= cents(quote)));
   const review = decision => act({ action: 'review', id: c.id, fingerprint: c.fingerprint, note, decision, false_positive: clear });
   const reasons = {
+    track_budget: t('赛道预算已用完','Track budget exhausted'), pilot_budget: t('等待 P3 批次','Awaiting P3 batch'),
     sample: t('抽样复核', 'Blind sample'), brand_safety: t('品牌安全', 'Brand safety'), anomaly: t('互动异常', 'Unusual engagement'),
     reserve: t('暂拒合作', 'On reserve'), reserve_budget: t('等待可用的 P3 试投预算', 'Awaiting P3 pilot budget'),
     advanced_review: t('晋升后资料有变，需重新复核', 'Evidence changed since approval'),
@@ -157,6 +160,8 @@ function Creator({ c, data, t, act }) {
         <span>{c.contact || (c.reachable ? t('有邮箱', 'Email available') : t('缺邮箱', 'No email'))}</span>
       </>}
     </div>
+    {c.strategy && <p className="dc-stats">{trackName(c.strategy.track,t)} · {trackName(c.strategy.bucket,t)}
+      {c.strategy.pilot && t(' · 小额试投',' · Capped pilot')} · {t('赛道或试投可用','Track or pilot available')} {money(c.strategy.remaining)}</p>}
     {c.reserve && <div className="dc-check">
       <strong>{c.reserve.phase === 'held' ? t('异常流量暂拒 · 等待同市场连续两次搜索低产出', 'Held for unusual traffic · Waiting for two low-yield searches')
         : c.reserve.phase === 'checking' ? t('正在等待五条合格的新视频数据', 'Waiting for five qualifying videos')
@@ -236,7 +241,8 @@ function Creator({ c, data, t, act }) {
         </div>
         {g.range && cents(quote) > g.range[1] && <p className="dc-risk">{t('高于历史四分位区间，建议核对交付范围，协商置顶或二次展示。', 'Above the historical range. Check scope and discuss a pinned link or second placement.')}</p>}
         {!withinReserve && <p className="dc-risk">{t('超过该博主本批次的试投限额。', 'Over this creator’s pilot limit for the batch.')}</p>}
-        {withinReserve && !canCommit && <p className="dc-risk">{!withinCap ? t('超出该市场当前目标的月预算。', 'Over the monthly market budget.') : t('缺少当前目标的 P3 批次或可用预算不足。', 'Open a matching P3 batch or check the remaining limit.')}</p>}
+        {!withinTrack && <p className="dc-risk">{t('超过赛道或单人试投余额','Exceeds track or pilot balance')}</p>}
+          {withinTrack && withinReserve && !canCommit && <p className="dc-risk">{!withinCap ? t('超出该市场当前目标的月预算。', 'Over the monthly market budget.') : t('缺少当前目标的 P3 批次或可用预算不足。', 'Open a matching P3 batch or check the remaining limit.')}</p>}
         <div className="dc-line">
           <label><input type="checkbox" required /> {t('我已确认价格和交付，登记费用承诺', 'I confirm the terms and commitment')}</label>
           <button className={primary} disabled={!canCommit}>{t('登记合作', 'Record commitment')}</button>
@@ -275,7 +281,7 @@ export default function DecisionsPage() {
       else await api.decide(market, { goal: data.goal, ...body });
       const next = await api.decisions(market);
       setData(next);
-      if (body.action === 'sample') { setTab('review'); setQuery(''); setSize(1); }
+      if (body.action === 'sample' || body.action === 'track_sample') { setTab('review'); setQuery(''); setSize(1); }
       if (body.action === 'commit') setTab('deals');
     } catch (e) { setError(e.message); }
     finally { setBusy(false); }
@@ -290,7 +296,7 @@ export default function DecisionsPage() {
   const shown = groups[tab]?.filter(c => c.name.toLowerCase().includes(query.trim().toLowerCase()));
   const tabs = {
     rank: t('候选排序', 'Ranking'), review: t('待复核', 'Review'), held: t('已拦截', 'Held'),
-    reserve: t('暂拒与试投', 'Reserve & pilots'), potential: t('潜力博主', 'Growth watch'), controls: t('成本风控', 'Cost controls'),
+    tracks: t('赛道策略','Tracks'), reserve: t('暂拒与试投', 'Reserve & pilots'), potential: t('潜力博主', 'Growth watch'), controls: t('成本风控', 'Cost controls'),
     deals: t('预算与结算', 'Budget & results'), weights: t('权重学习', 'Learning'),
   };
   return <div className="page-container decisions">
@@ -339,6 +345,7 @@ export default function DecisionsPage() {
           {data.placements.map(p => <Placement key={p.id} p={p} act={act} t={t} />)}
         </section>
       </>}
+      {tab === 'tracks' && data.strategy && <TrackPanel key={market+data.goal+(data.strategy.plan?.revision || '')} data={data} act={act} t={t}/>}
       {tab === 'controls' && data.policy && <Controls key={market + data.goal} data={data} act={act} t={t} />}
       {tab === 'weights' && <section className="card">
         <h3 className="section-title">{t('匹配度 / 内容表现 / 数据可信度', 'Fit / Performance / Confidence')}</h3>

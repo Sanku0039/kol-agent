@@ -3,22 +3,21 @@ const { randomInt } = require('crypto');
 const { handle } = require('./http');
 const { fail, nowIso, newId, parseJson } = require('../util');
 const { listCandidates } = require('../channels');
-const { outreachEmailOf } = require('../outreach');
 const { marketOf } = require('../outreach-email');
-const { videoQuality, sampleQuality } = require('../video-quality');
+const { videoQuality } = require('../video-quality');
 const { fetchChannelEvidence } = require('../youtube-discovery');
 const { eligibility } = require('../eligibility');
 const { setSetting } = require('../settings');
-const { analysisParams } = require('../roi-analysis');
+const { context } = require('../decision-context');
 const { currentRates } = require('../fx');
 const rank = require('../ranking');
 const advancement = require('../creator-advancement');
 const growth = require('../channel-growth');
-const scoreMix = require('../score-mix');
 const policy = require('../cost-policy');
 const weekly = require('../weekly-feedback');
 const notices = require('../policy-notices');
 const budgets = require('../trial-batches');
+const tracks = require('../track-strategy');
 
 function check(ok, code, message) {
   if (!ok) throw fail(code, message);
@@ -38,44 +37,6 @@ async function benchmarks(db, market, weeks) {
       AND NOT EXISTS(SELECT 1 FROM placements p WHERE p.deal_id=d.id)`).all(market, until)
     .map(d => ({ ...d, cost: Math.round(100 * d.local_cost / rates[d.currency]) }))
     .filter(d => d.cost > 0 && Number.isSafeInteger(d.cost));
-}
-
-async function context(db, market) {
-  check(marketOf(market), 'MARKET', 'Choose a market');
-  const goal = await rank.goalOf(db, market);
-  const { mature_weeks: weeks } = await analysisParams(db);
-  const batch = budgets.latest(db, market);
-  const placements = db.raw.prepare(`SELECT p.*, c.name FROM placements p JOIN channels c ON c.id=p.channel_id
-    WHERE p.market=? ORDER BY p.signed_at DESC`).all(market);
-  const weights = rank.rankings(db, market, goal, placements);
-  const promoted = advancement.existing(db, market, goal);
-  const candidates = await listCandidates(db, 'country=?', [market]);
-  const gates = eligibility(db, candidates.map(c => c.id));
-  const creators = candidates.map(c => {
-    const gate = gates.get(c.id);
-    // Show the same quick check for older saved samples without changing
-    // their review fingerprint or requesting refreshed channel data.
-    const v = gate.videos;
-    const videos = v?.alerts?.includes('spike') && !v.checks && Array.isArray(v.sample)
-      ? { ...v, checks: sampleQuality(v.sample).checks } : v;
-    const earned = gate.reserve ? null : gate.tier && promoted.get(c.id);
-    const tier = earned ? 'P1' : gate.tier;
-    const block = earned && gate.block === 'p3' ? 'advanced_review' : gate.block;
-    const w = rank.assignment(weights.find(x => x.tier === tier), c.id);
-    const fit = earned ? c.llm_score : scoreMix.fit(c.llm_score, c.relevance_score, w?.mix);
-    const features = rank.features(fit, videos, goal);
-    return {
-      id: c.id, market, name: c.channel_name, youtube_id: c.youtube_id, titles: c.recent_titles.slice(0, 5),
-      reachable: !!outreachEmailOf(c).email, contact: c.email_status, tier, block,
-      trial: gate.trial, risk: gate.risk, decision: gate.decision, fingerprint: gate.fingerprint,
-      risks: c.llm_risks, videos, features, fit, llm_score: c.llm_score, rule_score: c.relevance_score,
-      advancement: earned, reserve: gate.reserve, subscribers: c.subscribers,
-      rule_weight: earned || c.relevance_score == null ? 0 : w?.mix.rule ?? 0,
-      score: w && !gate.incomplete ? rank.score(features, w.weights) : null,
-      version: w?.version, weights: w?.weights, rank_arm: w?.arm, rank_experiment: w?.experiment,
-    };
-  });
-  return { market, goal, weeks, batch, placements, weights, creators };
 }
 
 function matchingDeals(history, p) {
@@ -122,6 +83,7 @@ async function dashboard(db, market, config) {
         AND p.signed_at>=s.sampled_at AND p.tier='P3' AND p.settled_at IS NOT NULL) THEN 1 END) AS settled
     FROM sampled s LEFT JOIN emails e ON e.channel_id=s.channel_id AND e.sent_at>=s.sampled_at`).get(market);
   return { ...ctx, creators, placements, funnel,
+    strategy: ctx.strategy ? tracks.summary(db,ctx.strategy) : tracks.disabled(db,market,ctx.goal,ctx.weeks),
     p3_learning: advancement.patterns(db, market, ctx.goal, ctx.weeks),
     growth: watch,
     policy: { ...policy.report(db, market, ctx.goal), lark: notices.configured(config) },
@@ -153,12 +115,16 @@ function commit(db, ctx, c, body) {
   if (trial) budgets.checkCapacity(batch, goal, body);
   if (c.reserve) check(trial && c.reserve.phase === 'trial' && quote <= c.reserve.remaining,
     'RESERVE_CAP', 'Returning creators are limited to 10% of the P3 batch per creator');
+  if (c.strategy) {
+    check(!c.strategy.pilot || (trial && weeks === c.strategy.weeks), 'TRIAL', 'Pilot requires P3 and the original observation period');
+    check(quote <= c.strategy.remaining,'TRACK_CAP','Track or pilot budget exceeded');
+  }
   const signed = nowIso();
   const due = new Date(Date.parse(signed) + weeks * 7 * 86400000).toISOString();
   const keyword = db.raw.prepare('SELECT found_keyword FROM channels WHERE id=?').get(c.id).found_keyword;
   const source = body.contact_source ?? 'unknown';
   check(['agent', 'manual', 'unknown'].includes(source), 'SOURCE', 'Choose a contact source');
-  const snapshot = JSON.stringify({ keyword, contact_source: source, features: c.features, score: c.score, fit: c.fit, videos: c.videos,
+  const snapshot = JSON.stringify({ keyword, strategy:c.strategy || undefined, contact_source: source, features: c.features, score: c.score, fit: c.fit, videos: c.videos,
     growth: growth.asOf(db, c.id, signed), titles: c.titles,
     reserve: c.reserve ? { checked_at: c.reserve.checked_at, cap: Math.floor(batch.cap / 10) } : undefined,
     weeks, subscribers: c.subscribers, rule_score: c.rule_score, llm_score: c.llm_score, rule_weight: c.rule_weight,
@@ -166,8 +132,14 @@ function commit(db, ctx, c, body) {
     ...(c.advancement ? { origin: 'P3', advancement: c.advancement.at }
       : { rank_arm: c.rank_arm, rank_experiment: c.rank_experiment }),
     version: c.version, weights: c.weights, trial: c.trial, approval: c.decision, fingerprint: c.fingerprint });
+  const placement = newId();
   db.raw.prepare(`INSERT INTO placements(id,channel_id,market,tier,goal,batch_id,quote,snapshot,signed_at,due_at)
-    VALUES(?,?,?,?,?,?,?,?,?,?)`).run(newId(), c.id, market, c.tier, goal, trial ? batch.id : null, quote, snapshot, signed, due);
+    VALUES(?,?,?,?,?,?,?,?,?,?)`).run(placement, c.id, market, c.tier, goal, trial ? batch.id : null, quote, snapshot, signed, due);
+  if (c.strategy?.pilot) {
+    const saved = db.raw.prepare(`UPDATE track_trials SET placement_id=? WHERE market=? AND goal=? AND channel_id=?
+      AND cohort=? AND selected=1 AND placement_id IS NULL`).run(placement,market,goal,c.id,c.strategy.pilot);
+    check(saved.changes === 1, 'STALE','Pilot changed');
+  }
 }
 
 async function settle(db, ctx, body) {
@@ -202,6 +174,12 @@ async function apply(db, market, body) {
   check(body.goal === ctx.goal, 'STALE', 'Refresh the market goal');
   const note = noteOf(body);
   switch (action) {
+    case 'tracks':
+      tracks.configure(db,market,ctx.goal,body);
+      break;
+    case 'track_sample':
+      require('../track-trials').draw(db,ctx,body.track,body.design,body.size);
+      break;
     case 'limits':
       policy.configure(db, market, ctx.goal, body);
       break;
@@ -257,6 +235,7 @@ async function apply(db, market, body) {
 module.exports = function decisionRoutes(deps) {
   const { db, config } = deps;
   const r = express.Router();
+  r.post('/:market/profile', handle(req => require('../track-profile').preview(deps,req.params.market,req.body || {})));
   r.get('/:market', handle(req => dashboard(db, req.params.market, config)));
   // Explicit refresh for pre-migration creators. No score, draft or send.
   r.post('/:market/refresh', handle(async req => {

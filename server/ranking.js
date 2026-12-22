@@ -81,7 +81,7 @@ function rankings(db, market, goal, placements) {
     const group = placements.filter(p => {
       if (p.tier !== tier || p.goal !== goal || p.market !== market) return false;
       const snapshot = parseJson(p.snapshot);
-      return !snapshot?.advancement && !snapshot?.reserve;
+      return !snapshot?.advancement && !snapshot?.reserve && !snapshot?.strategy;
     });
     const rows = group.map(p => {
       const s = parseJson(p.snapshot) || {};
@@ -161,4 +161,4 @@ async function keywordFeedback(db, market) {
   return { goal, observed: rows, exploring, p3_traits: learning.traits };
 }
 
-module.exports = { goalOf, features, score, guidance, GOALS, TIERS, propose, current, assignment, rankings, changeWeights, keywordFeedback };
+module.exports = { evaluate, goalOf, features, score, guidance, GOALS, TIERS, propose, current, assignment, rankings, changeWeights, keywordFeedback };

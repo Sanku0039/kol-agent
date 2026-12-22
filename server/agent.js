@@ -186,7 +186,7 @@ function agentSteps(deps, settings, runId) {
     const fixedList = settings.keywords.filter(k => k.arm === 'fixed').map(k => k.keyword);
     const prior = (await db.queryOne('SELECT COUNT(*) AS n FROM agent_runs WHERE market = ? AND id != ? AND created_at <= (SELECT created_at FROM agent_runs WHERE id = ?)',
       [settings.market, runId, runId])).n;
-    const order = rotate(fixedList, prior);
+    const order = settings.selection ? fixedList : rotate(fixedList, prior);
     const fixed = new Map();
     const searched = [];
     const errors = [];
@@ -276,7 +276,7 @@ function agentSteps(deps, settings, runId) {
       units: units + agentUnits,
       arms: {
         fixed: {
-          keywords: searched, start: fixedList.length ? prior % fixedList.length : 0, units, budget: ab.budget.fixed.units, stop,
+          keywords: searched, start: !settings.selection && fixedList.length ? prior % fixedList.length : 0, units, budget: ab.budget.fixed.units, stop,
           pages: Object.fromEntries(moves.map(m => [m.keyword, m.page])),
           channels: arms.fixed.length, new: savedFixed.inserted.length, processed: picked.processed_new.fixed, queued: picked.queued_now.fixed,
           max_new: ab.budget.fixed.max_new,
@@ -301,6 +301,7 @@ function agentSteps(deps, settings, runId) {
       const budget = kwAgent.splitBudget({ runBudget: all.run_quota_budget, remaining: quota.status().remaining, maxNew: settings.max_new });
       const r = await kwAgent.runKeywordAgent(deps, {
         runId, market: settings.market, budget: budget.agent, tryAdjacent: settings.tryAdjacent,
+        fixedForRun:settings.selection?.words,
         getSettings: () => getAgentSettings(db),
         saveSettings: (patch, opts) => saveAgentSettings(db, patch, opts),
       });
@@ -488,6 +489,12 @@ async function startRun(deps, trigger = 'manual', market = null, { tryAdjacent =
   const m = market || all.market;
   if (tryAdjacent && !all.keyword_agent_enabled) throw fail('AGENT_DISABLED', 'Enable the keyword agent to try another audience');
   const settings = { market: m, keywords: kolAgent.runKeywords(all, m), max_new: all.max_new, tryAdjacent };
+  settings.selection = require('./track-strategy').keywords(db,m,all);
+  if (settings.selection) {
+    const {words} = settings.selection;
+    settings.keywords = words.map(keyword => ({keyword,arm:'fixed'}))
+      .concat(settings.keywords.filter(k => k.arm === 'agent' && !words.includes(k.keyword)));
+  }
   const id = newId();
   await db.exec(
     `INSERT INTO agent_runs (id, status, trigger_type, market, keywords, max_new, steps, created_at)
@@ -510,6 +517,7 @@ async function startRun(deps, trigger = 'manual', market = null, { tryAdjacent =
         },
       });
       require('./creator-reserve').requestChecks(db, m);
+      if (settings.selection) await require('./track-strategy').finish(db,id,settings.selection);
     } catch (e) {
       await db.exec("UPDATE agent_runs SET status = 'error', error = ?, finished_at = ? WHERE id = ?", [String(e.message).slice(0, 500), nowIso(), id]);
     }

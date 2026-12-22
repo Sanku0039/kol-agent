@@ -15,6 +15,7 @@ function assess(r) {
   const incomplete = !!(r.queued_at || (r.state && r.state !== 'ready') ||
     (r.found_run_id && (!r.checked || !ai)) || (r.status && !ai));
   const key = [tier, r.score, r.scored_at, r.country, r.description, r.recent_titles, r.fit_flags, r.risks, r.state, trial, r.videos];
+  if (r.allocation) key.push(r.allocation.revision,r.allocation.track,r.allocation.bucket,r.allocation.pilot,r.allocation.model);
   if (r.phase) key.push(r.phase, r.held_at, r.rechecked_at);
   const fingerprint = createHash('sha256').update(JSON.stringify(key)).digest('hex');
   // Rejection persists. New scores or evidence invalidate approval.
@@ -28,13 +29,16 @@ function assess(r) {
     else if (trial) block = 'adjacent_review';
     else if (videos?.alerts?.length) block = 'anomaly';
   }
-  return { tier, risk, trial, incomplete, videos, decision, fingerprint, block, attempts: r.attempts || 0 };
+  if (r.allocation?.pilot && !risk && !incomplete && tier && decision !== 'reject') {
+    if (decision !== 'approve') block = videos?.alerts?.length ? 'anomaly' : 'sample';
+  }
+  return { tier:r.allocation?.pilot && tier ? 'P3' : tier, risk, trial, incomplete, videos, decision, fingerprint, block, attempts: r.attempts || 0 };
 }
 
-function eligibility(db, ids = null) {
+function eligibility(db, ids = null, plans = new Map()) {
   if (ids && !ids.length) return new Map();
   const rows = db.raw.prepare(`
-    SELECT c.id, c.country, c.description, c.recent_titles, c.fit_flags, c.found_run_id, c.queued_at,
+    SELECT c.id, c.country, c.found_keyword, c.description, c.recent_titles, c.fit_flags, c.found_run_id, c.queued_at,
       x.checked_at AS checked, s.status, s.score, s.risks, s.scored_at,
       e.state, e.videos, e.attempts, v.decision, v.fingerprint,
       h.market AS held_market, h.phase, h.held_at, h.evidence, h.requested_at, h.checked_at AS rechecked_at, h.result,
@@ -48,8 +52,17 @@ function eligibility(db, ids = null) {
     ${ids ? 'WHERE c.id IN (' + inList(ids) + ')' : ''}`).all(...(ids || []));
   const batches = new Map();
   const policies = new Map();
+  const strategy = require('./track-strategy');
+  const weeks = require('./roi-analysis').cleanAnalysisParams(parseJson(db.raw.prepare("SELECT value FROM settings WHERE key='analysis'").get()?.value,{})).mature_weeks;
   return new Map(rows.map(r => {
+    if (r.country && !plans.has(r.country)) plans.set(r.country,strategy.build(db,r.country,strategy.currentGoal(db,r.country),weeks));
+    const p = plans.get(r.country);
+    if (p) {
+      r.allocation = strategy.allocation(p,r.id,r.found_keyword);
+      r.allocation.model = strategy.weights(p,r.allocation.track,tierOf(r.allocation.original ?? r.score))?.id;
+    }
     const gate = assess(r);
+    if (r.allocation) gate.allocation = r.allocation;
     if (gate.tier === 'P3' || r.phase) {
       if (!batches.has(r.country)) {
         const goal = parseJson(db.raw.prepare('SELECT value FROM settings WHERE key=?').get('goal_' + r.country)?.value, 'growth');
@@ -71,8 +84,10 @@ function eligibility(db, ids = null) {
           gate.block = gate.trial && gate.decision !== 'approve' ? 'adjacent_review' : remaining ? null : 'reserve_budget';
         }
       }
+      if (r.allocation?.pilot && !gate.block && (batch?.status !== 'open' || batch.goal !== goal)) gate.block = 'pilot_budget';
       if (!gate.block && batch?.status === 'paused') gate.block = 'paused';
     }
+    if (r.allocation && !gate.block && !r.allocation.remaining) gate.block = 'track_budget';
     if (r.country) {
       if (!policies.has(r.country)) policies.set(r.country, require('./cost-policy').gateFor(db, r.country));
       gate.block = policies.get(r.country)(r.id, gate.tier) || gate.block;

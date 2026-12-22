@@ -444,6 +444,25 @@ function v13(raw) {
   require('./creator-reserve').backfill(raw);
 }
 
+function v14(raw) {
+  raw.exec(`
+    CREATE TABLE track_plans (
+      market TEXT NOT NULL, goal TEXT NOT NULL, plan TEXT NOT NULL, PRIMARY KEY(market,goal)
+    );
+    CREATE TABLE track_events (
+      id INTEGER PRIMARY KEY, market TEXT NOT NULL, goal TEXT NOT NULL, at TEXT NOT NULL,
+      kind TEXT NOT NULL, details TEXT NOT NULL, run_id TEXT UNIQUE
+    );
+    CREATE INDEX track_history ON track_events(market,goal,kind,id);
+    CREATE TABLE track_trials (
+      market TEXT NOT NULL, goal TEXT NOT NULL, track TEXT NOT NULL, channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+      cohort TEXT NOT NULL, at TEXT NOT NULL, arm TEXT NOT NULL, band TEXT NOT NULL,
+      original REAL NOT NULL, rule_score REAL, selected INTEGER NOT NULL, cap INTEGER NOT NULL, weeks INTEGER NOT NULL,
+      placement_id TEXT UNIQUE REFERENCES placements(id), PRIMARY KEY(market,goal,channel_id)
+    );
+  `);
+}
+
 const MIGRATIONS = [
   { version: 2, name: 'roi-feedback lineage and ledgers', up: v2 },
   { version: 3, name: 'channel queue and quota key', up: v3 },
@@ -457,6 +476,7 @@ const MIGRATIONS = [
   { version: 11, name: 'creator advancements', up: v11 },
   { version: 12, name: 'weekly channel observations', up: v12 },
   { version: 13, name: 'creator reserve', up: v13 },
+  { version: 14, name: 'track strategy and trials', up: v14 },
 ];
 const LATEST = MIGRATIONS[MIGRATIONS.length - 1].version;
 
