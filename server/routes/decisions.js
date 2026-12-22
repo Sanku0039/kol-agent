@@ -12,6 +12,7 @@ const { setSetting } = require('../settings');
 const { analysisParams } = require('../roi-analysis');
 const { currentRates } = require('../fx');
 const rank = require('../ranking');
+const scoreMix = require('../score-mix');
 const policy = require('../cost-policy');
 const weekly = require('../weekly-feedback');
 const notices = require('../policy-notices');
@@ -51,12 +52,14 @@ async function context(db, market) {
     const gate = gates.get(c.id);
     const { tier, videos, block } = gate;
     const w = rank.assignment(weights.find(x => x.tier === tier), c.id);
-    const features = rank.features(c.llm_score, videos, goal);
+    const fit = scoreMix.fit(c.llm_score, c.relevance_score, w?.mix);
+    const features = rank.features(fit, videos, goal);
     return {
       id: c.id, market, name: c.channel_name, youtube_id: c.youtube_id, titles: c.recent_titles.slice(0, 5),
       reachable: !!outreachEmailOf(c).email, contact: c.email_status, tier, block,
       trial: gate.trial, risk: gate.risk, decision: gate.decision, fingerprint: gate.fingerprint,
-      risks: c.llm_risks, videos, features, fit: c.llm_score,
+      risks: c.llm_risks, videos, features, fit, llm_score: c.llm_score, rule_score: c.relevance_score,
+      rule_weight: c.relevance_score == null ? 0 : w?.mix.rule ?? 0,
       score: w && !gate.incomplete ? rank.score(features, w.weights) : null,
       version: w?.version, weights: w?.weights, rank_arm: w?.arm, rank_experiment: w?.experiment,
     };
@@ -134,6 +137,7 @@ function commit(db, ctx, c, body) {
   const source = body.contact_source ?? 'unknown';
   check(['agent', 'manual', 'unknown'].includes(source), 'SOURCE', 'Choose a contact source');
   const snapshot = JSON.stringify({ keyword, contact_source: source, features: c.features, score: c.score, fit: c.fit, videos: c.videos,
+    weeks, rule_score: c.rule_score, llm_score: c.llm_score, rule_weight: c.rule_weight,
     ...policy.lineage(db, c.id, c.tier), rank_arm: c.rank_arm, rank_experiment: c.rank_experiment,
     version: c.version, weights: c.weights, trial: c.trial, approval: c.decision, fingerprint: c.fingerprint });
   db.raw.prepare(`INSERT INTO placements(id,channel_id,market,tier,goal,batch_id,quote,snapshot,signed_at,due_at)
@@ -157,9 +161,12 @@ async function settle(db, ctx, body) {
   const views = body.views ?? null;
   check((count(users) || (p.goal === 'reach' && users == null)) && (count(views) || (p.goal === 'growth' && views == null)),
     'RESULT', 'Enter a final outcome, including zero');
+  const contribution = body.contribution ?? null;
+  check(contribution == null || (Number.isSafeInteger(contribution) && Math.abs(contribution) <= 1e12),
+    'CONTRIBUTION', 'Enter the attributed value before the creator fee in CNY cents or leave it blank');
   // Do not discard a cost overrun. It must count towards the stop condition.
-  db.raw.prepare(`UPDATE placements SET cost=?, users=?, views=?, settled_at=?, deal_id=? WHERE id=?`)
-    .run(budgets.money(cost), users ?? null, views, nowIso(), p.deal_id || body.deal_id || null, p.id);
+  db.raw.prepare(`UPDATE placements SET cost=?, users=?, views=?, settled_at=?, deal_id=?, contribution=? WHERE id=?`)
+    .run(budgets.money(cost), users ?? null, views, nowIso(), p.deal_id || body.deal_id || null, contribution, p.id);
   if (p.batch_id) db.raw.prepare('UPDATE trial_batches SET sealed_at=COALESCE(sealed_at,?) WHERE id=?').run(nowIso(), p.batch_id);
 }
 

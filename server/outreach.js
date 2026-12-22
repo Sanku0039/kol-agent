@@ -260,7 +260,7 @@ async function scheduleOutreach(deps, emailIds, { limit, now = new Date() } = {}
   const gates = eligibility(db, drafts.map(r => r.id));
   const skipped = [];
   const rows = [];
-  for (const r of priority.rankCandidates(drafts)) {
+  for (const r of await priority.rankLive(db, drafts)) {
     const gate = gates.get(r.id).block;
     if (gate) { skipped.push({ email_id: r.email_id, reason: gate }); continue; }
     const a = addr(r.to_email);
@@ -398,7 +398,7 @@ async function draftOutreach(deps, rows) {
   const { db, llm } = deps;
   const settings = await getOutreachSettings(db);
   const gates = eligibility(db, rows.map(r => r.id));
-  rows = rows.filter(r => !gates.get(r.id)?.block);
+  rows = await priority.rankLive(db, rows.filter(r => !gates.get(r.id)?.block));
   const ready = [];
   const usage = { drafted: 0, flagged: 0, errors: 0, input_tokens: 0, output_tokens: 0, cache_hit_tokens: 0, cost_usd: 0, model: null };
   await markDrafting(db, rows.map(r => r.id));
@@ -406,8 +406,7 @@ async function draftOutreach(deps, rows) {
     try {
       const { email } = outreachEmailOf(row);
       if (!email) throw new Error('no email');
-      const pr = priority.priorityOf(row);
-      const r = await o.writeOutreach({ ...row, ...pr }, o.briefForMarket(settings.brief, settings.contacts_by_market, o.marketOf(row.country)), { complete: completeFor(llm, 'draft') });
+      const r = await o.writeOutreach(row, o.briefForMarket(settings.brief, settings.contacts_by_market, o.marketOf(row.country)), { complete: completeFor(llm, 'draft') });
       usage.input_tokens += r.input_tokens || 0;
       usage.output_tokens += r.output_tokens || 0;
       usage.cache_hit_tokens += r.cache_hit_tokens || 0;

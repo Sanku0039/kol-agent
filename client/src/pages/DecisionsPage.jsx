@@ -131,6 +131,10 @@ function Creator({ c, data, t, act }) {
         <span>{c.contact || (c.reachable ? t('有邮箱', 'Email available') : t('缺邮箱', 'No email'))}</span>
       </>}
     </div>
+    {c.llm_score != null && c.rule_score != null && <p className="dc-stats">
+      {t('规则原分', 'Rule')} {c.rule_score} · {t('模型原分', 'Model')} {c.llm_score} · {t('匹配度', 'Fit')} {c.fit}
+      {' · '}{t('规则权重', 'Rule weight')} {c.rule_weight}%
+    </p>}
     <p>{c.titles?.slice(0, 3).join(' · ')}</p>
     <div className="dc-line dc-stats">
       <span>{t('可比视频', 'Comparable videos')} {v?.sample?.length ?? 0}/5</span>
@@ -289,11 +293,23 @@ export default function DecisionsPage() {
         <h3 className="section-title">{t('匹配度 / 内容表现 / 数据可信度', 'Fit / Performance / Confidence')}</h3>
         <p>{t('每档至少 20 位不同博主的完整结算样本。只用早期结果调参，后期样本中排名前半的每百元产出提升超过 5% 才建议调整。历史回测仍有选择偏差。', 'At least 20 distinct settled creators per tier. Tune on earlier outcomes. Propose only above 5% improvement in top-half results per ¥100 on later data. Selection bias remains.')}</p>
         <p className="section-hint">{t('配置成本规则后，达标的权重在结算时自动更新。20% 的候选继续用旧权重作对照。', 'With cost controls, qualifying weights update at settlement. A 20% control group keeps the old weights.')}</p>
+        <p className="section-hint">{t('匹配度按同市场、目标和档位的结算表现学习。规则原分先按历史分布换算。样本不足时沿用现有权重，P3 复核和预算限制保持不变。', 'Fit learns from paired scores in the same market, goal and tier. Rule scores are scaled using historical data. Limited evidence keeps the existing mix. P3 checks and budgets still apply.')}</p>
         {data.weights.map(w => <div className="dc-creator" key={w.tier}><div className="dc-line">
           <b>{w.tier}</b><span>{w.weights.join('% / ')}%</span>
           <span>{t('可用样本', 'Eligible')} {w.n} · {t('版本', 'Version')} {w.version}</span>
           {!!w.version && <button className={secondary} onClick={() => act({ action: 'rollback', tier: w.tier, version: w.version })}>{t('回滚', 'Rollback')}</button>}
         </div>
+        {w.sources && <>
+          <p>{t('匹配度构成', 'Fit mix')} · {t('规则', 'Rule')} {w.mix.rule}% / {t('大模型', 'Model')} {100 - w.mix.rule}%
+            {' · '}{t('双评分样本', 'Paired creators')} {w.sources.n} · {w.sources.weeks} {t('周', 'weeks')}</p>
+          {w.lastMix && <p>{t('本版上线时的验证结果', 'Validation at release')} · n={w.lastMix.test} · {t('每百元产出', 'Results per ¥100')} {w.lastMix.before.per100.toFixed(2)} → {w.lastMix.after.per100.toFixed(2)}
+            {' · '}ROI {percent(w.lastMix.before.roi)} → {percent(w.lastMix.after.roi)}</p>}
+          {w.sources.after && <p>{t('候选规则权重', 'Candidate rule weight')} {w.sources.candidate}% · {t('验证集每百元产出', 'Holdout results per ¥100')} {w.sources.before.per100.toFixed(2)} → {w.sources.after.per100.toFixed(2)}
+            {w.sources.after.roi == null
+              ? t(' · 收益数据不全，本次只比较成本效率', ' · Incomplete revenue data. Comparing cost efficiency only.')
+              : <> · ROI {percent(w.sources.before.roi)} → {percent(w.sources.after.roi)}</>}
+            {w.sources.roi_blocked && <strong className="dc-risk"> · {t('收益未达标，保留当前组合', 'ROI check failed. Current mix retained.')}</strong>}</p>}
+        </>}
         {w.after != null && <p>{t('后期验证每百元产出', 'Later outcomes per ¥100')} {w.before.toFixed(2)} → {w.after.toFixed(2)} · n={w.test}</p>}
         {w.shadow && <p>{t('备选权重，仅回测', 'Alternative for evaluation only')} {w.shadow.join(' / ')}</p>}
         {w.proposal && !data.policy?.rule && <button className={primary} onClick={() => act({ action: 'approve_weights', tier: w.tier, version: w.version, weights: w.proposal })}>{t('批准权重', 'Approve')} {w.proposal.join(' / ')}</button>}
@@ -351,6 +367,7 @@ function Placement({ p, act, t }) {
     e.preventDefault();
     const f = new FormData(e.target);
     act({ action: 'settle', id: p.id, confirmed: true, deal_id: deal || null, cost: cents(f.get('cost')),
+      contribution: f.get('contribution') === '' ? null : cents(f.get('contribution')),
       users: growth ? Number(f.get('result')) : null, views: growth ? null : Number(f.get('result')) });
   }
   return <article className="dc-creator">
@@ -359,6 +376,7 @@ function Placement({ p, act, t }) {
       {p.settled_at ? <span>{t('已结算', 'Settled')} {money(p.cost)} · {growth ? p.users : p.views}</span>
         : <span>{t('观察截止', 'Matures')} {new Date(p.due_at).toLocaleString()}</span>}
     </div>
+    {p.settled_at && p.contribution != null && <p>{t('合作利润', 'Contribution after creator cost')} {money(p.contribution - p.cost)} · ROI {percent((p.contribution - p.cost) / p.cost)}</p>}
     <Weekly p={p} act={act} t={t} />
     {!p.settled_at && Date.parse(p.due_at) <= Date.now() && <form className="dc-line" onSubmit={submit}>
       <select className="form-input" value={deal} onChange={e => setDeal(e.target.value)}>
@@ -368,6 +386,8 @@ function Placement({ p, act, t }) {
       {!deal && <label>{t('总费用', 'Total')} ¥<input type="number" className="form-input" name="cost" required min="0.01" step="0.01" /></label>}
       {(!growth || !deal) && <label>{growth ? t('完成首次任务的新增用户', 'Activated users') : t('目标市场有效播放', 'Target views')}
         <input type="number" className="form-input" name="result" required min="0" step="1" /></label>}
+      <label>{t('归因收入扣除其他成本，未扣博主费用（选填）', 'Attributed value after other costs, before creator fee (optional)')} ¥
+        <input type="number" className="form-input" name="contribution" step="0.01" /></label>
       <label><input type="checkbox" required /> {t('已完成归因与结算', 'Final results confirmed')}</label>
       <button className={primary}>{t('保存结算', 'Settle')}</button>
     </form>}

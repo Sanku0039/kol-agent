@@ -806,13 +806,11 @@ async function runKeywordAgent(deps, { runId, market, budget, getSettings, saveS
     },
     async get_top_channels(args) {
       const k = Math.max(1, Math.min(LIMITS.top_channels, parseInt(args.k, 10) || 5));
-      const order = { P1: 0, P2: 1, P3: 2 };
       const candidates = await listCandidates(db, 'country = ?', [market]);
       const gates = eligibility(db, candidates.map(c => c.id));
       const keywords = new Map(db.raw.prepare('SELECT id,found_keyword FROM channels WHERE country=?').all(market).map(r => [r.id, r.found_keyword]));
-      const list = priority.rankCandidates(candidates)
+      const list = (await priority.rankLive(db, candidates))
         .filter(c => c.priority_source === 'ai' && !gates.get(c.id).block)
-        .sort((a, b) => (order[a.priority] ?? 3) - (order[b.priority] ?? 3) || (b.llm_score || 0) - (a.llm_score || 0) || (b.subscribers || 0) - (a.subscribers || 0))
         .slice(0, k);
       return {
         channels: list.map(c => ({

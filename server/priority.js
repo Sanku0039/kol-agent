@@ -30,14 +30,32 @@ function priorityOf(row) {
   return { priority: tierOf(score), priority_score: score, priority_source: ai ? 'ai' : 'rule' };
 }
 
-/** Annotate and sort: AI-scored first, then by score, then by subscribers. */
+const annotate = r => ({ ...r, ...priorityOf(r) });
+const compare = (a, b) => (a.priority_source === 'ai' ? 0 : 1) - (b.priority_source === 'ai' ? 0 : 1)
+  || b.priority_score - a.priority_score || (b.subscribers || 0) - (a.subscribers || 0);
+
+/** Historical scores and the original tier at signing. */
 function rankCandidates(rows) {
-  return rows
-    .map(r => ({ ...r, ...priorityOf(r) }))
-    .sort((a, b) =>
-      (a.priority_source === 'ai' ? 0 : 1) - (b.priority_source === 'ai' ? 0 : 1)
-      || b.priority_score - a.priority_score
-      || (b.subscribers || 0) - (a.subscribers || 0));
+  return rows.map(annotate).sort(compare);
+}
+
+// Historical reports keep their original scoring source. Live selection can
+// use a validated blend within the same risk tier and keeps the same holds.
+async function rankLive(db, rows) {
+  const ranking = require('./ranking');
+  const { fit } = require('./score-mix');
+  const goals = new Map(), versions = new Map();
+  const ranked = rows.map(annotate);
+  for (const c of ranked) {
+    if (c.priority_source !== 'ai' || !c.country || c.relevance_score == null) continue;
+    if (!goals.has(c.country)) goals.set(c.country, await ranking.goalOf(db, c.country));
+    const key = c.country + ':' + c.priority;
+    if (!versions.has(key)) versions.set(key, ranking.current(db, c.country, goals.get(c.country), c.priority));
+    const w = ranking.assignment(versions.get(key), c.id);
+    c.rule_weight = w.mix.rule;
+    if (w.mix.rule) c.priority_score = fit(c.llm_score, c.relevance_score, w.mix);
+  }
+  return ranked.sort(compare);
 }
 
 /** Tier counts over AI-scored rows, plus how many still only have a rule score. */
@@ -50,4 +68,4 @@ function summarizePriorities(ranked) {
   return out;
 }
 
-module.exports = { BANDS, tierOf, priorityOf, rankCandidates, summarizePriorities };
+module.exports = { BANDS, tierOf, priorityOf, rankCandidates, rankLive, summarizePriorities };

@@ -49,6 +49,30 @@ test('cost controls save integer cents and group size in the selected market', a
   }));
 });
 
+test('learning distinguishes the live scoring mix from a candidate blocked by ROI', async () => {
+  show({ ...base, weights: [{ tier: 'P2', weights: [50, 30, 20], n: 25, version: 1,
+    mix: { rule: 60 }, sources: { n: 20, weeks: 4, candidate: 20, roi_blocked: true,
+      before: { per100: 5, roi: 1.8 }, after: { per100: 8, roi: 1.2 } } }] });
+  fireEvent.click(await screen.findByText('Learning'));
+  expect(screen.getByText(/Paired creators 20/)).toHaveTextContent('Rule 60% / Model 40%');
+  expect(screen.getByText(/Candidate rule weight 20%/)).toHaveTextContent('ROI 180.00% → 120.00%');
+  expect(screen.getByText(/ROI check failed/)).toBeVisible();
+});
+
+test.each([['', null], ['0', 0], ['128.99', 12899]])('settles attributed value "%s" in cents', async (input, saved) => {
+  const write = show({ ...base, placements: [{ ...creator, quote: 10000, goal: 'growth',
+    due_at: '2019-01-01', imports: [] }] });
+  fireEvent.click(await screen.findByText('Budget & results'));
+  fireEvent.change(screen.getByLabelText(/Total/), { target: { value: '100' } });
+  fireEvent.change(screen.getByLabelText(/Activated users/), { target: { value: '8' } });
+  fireEvent.change(screen.getByLabelText(/Attributed value/), { target: { value: input } });
+  fireEvent.click(screen.getByLabelText('Final results confirmed'));
+  fireEvent.click(screen.getByText('Settle'));
+  await waitFor(() => expect(write).toHaveBeenCalledWith('PK', expect.objectContaining({
+    action: 'settle', cost: 10000, contribution: saved, users: 8,
+  })));
+});
+
 test('a personal cost hold has no approval shortcut', async () => {
   show({ ...base, creators: [{ ...creator, block: 'creator_cost' }] });
   fireEvent.click(await screen.findByText(/Held/));

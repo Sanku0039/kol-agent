@@ -410,6 +410,12 @@ function v9(raw) {
   `);
 }
 
+function v10(raw) {
+  // Attributable value in CNY cents after other costs, before the creator fee.
+  // Unknown is distinct from a verified loss or zero.
+  addColumn(raw, 'placements', 'contribution INTEGER');
+}
+
 const MIGRATIONS = [
   { version: 2, name: 'roi-feedback lineage and ledgers', up: v2 },
   { version: 3, name: 'channel queue and quota key', up: v3 },
@@ -419,6 +425,7 @@ const MIGRATIONS = [
   { version: 7, name: 'reviewed drafts', up: v7 },
   { version: 8, name: 'creator decisions and trial budgets', up: v8 },
   { version: 9, name: 'weekly feedback and policy controls', up: v9 },
+  { version: 10, name: 'settlement contribution', up: v10 },
 ];
 const LATEST = MIGRATIONS[MIGRATIONS.length - 1].version;
 

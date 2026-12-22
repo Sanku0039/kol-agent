@@ -2,6 +2,7 @@ const { getSetting } = require('./settings');
 const { parseJson, fail, nowIso } = require('./util');
 const { notify } = require('./policy-notices');
 const { median } = require('./video-quality');
+const source = require('./score-mix');
 
 const TIERS = ['P1', 'P2', 'P3'];
 const GOALS = ['growth', 'reach'];
@@ -58,23 +59,41 @@ function propose(rows, active, after, excluded = []) {
   return info;
 }
 
+// The hot path reads only the deployed policy, never re-fits on candidates.
+function current(db, market, goal, tier) {
+  const version = db.raw.prepare(`SELECT * FROM ranking_versions WHERE market=? AND goal=? AND tier=?
+    AND retired_at IS NULL ORDER BY id DESC LIMIT 1`).get(market, goal, tier);
+  const evidence = parseJson(version?.evidence);
+  const control = evidence?.automatic ? { version: evidence.version, weights: evidence.weights,
+    mix: evidence.mix || source.INITIAL } : null;
+  const lastMix = evidence?.changed_mix ? { n: evidence.sources.n, test: evidence.sources.test,
+    before: evidence.sources.before, after: evidence.sources.after } : null;
+  return { tier, lastMix, version: version?.id || 0, at: version?.at, weights: parseJson(version?.weights, INITIAL[goal]),
+    mix: evidence?.next_mix || source.INITIAL, control };
+}
+
 function rankings(db, market, goal, placements) {
+  const analysis = parseJson(db.raw.prepare("SELECT value FROM settings WHERE key='analysis'").get()?.value, {});
+  const weeks = require('./roi-analysis').cleanAnalysisParams(analysis || {}).mature_weeks;
   return TIERS.map(tier => {
-    const version = db.raw.prepare(`SELECT * FROM ranking_versions WHERE market=? AND goal=? AND tier=?
-      AND retired_at IS NULL ORDER BY id DESC LIMIT 1`).get(market, goal, tier);
-    const weights = parseJson(version?.weights, INITIAL[goal]);
-    const rows = placements.filter(p => p.tier === tier && p.goal === goal && p.market === market)
-      .map(p => ({ ...p, features: parseJson(p.snapshot)?.features }));
-    const retired = db.raw.prepare(`SELECT weights, retired_at FROM ranking_versions
+    const active = current(db, market, goal, tier);
+    const { weights, mix } = active;
+    const group = placements.filter(p => p.tier === tier && p.goal === goal && p.market === market);
+    const rows = group.map(p => {
+      const s = parseJson(p.snapshot) || {};
+      const fit = source.fit(s.llm_score, s.rule_score, mix);
+      return { ...p, features: fit == null || !s.features ? s.features : [fit, ...s.features.slice(1)] };
+    });
+    const retired = db.raw.prepare(`SELECT weights, evidence, retired_at FROM ranking_versions
       WHERE market=? AND goal=? AND tier=? AND retired_at IS NOT NULL ORDER BY retired_at DESC`).all(market, goal, tier);
-    const since = [version?.at, retired[0]?.retired_at].filter(Boolean).sort().pop();
-    const excluded = retired.map(v => v.weights);
-    const evidence = parseJson(version?.evidence);
-    const control = evidence?.automatic ? { version: evidence.version, weights: evidence.weights } : null;
+    const since = [active.at, retired[0]?.retired_at].filter(Boolean).sort().pop();
+    const excluded = retired.filter(v => !parseJson(v.evidence)?.changed_mix).map(v => v.weights);
+    const failed = retired.map(v => parseJson(v.evidence)).filter(v => v?.changed_mix).map(v => v.next_mix.rule);
+    const sources = source.learn(group, mix, since, failed, weeks);
     // A rollback invalidates the old validation window. Keep looking for
     // alternatives offline, without using it again to authorize a release.
     const shadow = retired.length ? propose(rows, weights, null, excluded).proposal : null;
-    return { tier, version: version?.id || 0, weights, control, shadow, ...propose(rows, weights, since, excluded) };
+    return { ...active, sources, shadow, ...propose(rows, weights, since, excluded) };
   });
 }
 
@@ -90,15 +109,23 @@ function changeWeights(db, market, goal, body, rows, automatic = false) {
   if (body.action === 'rollback' && r.version) {
     db.raw.prepare('UPDATE ranking_versions SET retired_at=? WHERE id=?').run(nowIso(), r.version);
     notify(db, market, 'large', goal + ' ' + r.tier + ' 推荐权重回滚，撤下 v' + r.version);
-  } else if (body.action === 'approve_weights' && r.proposal && JSON.stringify(body.weights) === JSON.stringify(r.proposal)) {
+  } else if ((automatic && body.action === 'adopt_mix' && r.sources.proposal) ||
+      (body.action === 'approve_weights' && r.proposal && JSON.stringify(body.weights) === JSON.stringify(r.proposal))) {
     if (db.raw.prepare('SELECT 1 FROM cost_holds WHERE market=? AND goal=? AND resumed_at IS NULL').get(market, goal)) {
       throw fail('POLICY_PAUSED', 'Resolve the cost alert before releasing weights');
     }
+    // Change only one set of weights per experiment. Freeze both policies
+    // for the control group and keep enough evidence to reproduce the split.
+    const changed = body.action === 'adopt_mix';
+    const next = changed ? r.weights : r.proposal;
+    const mix = changed ? r.sources.proposal : r.mix;
+    const evidence = { ...r, automatic, changed_mix: changed, next_mix: mix };
     const insert = db.raw.prepare('INSERT INTO ranking_versions(market,goal,tier,weights,evidence,at) VALUES(?,?,?,?,?,?)')
-      .run(market, goal, r.tier, JSON.stringify(r.proposal), JSON.stringify({ ...r, automatic }), nowIso());
-    const delta = Math.max(...r.proposal.map((w, i) => Math.abs(r.weights[i] - w)));
+      .run(market, goal, r.tier, JSON.stringify(next), JSON.stringify(evidence), nowIso());
+    const delta = changed ? Math.abs(mix.rule - r.mix.rule) : Math.max(...next.map((w, i) => Math.abs(r.weights[i] - w)));
+    const change = changed ? '规则 ' + mix.rule + '% / 模型 ' + (100 - mix.rule) + '%' : next.join('/');
     notify(db, market, delta <= 10 ? 'small' : delta <= 20 ? 'medium' : 'large',
-      goal + ' ' + r.tier + ' 推荐权重 v' + insert.lastInsertRowid + ' · ' + r.proposal.join('/'));
+      goal + ' ' + r.tier + ' 推荐权重 v' + insert.lastInsertRowid + ' · ' + change);
   } else throw fail('NO_PROPOSAL', 'No matching proposal');
 }
 
@@ -128,4 +155,4 @@ async function keywordFeedback(db, market) {
   return { goal, observed: rows, exploring };
 }
 
-module.exports = { goalOf, features, score, guidance, GOALS, TIERS, propose, assignment, rankings, changeWeights, keywordFeedback };
+module.exports = { goalOf, features, score, guidance, GOALS, TIERS, propose, current, assignment, rankings, changeWeights, keywordFeedback };

@@ -31,6 +31,7 @@ function itemOf(r, e) {
     source: r.source,
     priority: r.priority,
     priority_score: r.priority_score,
+    rule_weight: r.rule_weight || 0,
     priority_source: r.priority_source,
     email,
     email_source: source,
@@ -88,7 +89,7 @@ module.exports = function outreachRoutes(deps) {
     // A draft to an address that already has an email sent is never sent: say so on the page.
     const sentTo = await out.sentAddresses(db);
     const gates = eligibility(db);
-    const items = priority.rankCandidates(await listCandidates(db)).map(row => {
+    const items = (await priority.rankLive(db, await listCandidates(db))).map(row => {
       const item = itemOf(row, emails.get(row.id));
       item.creator_hold = gates.get(row.id).block;
       if (item.creator_hold) item.draft_issues.push('creator_hold');

@@ -202,7 +202,9 @@ test('exposure uses final target views, never public views, and counts costs eve
   const [p] = (await get()).placements;
   const result = { goal, id: p.id, confirmed: true, cost: 12000 };
   assert.equal((await post('settle', result, 400)).code, 'RESULT');
-  await post('settle', { ...result, views: 10000 });
+  await post('settle', { ...result, views: 10000, contribution: 111.1 }, 400);
+  await post('settle', { ...result, views: 10000, contribution: 0 });
+  assert.equal((await get()).placements[0].contribution, 0);
   const after = (await get()).batch;
   assert.equal(after.spent, 12000);
   assert.equal(after.unit_cost, 1200);
@@ -268,6 +270,13 @@ test('weekly import drives adjacent eligibility before maturity and never change
   assert.equal((await post('commit', sign, 400)).code, 'OVER_BUDGET');
   await post('commit', { ...sign, quote: 60000, contact_source: 'agent' });
   assert.equal((await get()).placements[0].contact_source, 'agent');
+  const snap = JSON.parse((await db.queryOne('SELECT snapshot FROM placements')).snapshot);
+  assert.equal(snap.rule_score, c.rule_score);
+  assert.equal(snap.llm_score, 72);
+  assert.equal(snap.weeks, 4);
+  assert.equal(snap.rule_weight, 0);
+  await db.exec('UPDATE channels SET rule_score=2 WHERE id=?', [c.id]);
+  assert.equal(JSON.parse((await db.queryOne('SELECT snapshot FROM placements')).snapshot).rule_score, c.rule_score);
   await db.exec("UPDATE placements SET signed_at='2021-11-01',due_at='2021-11-29'");
   const deal = await app.call('POST', '/deals', { channel_id: c.id, app_id: 'A100', deal_date: '2021-11-01', prepay: 4100 });
   assert.equal(deal.status, 200);

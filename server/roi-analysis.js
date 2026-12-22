@@ -57,6 +57,10 @@ const sum = (xs, f) => xs.reduce((a, x) => a + (f(x) || 0), 0);
 /** Parameters: the `analysis` setting over the defaults, then explicit overrides (now, …). */
 async function analysisParams(db, overrides = {}) {
   const s = (await getSetting(db, 'analysis', {})) || {};
+  return cleanAnalysisParams(s, overrides);
+}
+
+function cleanAnalysisParams(s, overrides = {}) {
   const int = (v, min, max, d) => { const n = parseInt(v, 10); return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : d; };
   return {
     mature_weeks: int(s.mature_weeks, 1, 52, DEFAULTS.mature_weeks),
@@ -459,4 +463,4 @@ async function roiFeedback(db, overrides = {}) {
   return analyze(await loadData(db), params);
 }
 
-module.exports = { DEFAULTS, analysisParams, loadData, analyze, roiFeedback };
+module.exports = { DEFAULTS, analysisParams, cleanAnalysisParams, loadData, analyze, roiFeedback };

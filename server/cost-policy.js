@@ -179,7 +179,10 @@ async function monitor(db, rule, placements) {
   }
   if (holdsFor(db, market, goal).length || !b.remaining) return;
   for (const w of weights) {
-    if (w.proposal && w.after * rule.unit_limit >= (goal === 'growth' ? 10000 : 10000000)) {
+    const floor = goal === 'growth' ? 10000 : 10000000;
+    if (w.sources.proposal && w.sources.after.per100 * rule.unit_limit >= floor) {
+      rank.changeWeights(db, market, goal, { action: 'adopt_mix', tier: w.tier, version: w.version }, placements, true);
+    } else if (w.proposal && w.after * rule.unit_limit >= floor) {
       rank.changeWeights(db, market, goal, { action: 'approve_weights', ...w, weights: w.proposal }, placements, true);
     }
   }

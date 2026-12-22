@@ -206,6 +206,12 @@ DeepSeek 会自动缓存提示词的前缀，命中缓存的输入 token 价格�
 - `policy_notices` 保存分级事件和投递状态。Lark 默认关闭。凭据不入库。
 - `placements` 新增累计费用、反馈和推广视频三个可空字段。已有合作不回填联系来源或评分实验。完整使用流程见[合作决策](creator-decisions.md)。
 
+## 第 10 版　结算收益和签约评分
+
+- `placements.contribution` 可为空，单位为人民币分。记录已扣除其他成本、尚未扣除博主费用的归因金额。旧记录保持空值，填 0 表示已核实为零。
+- 新签约在 `snapshot` 中保存观察期、规则分、模型分和实际使用的规则权重。历史记录缺少双评分时不参与组合学习。已发布的权重及换算表保存在 `ranking_versions.evidence`，旧版本默认沿用模型原分。
+- 迁移不修改市场、成本规则和发信设置。使用方法见[合作决策](creator-decisions.md)。
+
 ## 通用邮箱过滤（不改表结构）
 
 - `customercare@`、`support@`、`info@`、`help@`、`noreply@`、`no-reply@` 这类通用邮箱不再当作博主邮箱，另存在联系方式的 `generic_emails` 里。只看 @ 前面的完整名字：`info.creator@` 仍算博主自己的。
