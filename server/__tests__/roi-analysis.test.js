@@ -32,6 +32,40 @@ function data({ channels = [], emails = [], dealRows = [], weeks = {}, fx = [], 
 const PARAMS = { now: NOW, bootstrap_iterations: 500 };
 const week = (pay_date, amount_pkr) => ({ pay_date, amount_pkr, counted: 1 });
 
+test('creator sensitivity removes all repeat orders, keeping zero conversions and excluding other cohorts', () => {
+  const report = (changed = {}) => analyze(data({ dealRows: [
+    { id: 'a', channel_id: 'one', paid_pkr: 4000, users: 10 },
+    { id: 'b', channel_id: 'one', paid_pkr: 4000, users: 0 },
+    { id: 'c', channel_id: 'two', paid_pkr: 2000, users: 10, ...changed },
+    { id: 'd', channel_id: 'three', users: 500, excluded: 1 },
+    { id: 'e', channel_id: 'four', users: 500, deal_date: dayAgo(2) },
+    { id: 'f', channel_id: 'five', users: 500, tier_at_signing: 'P3' },
+    { id: 'g', channel_id: 'six', users: 500, market: 'IN' },
+  ], weeks: Object.fromEntries(Array.from('abcdefg', id => [id, [week(dayAgo(5), 0)]])) }), PARAMS).markets.PK.tiers;
+  const tiers = report();
+  assert.equal(tiers.P1.deals.cost_per_user, 12.5);
+  assert.deepEqual(tiers.P1.creator_sensitivity, { creators: 2, unlinked: 0, range: [5, 20], zero_users: false });
+  assert.equal(tiers.P3.creator_sensitivity.range, null);
+  const noUsers = report({ users: 0 }).P1.creator_sensitivity;
+  assert.equal(noUsers.range, null);
+  assert.equal(noUsers.zero_users, true);
+  const missing = report({ channel_id: null }).P1.creator_sensitivity;
+  assert.equal(missing.unlinked, 1);
+  assert.equal(missing.range, null);
+});
+
+test('the scoring page reads market results from the frozen snapshot', async t => {
+  const app = await startTestApp();
+  t.after(() => app.close());
+  await snapshots.createSnapshot(app.deps.db);
+  const r = await app.call('GET', '/scoring');
+  assert.equal(r.status, 200);
+  assert.equal(r.body.calibration.tiers.P1.creator_sensitivity.creators, 0);
+  for (const market of ['PK', 'IN', 'BD']) {
+    assert.equal(r.body.calibration.markets[market].P3.creator_sensitivity.range, null);
+  }
+});
+
 test('wilson: known intervals, and none without a sample', () => {
   const w = wilson(5, 10);
   assert.ok(Math.abs(w.lo - 0.2366) < 1e-4 && Math.abs(w.hi - 0.7634) < 1e-4);

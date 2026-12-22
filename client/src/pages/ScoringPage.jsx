@@ -194,7 +194,16 @@ function Proposal({ p, state, onAction, busy, t }) {
   );
 }
 
+function CreatorRange({ check, t }) {
+  if (!check) return '—';
+  if (check.unlinked) return t('scoring.creator_missing');
+  if (check.zero_users) return t('scoring.creator_zero');
+  if (!check.range) return t('scoring.creator_few');
+  return `¥${num(check.range[0])} – ¥${num(check.range[1])}`;
+}
+
 export default function ScoringPage() {
+  const [market, setMarket] = useState('all');
   const { t } = useI18n();
   const [data, setData] = useState(null);
   const [loadError, setLoadError] = useState(null);
@@ -236,6 +245,8 @@ export default function ScoringPage() {
   if (loadError && !data) return <div className="page-container"><ErrorCard error={loadError} onRetry={load} /></div>;
   if (!data) return <div className="page-container"><p style={{ color: 'var(--text-muted)' }}>{t('common.loading')}</p></div>;
   const { state, arms, proposals, calibration } = data;
+  const tiers = calibration?.markets?.[market] || calibration?.tiers;
+  const hasCheck = TIERS.some(x => tiers?.[x]?.creator_sensitivity);
 
   return (
     <div className="page-container fade-in">
@@ -262,13 +273,22 @@ export default function ScoringPage() {
 
       {calibration && (
         <div className="card" style={{ display: 'grid', gap: 6 }}>
-          <strong>{t('scoring.calibration', { at: when(calibration.created_at) })}</strong>
+          <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
+            <strong>{t('scoring.calibration', { at: when(calibration.created_at) })}</strong>
+            <select className="form-input" style={{ width: 'auto' }} aria-label={t('scoring.market_filter')}
+              value={market} onChange={e => setMarket(e.target.value)}>
+              <option value="all">{t('scoring.all_markets')}</option>
+              {Object.keys(calibration.markets || {}).map(m => <option key={m}>{m}</option>)}
+            </select>
+          </div>
           <div className="table-container">
             <table>
-              <thead><tr><th>{t('scoring.tier')}</th><th>{t('scoring.sent')}</th><th>{t('scoring.reply_rate')}</th><th>{t('scoring.deal_rate')}</th><th>{t('scoring.deals')}</th><th>{t('scoring.users_per_deal')}</th><th>{t('scoring.fee_per_deal')}</th><th>{t('scoring.cost_per_user')}</th></tr></thead>
+              <thead><tr><th>{t('scoring.tier')}</th><th>{t('scoring.sent')}</th><th>{t('scoring.reply_rate')}</th><th>{t('scoring.deal_rate')}</th><th>{t('scoring.deals')}</th><th>{t('scoring.users_per_deal')}</th><th>{t('scoring.fee_per_deal')}</th><th>{t('scoring.cost_per_user')}</th>
+                {hasCheck && <><th>{t('scoring.creator_count')}</th><th>{t('scoring.creator_range')}</th></>}
+              </tr></thead>
               <tbody>
                 {TIERS.map(x => {
-                  const r = calibration.tiers[x];
+                  const r = tiers[x];
                   if (!r) return null;
                   return (
                     <tr key={x}>
@@ -279,13 +299,18 @@ export default function ScoringPage() {
                       <td className="num">{r.deals.deals}</td>
                       <td className="num">{num(r.deals.users_per_deal, 1)}</td>
                       <td className="num">{r.deals.fee_per_deal == null ? '—' : `¥${num(r.deals.fee_per_deal, 0)}`}</td>
-                      <td className="num">{r.deals.cost_per_user == null ? '—' : `¥${num(r.deals.cost_per_user, 1)}`}{r.deals.cost_per_user_ci ? ` [${num(r.deals.cost_per_user_ci[0], 1)}, ${num(r.deals.cost_per_user_ci[1], 1)}]` : ''}</td>
+                      <td className="num">{r.deals.cost_per_user == null ? '—' : `¥${num(r.deals.cost_per_user)}`}{r.deals.cost_per_user_ci ? ` [${num(r.deals.cost_per_user_ci[0], 1)}, ${num(r.deals.cost_per_user_ci[1], 1)}]` : ''}</td>
+                      {hasCheck && <>
+                        <td className="num">{r.creator_sensitivity?.creators ?? '—'}</td>
+                        <td className="num"><CreatorRange check={r.creator_sensitivity} t={t} /></td>
+                      </>}
                     </tr>
                   );
                 })}
               </tbody>
             </table>
           </div>
+          <p className="section-hint">{t(hasCheck ? 'scoring.creator_note' : 'scoring.creator_old')}</p>
         </div>
       )}
 

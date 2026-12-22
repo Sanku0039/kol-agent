@@ -129,6 +129,36 @@ async function loadData(db) {
   };
 }
 
+// Drop a creator's entire history in this cohort, including repeat bookings.
+// Keep the same dated FX and ratio of totals as the reported acquisition cost.
+function creatorSensitivity(rows) {
+  const byCreator = new Map();
+  let cost = 0, users = 0, unlinked = 0;
+  for (const d of rows) {
+    if (!d.channel_id) { unlinked++; continue; }
+    const group = byCreator.get(d.channel_id) || { cost: 0, users: 0 };
+    group.cost += d.dated_c;
+    group.users += d.users;
+    byCreator.set(d.channel_id, group);
+    cost += d.dated_c;
+    users += d.users;
+  }
+  const result = { creators: byCreator.size, unlinked, range: null, zero_users: false };
+  if (unlinked || byCreator.size < 2) return result;
+  let min = Infinity, max = 0;
+  for (const c of byCreator.values()) {
+    if (users === c.users) {
+      result.zero_users = true;
+      return result;
+    }
+    const cpa = (cost - c.cost) / (users - c.users) / 100;
+    min = Math.min(min, cpa);
+    max = Math.max(max, cpa);
+  }
+  result.range = [round(min), round(max)];
+  return result;
+}
+
 /** The analysis itself: a pure function of loadData()'s output and the parameters. */
 function analyze(data, params) {
   const p = { ...DEFAULTS, ...params };
@@ -276,10 +306,12 @@ function analyze(data, params) {
       const chs = data.channels.filter(c => inMarket(m)(c) && inTier(t)(c));
       const list = deals.filter(d => !d.excluded && inMarket(m)(d) && inTier(t)(d));
       const funnel = emailFunnel(chs);
-      const settled = dealStats(list.filter(d => d.settled && d.mature), `tier:${m}:${t}`);
+      const mature = list.filter(d => d.settled && d.mature);
+      const settled = dealStats(mature, `tier:${m}:${t}`);
       tiers[t] = {
         funnel,
         deals: settled,
+        creator_sensitivity: creatorSensitivity(mature),
         deals_not_mature: list.filter(d => d.settled && !d.mature).length,
         deals_not_settled: list.filter(d => !d.settled && !d.estimated).length,
         deals_estimated: list.filter(d => d.estimated).length,

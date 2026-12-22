@@ -44,6 +44,8 @@ module.exports = function scoringRoutes(deps) {
       calibration: snap ? {
         id: snap.id, created_at: snap.created_at,
         tiers: Object.fromEntries(['P1', 'P2', 'P3'].map(t => [t, snap.data?.markets?.all?.tiers?.[t] || null])),
+        markets: Object.fromEntries(['PK', 'IN', 'BD'].filter(m => snap.data?.markets?.[m]?.tiers)
+          .map(m => [m, Object.fromEntries(['P1', 'P2', 'P3'].map(t => [t, snap.data.markets[m].tiers[t] || null]))])),
         versions: snap.data?.versions || [],
       } : null,
       limits: { control_share: sp.LIMITS.control_share, min_control_share: sp.LIMITS.min_control_share, max_control_share: sp.LIMITS.max_control_share },
