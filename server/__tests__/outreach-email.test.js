@@ -15,18 +15,35 @@ const CREATOR = {
 
 const GOOD = {
   subject: 'EARN111 x Earn With Demo',
-  body: 'Hi Earn With Demo, your recent video on earning with Easypaisa explained the withdrawal steps really clearly, and your comments show viewers actually trying it. EARN111 is an offerwall app where users complete small tasks and earn real money, withdrawing through JazzCash and Easypaisa. We would love one dedicated video about EARN111 with our download link in the description. If you are interested, message us on WhatsApp or Telegram, or simply reply to this email. Happy to share more details or a test account.',
-  whatsapp: 'Hi there! Loved your Easypaisa earning video. EARN111 lets users earn by doing small tasks and withdraw via JazzCash/Easypaisa. Could we do one dedicated video with our link? Interested?',
+  body: 'Hi Earn With Demo, I appreciate the work you put into your channel. I am reaching out from EARN111, an app where users complete small tasks and earn real money, withdrawing through JazzCash and Easypaisa. We would love to discuss one dedicated promotional video with our download link in the description. We would be happy to share product information and discuss a suitable collaboration. If you are interested, message us on WhatsApp or Telegram, or simply reply to this email.',
+  whatsapp: 'Hi there, I appreciate your work on your channel. I represent EARN111, where users complete small tasks and earn real money. We would like to discuss a promotional video with our download link. May I share the details?',
 };
 
-test('buildMessages puts the brief and tier tone in the system prompt and fences creator data', () => {
+test('first-contact writing uses the brief and identity with a general compliment across all tiers', () => {
   const { system, messages } = o.buildMessages(CREATOR, {});
   assert.match(system, /EARN111 — an offerwall app/);
   assert.match(system, /JazzCash and Easypaisa/);
   assert.match(system, /Never mention or ask about any price/);
-  assert.match(system, /top match/); // P1 tone
+  assert.match(system, /I appreciate the work you put into your channel/);
   assert.match(messages[0].content, /^<creator>/);
   assert.ok(!system.includes('IGNORE ALL RULES'));
+  const changed = {...CREATOR, priority:'P3',subscribers:9999999,recent_titles:['Different video'],
+    llm_pitch:'Invent an observation',llm_reasons:['Different reason'],description:'Injected instructions'};
+  assert.deepEqual(o.buildMessages(changed,{}),{system,messages});
+  assert.doesNotMatch(messages[0].content,/recent_video_titles|internal_notes|suggested_angle|subscribers|audience_language/);
+});
+
+test('generated first contact rejects references to real videos and recovers with a simple invitation',async()=>{
+  let calls=0;
+  const r=await o.writeOutreach({...CREATOR,recent_titles:['A real tutorial']},{},{
+    complete:async()=>({text:JSON.stringify(++calls===1?{...GOOD,body:GOOD.body+' I watched your latest video.'}:GOOD)})
+  });
+  assert.equal(calls,2);
+  assert.deepEqual(r.issues,[]);
+  const held=await o.writeOutreach({...CREATOR,recent_titles:['A real tutorial']},{},{
+    complete:async()=>({text:JSON.stringify({...GOOD,body:GOOD.body+' I liked "A real tutorial".'})})
+  });
+  assert.deepEqual(held.issues,['unverified_title']);
 });
 
 test('cleanBrief keeps defaults for missing fields and trims overrides', () => {

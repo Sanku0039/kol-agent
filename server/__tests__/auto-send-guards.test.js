@@ -210,7 +210,7 @@ test('the old switches for all markets count only for the markets sending under 
 });
 
 test('new drafts go out by themselves only in the markets switched to that', async () => {
-  const body = `Hi there, I liked your earning videos.${WORDS}`;
+  const body = `Hi there, I appreciate the work you put into your channel.${WORDS}`;
   const llm = fakeLlm(() => JSON.stringify({ subject: 'A video idea', body, whatsapp: 'Hi' }));
   await out.saveOutreachSettings(db, { send_markets: ['IN', 'PK'], sender_by_market: { IN: 'env', PK: 'env' }, auto_send_by_market: { IN: true, PK: false }, require_review_by_market: { IN: false, PK: true } });
   for (const [id, country] of [['i', 'IN'], ['p', 'PK']]) {

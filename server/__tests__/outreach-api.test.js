@@ -14,7 +14,7 @@ const CHANNELS = [
   { id: 'UCnone', title: 'PK No Contact', description: 'earning app', country: 'PK', uploads: [{ title: 'video' }] },
 ];
 
-const BODY = 'Hi {name}, your recent video on earning apps explained the withdrawal steps really clearly, and your comments show viewers actually trying it themselves. EARN111 is an offerwall app where users complete small tasks and earn real money on their phones every day. We would love one dedicated video about EARN111 with our download link in the description. If you are interested, message us on WhatsApp or Telegram, or simply reply to this email and we will share the details and a test account with you.';
+const BODY = 'Hi {name}, I appreciate the work you put into your channel. We would like to discuss a collaboration and would be happy to share product information. EARN111 is an offerwall app where users complete small tasks and earn real money on their phones every day. We would love one dedicated video about EARN111 with our download link in the description. If you are interested, message us on WhatsApp or Telegram, or simply reply to this email and we will share the details and a test account with you.';
 
 let t;
 const sent = [];
