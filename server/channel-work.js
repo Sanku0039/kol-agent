@@ -13,6 +13,7 @@ const scoring = require('./scoring-proposals');
 const { isUnavailable } = require('./llm');
 
 const { videoQuality } = require('./video-quality');
+const { gamblingReview } = require('./policy-notices');
 const CONCURRENCY = 4;
 
 /** llm.complete with a purpose label for the spend ledger. */
@@ -41,6 +42,7 @@ async function enrichChannels({ db, youtube }, rows, { onEvidence } = {}) {
     if (!ok) continue;
     evidence[row.id] = ev;
     await db.exec('UPDATE channels SET recent_titles = ?, updated_at = ? WHERE id = ?', [JSON.stringify(ev.titles), nowIso(), row.id]);
+    gamblingReview(db, row.id);
     if (onEvidence) await onEvidence(row, ev);
   }
   return { evidence, enriched: Object.keys(evidence).length };
@@ -132,7 +134,10 @@ async function reviewChannels(deps, rows, { evidence = null } = {}) {
     const { prompt, arm, experiment_id: experimentId } = await scoring.promptForChannel(db, row.id, state);
     try {
       const r = await llmFitReview.reviewCandidate({ ...row, recent_titles: recent }, { complete: completeFor(llm, 'score'), prompt });
-      await saveScore(db, row.id, r, { arm, experimentId });
+      await db.transaction(async tx => {
+        await saveScore(tx, row.id, r, { arm, experimentId });
+        gamblingReview(tx, row.id);
+      });
       if (arm) out.arms[arm] = (out.arms[arm] || 0) + 1;
       out.reviewed++;
       out.input_tokens += r.input_tokens || 0;

@@ -45,6 +45,7 @@ async function context(db, market) {
       strategy: allocation, incomplete:gate.incomplete,
       reachable: !!outreachEmailOf(c).email, contact: c.email_status, tier, block,
       trial: gate.trial, risk: gate.risk, decision: gate.decision, fingerprint: gate.fingerprint,
+      gambling: gate.gambling, otherRisk: gate.otherRisk,
       risks: c.llm_risks, videos, features, fit, llm_score: c.llm_score, rule_score: c.relevance_score,
       advancement: earned, reserve: gate.reserve, subscribers: c.subscribers,
       rule_weight: earned || c.relevance_score == null ? 0 : w?.mix.rule ?? 0,

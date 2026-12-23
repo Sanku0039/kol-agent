@@ -87,6 +87,57 @@ test('a brand flag blocks automatic, bulk, manually supplied address, scheduling
   assert.equal(eligibility(db).get(c.id).block, 'p3');
 });
 
+test('gambling preserves a high score, queues one private review and accepts an explicit human decision', async t => {
+  const { db,get,post,llm } = await setup(t,{ risk:true,scores:[95] });
+  const notices = require('../policy-notices');
+  const [c] = (await get()).creators;
+  assert.equal(c.llm_score,95);
+  assert.equal(c.tier,'P1');
+  assert.equal(c.gambling,true);
+  assert.equal(c.otherRisk,false);
+  assert.equal(c.block,'brand_safety');
+  assert.match(llm.calls.find(x=>promptKind(x)==='review').system,/do not reduce or cap fit/);
+  const review = {id:c.id,decision:'approve',fingerprint:c.fingerprint,note:'Reviewed promotion context'};
+  assert.equal((await post('review',review,400)).code,'RISK');
+  const count=()=>db.raw.prepare("SELECT COUNT(*) n FROM policy_notices WHERE event LIKE 'gambling:%'").get().n;
+  assert.equal(count(),1,'the scoring pipeline queued the alert');
+  notices.gamblingReview(db,c.id);
+  const messages=[];
+  await notices.flush({db,config:{lark:{enabled:true,appId:'mock',appSecret:'mock',openId:'owner'}},
+    larkRequest:async(url,opt)=>{
+      if(url.includes('im/v1') && opt.body.includes('疑似博彩推广')) messages.push(JSON.parse(opt.body));
+      return {ok:true,json:async()=>({code:0,tenant_access_token:'mock'})};
+    }});
+  assert.equal(messages.length,1);
+  assert.equal(messages[0].receive_id,'owner');
+  assert.ok(messages[0].content.includes(c.id));
+  assert.match(messages[0].content,/疑似博彩推广/);
+  assert.doesNotMatch(messages[0].content,/@creator|casino betting/);
+  await post('review',{...review,gambling_reviewed:true});
+  assert.equal(eligibility(db).get(c.id).block,null);
+  notices.gamblingReview(db,c.id);
+  assert.equal(count(),1);
+  db.raw.prepare("UPDATE scores SET risks='[\"博彩\",\"诈骗\"]' WHERE channel_id=?").run(c.id);
+  notices.gamblingReview(db,c.id);
+  assert.equal(count(),2);
+  const [mixed]=(await get()).creators;
+  assert.equal(mixed.block,'brand_safety');
+  assert.equal((await post('review',{...review,gambling_reviewed:true,fingerprint:mixed.fingerprint},400)).code,'RISK');
+  await post('review',{...review,decision:'reject',fingerprint:mixed.fingerprint});
+  notices.gamblingReview(db,c.id);
+  assert.equal(count(),2);
+  assert.equal(eligibility(db).get(c.id).block,'rejected');
+});
+
+test('a gambling signal in a title is held even when the model returns 100 and no risks', async t => {
+  const {db,get}=await setup(t,{scores:[100]});
+  db.raw.prepare('UPDATE channels SET recent_titles=?').run(JSON.stringify(['本期推广博彩平台']));
+  const [c]=(await get()).creators;
+  assert.equal(c.llm_score,100);
+  assert.equal(c.block,'brand_safety');
+  assert.equal(c.gambling,true);
+});
+
 test('adjacent review is enforced on bulk generation and invalidated by a changed score', async t => {
   const { app, get, post, db } = await setup(t, { trial: true, scores: [75] });
   const [c] = (await get()).creators;

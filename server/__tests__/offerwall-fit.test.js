@@ -42,11 +42,14 @@ test('missing country gets partial market credit, not zero', () => {
   assert.equal(r.breakdown.market, 12);
 });
 
-test('gambling / hack content is penalized hard and flagged', () => {
+test('gambling requires review without a score penalty, independent scam flags still apply', () => {
   const safe = scoreChannel({ title: 'Earning app review', description: 'online earning', country: 'PK', subscribers: 100_000, avgViews: 20_000 });
   const risky = scoreChannel({ title: 'Earning app review', description: 'online earning + aviator betting trick', country: 'PK', subscribers: 100_000, avgViews: 20_000 });
-  assert.ok(risky.flags.includes('brand_safety'));
-  assert.equal(safe.score - risky.score, 40);
+  assert.ok(risky.flags.includes('gambling_review'));
+  assert.equal(safe.score, risky.score);
+  const mixed = scoreChannel({title:'Earning app review',description:'online earning + casino scam',country:'PK',subscribers:100_000,avgViews:20_000});
+  assert.ok(mixed.flags.includes('brand_safety'));
+  assert.equal(safe.score - mixed.score, 40);
 });
 
 test('dead channels (views far below subs) are flagged', () => {

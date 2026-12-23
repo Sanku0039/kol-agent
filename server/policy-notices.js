@@ -6,6 +6,22 @@ function notify(db, market, level, message, event = newId()) {
     VALUES(?,?,?,?,?,?) ON CONFLICT(event) DO NOTHING`).run(newId(), event, market, level, message, nowIso());
 }
 
+// One reminder per unresolved review. Never copy the channel bio, contact
+// details or model output into Lark. Re-scoring may invalidate an approval.
+function gamblingReview(db, id) {
+  const row = db.raw.prepare(`SELECT c.name,c.description,c.recent_titles,c.country,c.youtube_id,c.fit_flags,
+    s.risks,s.reasons,v.at,v.decision FROM channels c JOIN scores s ON s.channel_id=c.id
+    LEFT JOIN creator_reviews v ON v.channel_id=c.id WHERE c.id=? AND s.status='done'`).get(id);
+  if (!row || row.decision==='reject' || !['PK','IN','BD'].includes(row.country)) return;
+  const { gamblingSignal, eligibility } = require('./eligibility');
+  if (!gamblingSignal(row)) return;
+  if (row.decision && eligibility(db,[id]).get(id)?.decision) return;
+  const channel = /^[\w-]{1,64}$/.test(row.youtube_id || '') ? 'https://www.youtube.com/channel/'+row.youtube_id : '';
+  const reference = /^[\w-]{1,64}$/.test(id) ? id : '';
+  notify(db,row.country,'large','疑似博彩推广，已暂停该博主的新联系与合作。请在「合作决策」按编号复核。 '+reference+' '+channel,
+    'gambling:'+row.country+':'+id+':'+(row.at || 'initial'));
+}
+
 function configured(config) {
   const c = config.lark;
   return !!(!config.demo && c?.enabled && c.appId && c.appSecret && c.openId);
@@ -60,4 +76,4 @@ function start(deps) {
   return () => clearInterval(timer);
 }
 
-module.exports = { notify, flush, start, configured };
+module.exports = { notify, gamblingReview, flush, start, configured };

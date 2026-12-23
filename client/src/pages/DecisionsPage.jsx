@@ -148,7 +148,9 @@ function Creator({ c, data, t, act }) {
   const withinReserve = !c.reserve || estimated <= c.reserve.remaining;
   const withinTrack = !c.strategy || estimated <= c.strategy.remaining;
   const canCommit = withinCap && withinTrack && withinReserve && (!p3 || (b?.goal === data.goal && b?.status === 'open' && b.remaining >= estimated));
-  const review = decision => act({ action: 'review', id: c.id, fingerprint: c.fingerprint, note, decision, false_positive: clear });
+  const gamblingOnly = c.gambling && !c.otherRisk;
+  const review = decision => act({ action: 'review', id: c.id, fingerprint: c.fingerprint, note, decision,
+    ...(gamblingOnly ? {gambling_reviewed: clear} : {false_positive: clear}) });
   const reasons = {
     loss_cap: t('亏损额度不足或已暂停','Loss budget exhausted or paused'), blind: t('独立谈判中','Blinded negotiation'),
     track_budget: t('赛道预算已用完','Track budget exhausted'), pilot_budget: t('等待 P3 批次','Awaiting P3 batch'),
@@ -217,7 +219,11 @@ function Creator({ c, data, t, act }) {
     </details>}
     {c.block && !holds.includes(c.block) && <div>
       <p>{c.risks?.join(' · ')}</p>
-      {c.risk && <label><input type="checkbox" checked={clear} onChange={e => setClear(e.target.checked)} /> {t('已核实品牌风险为误报', 'Verified a false positive')}</label>}
+      {c.gambling && <p className="dc-risk">{t('疑似博彩推广，请查看频道内容后决定是否合作。','Possible gambling promotion. Review the channel before deciding.')} · {c.id}</p>}
+      {c.risk && <label><input type="checkbox" checked={clear} onChange={e => setClear(e.target.checked)} /> {gamblingOnly
+        ? t('已复核博彩相关内容，允许继续评估合作', 'Reviewed gambling content and accept further evaluation')
+        : c.gambling ? t('已复核博彩内容，并核实其他风险均为误报','Reviewed gambling content and verified other risks are false positives')
+        : t('已核实品牌风险为误报', 'Verified a false positive')}</label>}
       <div className="dc-line">
         <input className="form-input dc-note" placeholder={t('写下复核依据', 'Review rationale')} value={note} onChange={e => setNote(e.target.value)} />
         <button className={primary} disabled={!note.trim() || (c.risk && !clear)} onClick={() => review('approve')}>
@@ -304,7 +310,7 @@ export default function DecisionsPage() {
     held: list.filter(c => holds.includes(c.block)),
     reserve: list.filter(c => c.reserve),
   };
-  const shown = groups[tab]?.filter(c => c.name.toLowerCase().includes(query.trim().toLowerCase()));
+  const shown = groups[tab]?.filter(c => [c.name,c.id,c.youtube_id].some(value=>value?.toLowerCase().includes(query.trim().toLowerCase())));
   const tabs = {
     rank: t('候选排序', 'Ranking'), review: t('待复核', 'Review'), held: t('已拦截', 'Held'),
     blind: t('独立议价','Blind study'), tracks: t('赛道策略','Tracks'), reserve: t('暂拒与试投', 'Reserve & pilots'), potential: t('潜力博主', 'Growth watch'), controls: t('成本风控', 'Cost controls'),

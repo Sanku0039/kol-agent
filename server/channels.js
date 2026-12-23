@@ -70,6 +70,7 @@ async function upsertChannels(db, { searchId, channels, maxNew = Infinity, runId
             JSON.stringify(ch.fit_reasons || []), JSON.stringify(ch.fit_flags || []), now, existing.id]
         );
         await addHits(tx, existing.id, ch, false);
+        require('./policy-notices').gamblingReview(tx, existing.id);
         out.seen.push(existing.id);
         continue;
       }

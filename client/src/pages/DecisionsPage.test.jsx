@@ -113,6 +113,20 @@ test('anomaly review explains the spike directly without starting a new lookup o
   expect(write).not.toHaveBeenCalled();
 });
 
+test('the reviewer can accept a gambling signal without declaring it a false positive', async () => {
+  const write=show({...base,creators:[{...creator,tier:'P1',gambling:true,risk:true,block:'brand_safety'}]});
+  fireEvent.click(await screen.findByRole('button',{name:/Review · 1/}));
+  fireEvent.change(screen.getByPlaceholderText('Review rationale'),{target:{value:'Reviewed promotion context'}});
+  const allow=screen.getByRole('button',{name:'Allow outreach'});
+  expect(allow).toBeDisabled();
+  fireEvent.click(screen.getByLabelText(/Reviewed gambling content/));
+  fireEvent.click(allow);
+  await waitFor(()=>expect(write).toHaveBeenCalledWith('PK',expect.objectContaining({
+    action:'review',decision:'approve',gambling_reviewed:true,
+  })));
+  expect(write.mock.calls[0][1]).not.toHaveProperty('false_positive');
+});
+
 test('a safety hold needs explicit verification and a reason', async () => {
   const write = show({ ...base, creators: [{ ...creator, risk: true, block: 'brand_safety' }] });
   fireEvent.click(await screen.findByRole('button', { name: /Review · 1/ }));

@@ -16,7 +16,7 @@
  *                    reward/earning apps, mobile/tech, gaming top-ups)
  *   size         15  sweet spot for CPI cost-efficiency (10K–500K)
  *   activity     15  lifetime avg views per video vs subscribers
- *   brand safety −40 gambling / betting / hacks / scams
+ *   brand safety −40 hacks / scams etc. Gambling gets a separate review.
  */
 
 const TARGET_MARKETS_DEFAULT = ['PK', 'IN', 'BD'];
@@ -39,7 +39,8 @@ const TOPICS = [
   ['students / youth', 5, /student|college|university|matric|fsc|class\s*\d+|exam/i],
 ];
 
-const UNSAFE = /betting|\bbet\b|casino|gambl|satta|matka|1xbet|teen\s*patti\s*(real|cash)|rummy\s*cash|aviator|color\s*prediction|colour\s*prediction|mod\s*apk|\bhack(s|ed|ing)?\b|crack(ed)?\b|scam|ponzi|double\s*money|adult|18\+/i;
+const GAMBLING = /博彩|赌博|下注|赌钱|赌场|赌球|彩票|betting|\bbet\b|casino|gambl|satta|matka|1xbet|teen\s*patti\s*(real|cash)|rummy\s*cash|aviator|colou?r\s*prediction/i;
+const UNSAFE = /mod\s*apk|\bhack(s|ed|ing)?\b|crack(ed)?\b|scam|ponzi|double\s*money|adult|18\+/i;
 
 function clamp(n, lo, hi) { return Math.max(lo, Math.min(hi, n)); }
 
@@ -109,6 +110,7 @@ function scoreChannel(ch, opts = {}) {
   }
 
   // Brand safety
+  if (GAMBLING.test(text)) flags.push('gambling_review');
   const unsafe = text.match(UNSAFE);
   if (unsafe) {
     breakdown.safety = -40;
@@ -149,4 +151,4 @@ const KEYWORD_PRESETS = {
   ],
 };
 
-module.exports = { scoreChannel, KEYWORD_PRESETS, TARGET_MARKETS_DEFAULT };
+module.exports = { scoreChannel, KEYWORD_PRESETS, TARGET_MARKETS_DEFAULT, GAMBLING, UNSAFE };

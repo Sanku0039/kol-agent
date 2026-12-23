@@ -274,10 +274,13 @@ async function apply(db, market, body) {
       check(note && ['reject', 'approve'].includes(body.decision), 'REVIEW', 'Choose a decision and record why');
       if (body.decision === 'approve') {
         check(['brand_safety','sample','adjacent_review','advanced_review','anomaly'].includes(c.block), 'HELD', 'Approval unavailable');
-        check(!c.risk || c.block === 'sample' || body.false_positive === true, 'RISK', 'Confirm a false positive before releasing');
+        const reviewed = c.gambling && !c.otherRisk && body.gambling_reviewed === true;
+        check(!c.risk || c.block === 'sample' || reviewed || body.false_positive === true,
+          'RISK', 'Review the gambling signal and resolve any other brand risks');
       }
       const clear = c.tier === 'P3' && c.block === 'brand_safety' && body.decision === 'approve';
-      review(db, c, clear ? 'clear' : body.decision, note);
+      const accepted = body.decision==='approve' && c.gambling && !c.otherRisk && body.gambling_reviewed===true;
+      review(db, c, clear ? 'clear' : body.decision, accepted ? '[gambling reviewed] '+note : note);
       break;
     }
     default: throw fail('ACTION', 'Unknown decision');

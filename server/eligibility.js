@@ -2,12 +2,24 @@ const { createHash } = require('crypto');
 const { parseJson } = require('./util');
 const { inList } = require('./db');
 const { tierOf } = require('./priority');
+const { GAMBLING, UNSAFE } = require('./offerwall-fit');
+
+function gamblingSignal(r) {
+  return [r.name,r.description,r.recent_titles,r.risks,r.reasons].some(value => GAMBLING.test(value || '')) ||
+    parseJson(r.fit_flags, []).includes('gambling_review');
+}
 
 // Editing the email is separate from reviewing the creator. Ambiguous
 // matches (e.g. a warning about a scam) always need human review.
 function assess(r) {
-  const risk = parseJson(r.fit_flags, []).includes('brand_safety') ||
-    /博彩|赌博|下注|诈骗|色情|成人内容|黑客|骗局|高利贷|破解|赌钱|品牌安全|casino|betting|gambl|scam|adult content|mod apk|crypto pump|loan app|colour prediction/i.test(r.risks || '');
+  const gambling = gamblingSignal(r);
+  // Older rules grouped gambling with all other risks. Only separate a
+  // legacy flag if its saved reason actually identifies a gambling match.
+  const legacy = gambling && parseJson(r.fit_reasons, []).some(reason =>
+    typeof reason === 'string' && reason.startsWith('brand-safety risk:') && GAMBLING.test(reason));
+  const otherRisk = (parseJson(r.fit_flags, []).includes('brand_safety') && !legacy) ||
+    /诈骗|色情|成人内容|黑客|骗局|高利贷|破解|品牌安全|scam|adult content|mod apk|crypto pump|loan app/i.test(r.risks || '') ||
+    (gambling && [r.name,r.description,r.recent_titles,r.risks].some(v => UNSAFE.test(v || '')));
   const ai = r.status === 'done' && r.score != null;
   const tier = ai ? tierOf(r.score) : null;
   const trial = !!r.trial;
@@ -15,11 +27,13 @@ function assess(r) {
   const incomplete = !!(r.queued_at || (r.state && r.state !== 'ready') ||
     (r.found_run_id && (!r.checked || !ai)) || (r.status && !ai));
   const key = [tier, r.score, r.scored_at, r.country, r.description, r.recent_titles, r.fit_flags, r.risks, r.state, trial, r.videos];
+  if (gambling) key.push('gambling_review',r.name,r.reasons,otherRisk);
   if (r.allocation) key.push(r.allocation.revision,r.allocation.track,r.allocation.bucket,r.allocation.pilot,r.allocation.model);
   if (r.phase) key.push(r.phase, r.held_at, r.rechecked_at);
   const fingerprint = createHash('sha256').update(JSON.stringify(key)).digest('hex');
   // Rejection persists. New scores or evidence invalidate approval.
   const decision = r.decision === 'reject' || r.fingerprint === fingerprint ? r.decision : null;
+  const risk = otherRisk || (gambling && !['approve','clear','sample'].includes(decision));
   let block = null;
   if (decision === 'reject') block = 'rejected';
   else if (incomplete) block = 'incomplete';
@@ -33,14 +47,14 @@ function assess(r) {
     if (decision !== 'approve') block = videos?.alerts?.length ? 'anomaly' : 'sample';
   }
   const blindTier = r.allocation?.arm==='blind' && tier && tierOf(r.allocation.original);
-  return { tier:blindTier || (r.allocation?.pilot && tier ? 'P3' : tier), risk, trial, incomplete, videos, decision, fingerprint, block, attempts: r.attempts || 0 };
+  return { tier:blindTier || (r.allocation?.pilot && tier ? 'P3' : tier), risk, gambling, otherRisk, trial, incomplete, videos, decision, fingerprint, block, attempts: r.attempts || 0 };
 }
 
 function eligibility(db, ids = null, plans = new Map(), negotiation = false) {
   if (ids && !ids.length) return new Map();
   const rows = db.raw.prepare(`
-    SELECT c.id, c.country, c.found_keyword, c.description, c.recent_titles, c.fit_flags, c.found_run_id, c.queued_at,
-      x.checked_at AS checked, s.status, s.score, s.risks, s.scored_at,
+    SELECT c.id, c.name, c.country, c.found_keyword, c.description, c.recent_titles, c.fit_flags, c.fit_reasons, c.found_run_id, c.queued_at,
+      x.checked_at AS checked, s.status, s.score, s.risks, s.reasons, s.scored_at,
       e.state, e.videos, e.attempts, v.decision, v.fingerprint,
       h.market AS held_market, h.phase, h.held_at, h.evidence, h.requested_at, h.checked_at AS rechecked_at, h.result,
       (c.arm = 'agent' AND c.found_keyword = json_extract(a.steps, '$[0].detail.adjacent.keyword')) AS trial
@@ -81,7 +95,9 @@ function eligibility(db, ids = null, plans = new Map(), negotiation = false) {
         const remaining = passed && batch?.goal === goal ? require('./creator-reserve').trialBalance(db, batch, r.id) : 0;
         gate.reserve = { phase: r.phase, held_at: r.held_at, requested_at: r.requested_at, checked_at: r.rechecked_at,
           evidence: parseJson(r.evidence, []), remaining };
-        if (!passed || gate.incomplete || !gate.tier || gate.risk) gate.block = 'reserve';
+        if (!passed || gate.incomplete || !gate.tier || gate.risk) {
+          if (gate.block !== 'brand_safety') gate.block = 'reserve';
+        }
         else {
           gate.tier = 'P3';
           gate.videos = reviewed;
@@ -116,4 +132,4 @@ function failedPages(db) {
   return (run, keyword) => failed.has(run) || failed.has(run + ':' + keyword);
 }
 
-module.exports = { eligibility, blocked, failedPages };
+module.exports = { eligibility, blocked, failedPages, gamblingSignal };
