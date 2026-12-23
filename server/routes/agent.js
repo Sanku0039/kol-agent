@@ -96,6 +96,10 @@ module.exports = function agentRoutes(deps) {
 
   // "Stop after this step": the run checks before each step.
   r.post('/runs/:id/stop', handle(async (req) => agent.requestStop(db, req.params.id)));
+  r.post('/runs/:id/resume',handle(async req=>{
+    const {id}=await agent.resumeRun(deps,req.params.id);
+    return {id};
+  }));
 
   return r;
 };

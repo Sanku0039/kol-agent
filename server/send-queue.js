@@ -44,6 +44,10 @@ async function processDue({ db, mailer, refreshQueue, log = console }, { now: fi
   const out = { sent: 0, failed: 0, retried: 0, held: 0, replanned: 0 };
   let due = await dueNow();
   if (!due.length) return out;
+  if (db.raw.prepare("SELECT 1 FROM agent_runs WHERE status='running' AND json_extract(recovery,'$.state')='checking'").get()) {
+    out.held=due.length;
+    return out;
+  }
   const settings = await getOutreachSettings(db);
   const live = (e) => settings.send_markets.includes(marketOf(e.country));
   const replan = async (rows, why) => {

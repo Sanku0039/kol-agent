@@ -71,6 +71,7 @@ export const api = {
   startAgentRun: (body = {}) => request('/agent/runs', { method: 'POST', body }),
   getAgentRun: (id) => request(`/agent/runs/${encodeURIComponent(id)}`),
   stopAgentRun: (id) => request(`/agent/runs/${encodeURIComponent(id)}/stop`, { method: 'POST', body: {} }),
+  resumeAgentRun: id => request('/agent/runs/'+encodeURIComponent(id)+'/resume',{method:'POST',body:{}}),
 
   // Discovery
   getDiscoveryPresets: () => request('/discovery/presets'),

@@ -240,6 +240,10 @@ DeepSeek 会自动缓存提示词的前缀，命中缓存的输入 token 价格�
 
 新增 `outreach_delivery_history` 保存退信后切换邮箱前的发送记录，用于查重和发送额度核算。`contact_representations` 保存共用商务邮箱与具体频道的人工确认关系。迁移保留原有频道和建联记录。
 
+## 第 18 版　任务恢复检查点
+
+`agent_runs.checkpoint` 保存运行设置和已完成步骤传递的上下文。`recovery` 记录恢复前核对已发送邮件的结果。新任务每次保存步骤日志时同时保存检查点。带检查点的运行中断后可恢复，历史任务缺少检查点时保留原始记录。
+
 ## 通用邮箱过滤（不改表结构）
 
 - `customercare@`、`support@`、`info@`、`help@`、`noreply@`、`no-reply@` 这类通用邮箱不再当作博主邮箱，另存在联系方式的 `generic_emails` 里。只看 @ 前面的完整名字：`info.creator@` 仍算博主自己的。

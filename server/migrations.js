@@ -517,6 +517,10 @@ function v17(raw) {
   );`);
 }
 
+function v18(raw) {
+  raw.exec('ALTER TABLE agent_runs ADD COLUMN checkpoint TEXT; ALTER TABLE agent_runs ADD COLUMN recovery TEXT;');
+}
+
 const MIGRATIONS = [
   { version: 2, name: 'roi-feedback lineage and ledgers', up: v2 },
   { version: 3, name: 'channel queue and quota key', up: v3 },
@@ -534,6 +538,7 @@ const MIGRATIONS = [
   { version: 15, name: 'blind negotiations and loss reserves', up: v15 },
   { version: 16, name: 'daily decline reviews', up: v16 },
   { version: 17, name: 'business contact deduplication', up: v17 },
+  { version: 18, name: 'agent recovery checkpoints', up: v18 },
 ];
 const LATEST = MIGRATIONS[MIGRATIONS.length - 1].version;
 

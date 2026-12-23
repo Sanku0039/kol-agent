@@ -152,12 +152,17 @@ function newStepLog() {
  * @param {() => Date} [p.now]
  * @returns {Promise<{status, steps, ctx, error}>}
  */
-async function executeRun({ steps, save, shouldStop = async () => false, ctx = {}, now = () => new Date() }) {
-  const log = { status: 'running', steps: newStepLog(), error: null };
-  await save(log);
+async function executeRun({ steps, save, shouldStop = async () => false, ctx = {}, now = () => new Date(), previous = null }) {
+  const log = { status: 'running', steps: previous ? structuredClone(previous) : newStepLog(), error: null };
+  const unfinished=log.steps.findIndex(entry=>!['done','skipped'].includes(entry.status));
+  if (previous && unfinished>=0) {
+    for (const entry of log.steps.slice(unfinished)) Object.assign(entry,{status:'pending',error:null,finished_at:null});
+  }
+  await save(log,ctx);
   const at = () => now().toISOString();
 
   for (const entry of log.steps) {
+    if (previous && ['done','skipped'].includes(entry.status)) continue;
     if (await shouldStop()) {
       entry.status = 'skipped';
       for (const rest of log.steps) if (rest.status === 'pending') rest.status = 'skipped';
@@ -166,7 +171,7 @@ async function executeRun({ steps, save, shouldStop = async () => false, ctx = {
     }
     entry.status = 'running';
     entry.started_at = at();
-    await save(log);
+    await save(log,ctx);
     try {
       const r = (await steps[entry.key](ctx)) || {};
       Object.assign(ctx, r.pass || {});
@@ -177,7 +182,7 @@ async function executeRun({ steps, save, shouldStop = async () => false, ctx = {
       if (r.stop) {
         for (const rest of log.steps) if (rest.status === 'pending') rest.status = 'skipped';
         log.status = r.runStatus || 'done';
-        await save(log);
+        await save(log,ctx);
         return { ...log, ctx };
       }
     } catch (e) {
@@ -187,13 +192,13 @@ async function executeRun({ steps, save, shouldStop = async () => false, ctx = {
       for (const rest of log.steps) if (rest.status === 'pending') rest.status = 'skipped';
       log.status = 'error';
       log.error = `${entry.key}: ${entry.error}`;
-      await save(log);
+      await save(log,ctx);
       return { ...log, ctx };
     }
-    await save(log);
+    await save(log,ctx);
   }
   if (log.status === 'running') log.status = 'done';
-  await save(log);
+  await save(log,ctx);
   return { ...log, ctx };
 }
 

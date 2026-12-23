@@ -221,7 +221,7 @@ const formOf = (s) => ({
 });
 
 export default function AgentPage() {
-  const { t } = useI18n();
+  const { t,lang } = useI18n();
   const toast = useToast();
   const [data, setData] = useState(null);
   const [outreach, setOutreach] = useState(null);
@@ -311,6 +311,16 @@ export default function AgentPage() {
     } catch (e) {
       toast.error(e.message);
     }
+  }
+
+  async function resume(id) {
+    setBusy(true);
+    try {
+      await api.resumeAgentRun(id);
+      await load();
+      poll();
+    } catch(error) {toast.error(error.message);}
+    finally {setBusy(false);}
   }
 
   return (
@@ -476,6 +486,12 @@ export default function AgentPage() {
                           </details>
                         )}
                         {r.error && <div style={{ fontSize: 11, color: 'var(--danger)', marginTop: 4 }}>{r.error}</div>}
+                        {r.can_resume && <button className="btn btn-secondary btn-sm" disabled={!!running||busy}
+                          onClick={()=>resume(r.id)}>{lang==='zh'?'自检并继续任务':'Check and resume'}</button>}
+                        {r.recovery?.state==='checked' && <div style={{fontSize:12}}>
+                          {lang==='zh'?'恢复自检':'Recovery check'} · {lang==='zh'?'确认已发':'Confirmed sent'} {r.recovery.confirmed}
+                          {' · '}{lang==='zh'?'发送待确认':'Unconfirmed'} {r.recovery.pending}
+                        </div>}
                       </td>
                       <td>{n('search')}</td>
                       <td>{n('contacts')}</td>

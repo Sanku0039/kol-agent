@@ -123,8 +123,10 @@ function sharedArm(youtubeId, runId) {
  * that found them, so their R0 goes to that keyword when they are scored.
  * @param fresh  this run's new channel ids, best first: { fixed, agent } or { all }
  */
-async function pickForRun(db, { runId, market, maxNew, fresh }) {
-  const old = await ch.queuedChannels(db, { market, exceptRun: runId, limit: maxNew });
+async function pickForRun(db, { runId, market, maxNew, fresh, recovering = false }) {
+  const freshIds=new Set(Object.values(fresh).flat());
+  const old = (await ch.queuedChannels(db, { market, exceptRun: recovering ? null : runId, limit: maxNew }))
+    .filter(row=>!freshIds.has(row.id));
   const left = Math.max(0, maxNew - old.length);
   const take = {};
   if (fresh.all) take.all = fresh.all.slice(0, left);
@@ -174,7 +176,7 @@ function agentSteps(deps, settings, runId) {
       await cursors.advance(tx, res.pages, runId);
       return r;
     });
-    const picked = await pickForRun(db, { runId, market: settings.market, maxNew: settings.max_new, fresh: { all: saved.inserted } });
+    const picked = await pickForRun(db, { runId, market: settings.market, maxNew: settings.max_new, fresh: { all: saved.inserted },recovering:settings.recovering });
     return { found: res.channels.length, saved, picked, dropped: res.dropped_outside_market, errors: res.errors, stopped: res.stopped, keywords: words };
   }
 
@@ -246,6 +248,7 @@ function agentSteps(deps, settings, runId) {
     const picked = await pickForRun(db, {
       runId, market: settings.market, maxNew: ab.budget.fixed.max_new + ab.budget.agent.max_new,
       fresh: { fixed: savedFixed.inserted, agent: savedAgent.inserted },
+      recovering:settings.recovering,
     });
     const sharedNew = { fixed: 0, agent: 0 };
     let sharedQueued = 0;
@@ -317,6 +320,7 @@ function agentSteps(deps, settings, runId) {
       if (!youtube.isConfigured()) throw new Error('YOUTUBE_API_KEY not configured');
       const before = quota.status().used;
       const searchId = await ch.createSearch(db, { source: 'agent', runId, markets: [settings.market], keywords: words });
+      await db.exec('UPDATE agent_runs SET search_id=? WHERE id=?',[searchId,runId]);
       const res = ctx.ab ? await searchArms(searchId, ctx.ab) : await searchAll(searchId);
       const saved = res.saved;
       const picked = res.picked;
@@ -390,7 +394,12 @@ function agentSteps(deps, settings, runId) {
         if (spent >= llm.monthlyCap) return unavailable({ code: 'LLM_BUDGET_EXHAUSTED', message: `Monthly LLM spending cap reached: $${spent.toFixed(2)} of $${Number(llm.monthlyCap).toFixed(2)}` });
       }
       const rows = await ch.candidatesByIds(db, ctx.channelIds);
-      const r = await deps.reviewChannels(rows, { evidence: ctx.evidence });
+      const completed = ctx.resuming ? new Set(db.raw.prepare(`SELECT s.channel_id FROM scores s
+        LEFT JOIN creator_evidence e ON e.channel_id=s.channel_id
+        WHERE s.status='done' AND s.scored_at>=? AND (e.checked_at IS NULL OR s.scored_at>=e.checked_at)`)
+        .all(ctx.scoreSince || nowIso()).map(row=>row.channel_id)) : new Set();
+      const remaining=rows.filter(row=>!completed.has(row.id));
+      const r = await deps.reviewChannels(remaining, { evidence: ctx.evidence });
       if (r.unavailable) return unavailable(r.unavailable, { reviewed: r.reviewed, not_scored: r.not_scored.length });
       const after = await ch.candidatesByIds(db, ctx.channelIds);
       const tiers = priority.summarizePriorities(priority.rankCandidates(after));
@@ -398,7 +407,7 @@ function agentSteps(deps, settings, runId) {
       const retry = after.filter(c => gates.get(c.id).incomplete && gates.get(c.id).attempts < 3);
       if (retry.length) await ch.requeueChannels(db, retry.map(c => c.id));
       return {
-        count: r.reviewed,
+        count: r.reviewed+rows.length-remaining.length,
         detail: {
           ...tiers, requeued: retry.length, errors: r.errors, cost_usd: r.cost_usd ?? (r.model ? llm.costUsd(r.model, r.input_tokens, r.output_tokens) : 0),
           input_tokens: r.input_tokens || 0, cache_hit_tokens: r.cache_hit_tokens || 0,
@@ -421,7 +430,9 @@ function agentSteps(deps, settings, runId) {
       const emailedBefore = (r) => sentTo.has(String(out.outreachEmailOf(r).email || '').trim().toLowerCase());
       const review = trialChannelIds(db, ctx.channelIds);
       const gates = require('./eligibility').eligibility(db, ctx.channelIds);
-      const rows = withEmail.filter(r => !gates.get(r.id).block && !r.email_id && marketOf(r.country) && scored(r) && !emailedBefore(r));
+      const rows = withEmail.filter(r => !gates.get(r.id).block &&
+        (!r.email_id || (ctx.resuming && r.email_status==='draft' && r.draft_status!=='done' && !r.draft_approved_at)) &&
+        marketOf(r.country) && scored(r) && !emailedBefore(r));
       // Channels with an email that get no draft, and why.
       const notDrafted = {
         adjacent_review: withEmail.filter(r => review.has(r.id) && gates.get(r.id).block).length,
@@ -431,7 +442,7 @@ function agentSteps(deps, settings, runId) {
         not_scored: withEmail.filter(r => !r.email_id && marketOf(r.country) && !scored(r)).length,
         already_emailed: withEmail.filter(r => !r.email_id && marketOf(r.country) && scored(r) && emailedBefore(r)).length,
       };
-      if (!rows.length) return { count: 0, detail: { drafted: 0, reason: 'no_email', with_email: withEmail.length, not_drafted: notDrafted }, stop: true };
+      if (!rows.length) return { count: 0, detail: { drafted: 0, reason: 'no_email', with_email: withEmail.length, not_drafted: notDrafted }, stop: !ctx.resuming };
       const d = await out.draftOutreach(deps, rows);
       return {
         count: d.drafted,
@@ -445,6 +456,10 @@ function agentSteps(deps, settings, runId) {
 
     async send(ctx) {
       const settingsOut = await out.getOutreachSettings(db);
+      if (ctx.resuming && settingsOut.auto_send_by_market[settings.market]) {
+        const ready=(await ch.candidatesByIds(db,ctx.channelIds)).filter(row=>row.email_status==='draft');
+        await out.scheduleOutreach(deps,ready.map(row=>row.email_id));
+      }
       const sender = (await out.marketSenders(deps, settingsOut)).markets[settings.market] || { configured: false };
       const rows = (await ch.candidatesByIds(db, ctx.channelIds)).filter(r => r.email_id);
       const queued = rows.filter(r => ['scheduled', 'sending', 'sent'].includes(r.email_status)).length;
@@ -474,6 +489,8 @@ const runRow = (r) => (r ? {
   error: r.error,
   created_at: r.created_at,
   finished_at: r.finished_at,
+  can_resume: !!r.checkpoint && ['error','llm_unavailable','quota_exhausted'].includes(r.status),
+  recovery: parseJson(r.recovery),
 } : null);
 
 /**
@@ -482,7 +499,7 @@ const runRow = (r) => (r ? {
  * @returns {Promise<{ id, done: Promise }>}
  */
 async function startRun(deps, trigger = 'manual', market = null, { tryAdjacent = false } = {}) {
-  const { db, tasks, quota } = deps;
+  const { db } = deps;
   if (await db.queryOne("SELECT id FROM agent_runs WHERE status = 'running'")) throw fail('AGENT_RUNNING', 'An agent run is already going', 409);
   const all = await getAgentSettings(db);
   if (market && !kolAgent.MARKETS.includes(market)) throw fail('BAD_MARKET', 'Unknown market');
@@ -501,18 +518,31 @@ async function startRun(deps, trigger = 'manual', market = null, { tryAdjacent =
      VALUES (?, 'running', ?, ?, ?, ?, ?, ?)`,
     [id, trigger, m, JSON.stringify(settings.keywords.map(k => k.keyword)), settings.max_new, JSON.stringify(kolAgent.newStepLog()), nowIso()]
   );
+  await db.exec('UPDATE agent_runs SET checkpoint=? WHERE id=?',[JSON.stringify({settings,ctx:{}}),id]);
+  return launchRun(deps,settings,id);
+}
+
+function launchRun(deps,settings,id,ctx={},previous=null) {
+  const {db,tasks,quota}=deps;
+  const m=settings.market;
   // Every YouTube call of the run is booked under it and its market.
   const tagged = (fn) => (quota?.tagged ? quota.tagged({ runId: id, market: m }, fn) : fn());
   const done = tasks.run(`agent run ${id}`, () => tagged(async () => {
     try {
+      if (previous) {
+        const recovery=await require('./run-recovery').checkSent(deps);
+        await db.exec('UPDATE agent_runs SET recovery=? WHERE id=?',[JSON.stringify({...recovery,state:'checked'}),id]);
+      }
       await kolAgent.executeRun({
         steps: agentSteps(deps, settings, id),
-        ctx: {},
+        ctx,
+        previous,
         shouldStop: async () => !!(await db.queryOne('SELECT stop_requested FROM agent_runs WHERE id = ?', [id]))?.stop_requested,
-        save: async (log) => {
+        save: async (log,context) => {
           await db.exec(
-            'UPDATE agent_runs SET status = ?, steps = ?, error = ?, finished_at = COALESCE(finished_at, ?) WHERE id = ?',
-            [log.status, JSON.stringify(log.steps), log.error, log.status !== 'running' ? nowIso() : null, id]
+            'UPDATE agent_runs SET status=?,steps=?,error=?,finished_at=?,checkpoint=? WHERE id=?',
+            [log.status, JSON.stringify(log.steps), log.error, log.status !== 'running' ? nowIso() : null,
+              JSON.stringify({settings,ctx:context}),id]
           );
         },
       });
@@ -523,6 +553,53 @@ async function startRun(deps, trigger = 'manual', market = null, { tryAdjacent =
     }
   }));
   return { id, done };
+}
+
+async function resumeRun(deps,id) {
+  const {db}=deps;
+  let snapshot,steps;
+  await db.transaction(async tx=>{
+    const row=await tx.queryOne('SELECT * FROM agent_runs WHERE id=?',[id]);
+    if (!runRow(row)?.can_resume) throw fail('NO_CHECKPOINT','No recoverable checkpoint for this run',409);
+    if (await tx.queryOne("SELECT 1 FROM agent_runs WHERE status='running'"))
+      throw fail('AGENT_RUNNING','An agent run is already going',409);
+    snapshot=parseJson(row.checkpoint);
+    steps=parseJson(row.steps);
+    if (!snapshot?.settings || !snapshot.ctx || !Array.isArray(steps))
+      throw fail('CHECKPOINT','Saved progress could not be read',409);
+    if (snapshot.ctx.channelIds?.length) {
+      const found=await ch.candidatesByIds(tx,snapshot.ctx.channelIds);
+      if (found.length!==snapshot.ctx.channelIds.length) throw fail('CHECKPOINT','Saved channels are missing',409);
+      const owned=tx.raw.prepare('SELECT processed_run_id FROM channels WHERE id=?');
+      if (found.some(channel=>{
+        const owner=owned.get(channel.id).processed_run_id;
+        return owner && owner!==id;
+      })) throw fail('CHECKPOINT','Some saved channels now belong to another run',409);
+      const contacts=steps.find(step=>step.key==='contacts');
+      const evidence=tx.raw.prepare('SELECT state,checked_at FROM creator_evidence WHERE channel_id=?');
+      if (contacts?.status==='done' && found.some(channel=>{
+        if (!channel.youtube_id) return false;
+        const saved=evidence.get(channel.id);
+        return !snapshot.ctx.evidence?.[channel.id] || saved?.state!=='ready' ||
+          Date.parse(saved.checked_at)>Date.parse(contacts.finished_at);
+      })) contacts.status='pending';
+    }
+    const search=await tx.queryOne('SELECT * FROM searches WHERE id=?',[row.search_id || '']);
+    if (search && ['complete','partial'].includes(search.status) &&
+        steps.find(step=>step.key==='search')?.status!=='done') {
+      const selected=(await tx.query('SELECT id FROM channels WHERE processed_run_id=?',[id])).rows.map(channel=>channel.id);
+      if (selected.length) {
+        snapshot.ctx.channelIds=selected;
+        Object.assign(steps.find(step=>step.key==='search'),{status:'done',count:selected.length,error:null});
+      }
+    }
+    snapshot.ctx.resuming=true;
+    snapshot.ctx.scoreSince=snapshot.ctx.scoreSince || steps.find(step=>step.key==='score')?.started_at || nowIso();
+    snapshot.settings.recovering=true;
+    await tx.exec("UPDATE agent_runs SET status='running',stop_requested=0,error=NULL,finished_at=NULL,recovery=? WHERE id=?",
+      [JSON.stringify({state:'checking',at:nowIso()}),id]);
+  });
+  return launchRun(deps,snapshot.settings,id,snapshot.ctx,steps);
 }
 
 async function requestStop(db, id) {
@@ -558,7 +635,12 @@ async function scheduleTick(deps, now = new Date()) {
 }
 
 function startScheduler(deps, { everyMs = 10 * 60 * 1000, log = console } = {}) {
-  markInterrupted(deps.db).catch(() => {});
+  markInterrupted(deps.db).then(async()=>{
+    await deps.db.exec("UPDATE emails SET status='needs_check' WHERE status='sending'");
+    const row=await deps.db.queryOne(`SELECT id FROM agent_runs WHERE status='error'
+      AND error='Interrupted by a server restart' AND checkpoint IS NOT NULL ORDER BY created_at DESC LIMIT 1`);
+    if (row) await resumeRun(deps,row.id);
+  }).catch(error=>log.warn('[agent] startup recovery failed:',error.message));
   const tick = () => scheduleTick(deps).then(r => r && log.info(`[agent] scheduled run ${r.id}`)).catch(e => log.warn('[agent] schedule tick failed:', e.message));
   const timer = setInterval(tick, everyMs);
   timer.unref?.();
@@ -567,5 +649,5 @@ function startScheduler(deps, { everyMs = 10 * 60 * 1000, log = console } = {}) 
 
 module.exports = {
   sharedArm, pickForRun, getAgentSettings, saveAgentSettings, rollbackKeywordChange, agentQuotaCap, agentSteps, runRow, startRun,
-  requestStop, markInterrupted, scheduleTick, startScheduler,
+  requestStop, markInterrupted, resumeRun, scheduleTick, startScheduler,
 };
