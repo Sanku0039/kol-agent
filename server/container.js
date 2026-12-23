@@ -40,6 +40,7 @@ function buildDeps(config, overrides = {}) {
   // read a channel's public text the same way, and keep the contacts in it.
   deps.enrich = (rows) => work.enrichChannels(deps, rows, { onEvidence: (row, ev) => saveContacts(db, row.id, ev) });
   deps.reviewChannels = (rows, opts) => work.reviewChannels(deps, rows, opts);
+  deps.refreshQueue = overrides.refreshQueue || ((rows,now) => require('./queue-review').refreshQueue(deps,rows,now));
   deps.startBackground = () => {
     const stops = [startSendQueue(deps), startReplySync(deps), startScheduler(deps), startSnapshotScheduler(deps), require('./policy-notices').start(deps), require('./cost-policy').start(deps), require('./channel-growth').start(deps)];
     stops.push(require('./decline-review').start(deps));

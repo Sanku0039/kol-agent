@@ -64,7 +64,7 @@ before(async () => {
   const config = testConfig(CFG);
   const secrets = createSecrets(config.mailboxKey);
   const mailer = createMailer({ config, db, secrets, log: { info() {}, warn() {} }, createTransport: () => ({ sendMail: async (m) => { mails.push(m); return { messageId: `<${mails.length}@test>` }; } }) });
-  t = await startTestApp({ config, overrides: { db, quota, youtube: fakeYouTube([], { quota }), llm: fakeLlm(() => '{}'), mailer, secrets } });
+  t = await startTestApp({ config, overrides: { db, quota, youtube: fakeYouTube([], { quota }), llm: fakeLlm(() => '{}'), mailer, secrets, refreshQueue:async()=>{} } });
 });
 after(async () => { await t.close(); });
 beforeEach(async () => {

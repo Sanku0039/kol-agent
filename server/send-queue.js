@@ -5,7 +5,7 @@
  * The cap and the gap between two emails are planned when an email is
  * queued, and checked again here: after the server was off for a while the
  * plan no longer holds, and everything overdue must not go out at once.
- * - more than OVERDUE_MIN late → planned again from now, before anything goes
+ * - more than OVERDUE_MIN late → refresh evidence and scores, then replan unsent outreach
  * - the Gmail has reached today's cap → planned for a later day
  * - the Gmail's last email was less than SPACING_MIN ago → waits for the next tick
  * - success → 'sent' with the SMTP message id
@@ -34,7 +34,7 @@ function notAccepted(err) {
 }
 
 /** @param now  a fixed time, for tests; left out, the clock is read as it goes. */
-async function processDue({ db, mailer, log = console }, { now: fixed } = {}) {
+async function processDue({ db, mailer, refreshQueue, log = console }, { now: fixed } = {}) {
   const clock = () => fixed || new Date();
   const dueNow = async () => (await db.query(
     `SELECT e.*, c.country FROM emails e JOIN channels c ON c.id = e.channel_id
@@ -54,7 +54,36 @@ async function processDue({ db, mailer, log = console }, { now: fixed } = {}) {
 
   const overdue = due.filter(e => live(e) && Date.parse(e.scheduled_at) < clock().getTime() - OVERDUE_MIN * 60000);
   if (overdue.length) {
-    await replan(overdue, `more than ${OVERDUE_MIN} minutes late`);
+    const firstContacts = overdue.some(email=>!email.attempts);
+    let pending=overdue;
+    if (firstContacts) {
+      pending=(await db.query(`SELECT e.*,c.country FROM emails e JOIN channels c ON c.id=e.channel_id
+        WHERE e.status='scheduled' AND e.attempts=0`)).rows.filter(live);
+      try {
+        if (refreshQueue) await refreshQueue(pending,clock());
+      } catch (error) {
+        log.warn?.('[send-queue] recovery review incomplete:',error.code || error.message);
+        out.held+=due.length;
+        return out;
+      }
+      const candidates=await require('./channels').candidatesByIds(db,pending.map(email=>email.channel_id));
+      const ranked=await require('./priority').rankLive(db,candidates);
+      const positions=new Map(ranked.map((candidate,index)=>[candidate.id,index]));
+      const eligible=[];
+      for (const email of pending) {
+        const hold=blocked(db,email.channel_id);
+        if (hold) {
+          await db.exec("UPDATE emails SET status='draft',scheduled_at=NULL,sender_key=NULL,error=? WHERE id=? AND status='scheduled'",
+            [hold,email.id]);
+          out.held++;
+        } else eligible.push(email);
+      }
+      pending=eligible.sort((a,b)=>positions.get(a.channel_id)-positions.get(b.channel_id));
+    }
+    await replan(pending, `more than ${OVERDUE_MIN} minutes late; current ranking`);
+    // Retried submissions keep their existing retry handling.
+    const retries=overdue.filter(email=>email.attempts);
+    if (firstContacts && retries.length) await replan(retries, 'overdue delivery retries');
     due = await dueNow();
   }
 
