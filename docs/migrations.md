@@ -248,6 +248,10 @@ DeepSeek 会自动缓存提示词的前缀，命中缓存的输入 token 价格�
 
 `stage_jobs` 保存各阶段任务的状态、执行租约、结果和耗时。`sender_slots` 保存账号的共享发送认领额度与间隔。`llm_reservations` 保存并发调用的费用预留，模型费用台账补充市场和任务来源。同一市场仅允许一个运行中的任务。独立数据库事务在单连接上排队。
 
+## 第 20 版　新增用户质量
+
+`quality_samples` 追加保存每笔合作的首次任务、七日留存和复任务数据。`quality_rules` 保存产品阶段和同档最低样本数。`quality_decisions` 保存当前复投建议和依据。已签合作继续使用签约时的决策快照。
+
 ## 通用邮箱过滤（不改表结构）
 
 - `customercare@`、`support@`、`info@`、`help@`、`noreply@`、`no-reply@` 这类通用邮箱不再当作博主邮箱，另存在联系方式的 `generic_emails` 里。只看 @ 前面的完整名字：`info.creator@` 仍算博主自己的。

@@ -56,6 +56,7 @@ export const api = {
   recordBlind: (market, body) => request('/blind/' + market, { method: 'POST', body }),
   lossEstimate: (market, body) => request('/decisions/' + market + '/estimate', { method: 'POST', body }),
   decisions: market => request('/decisions/' + market),
+  saveUserQuality: (market,items) => request('/decisions/'+market+'/quality',{method:'POST',body:{items}}),
   trackVideo: (market, body) => request('/decisions/' + market + '/video', { method: 'POST', body }),
   refreshCreator: (market, body) => request('/decisions/' + market + '/refresh', { method: 'POST', body }),
   decide: (market, body) => request('/decisions/' + market, { method: 'POST', body }),

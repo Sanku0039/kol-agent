@@ -23,6 +23,7 @@ async function context(db, market) {
   const promoted = advancement.existing(db, market, goal);
   const candidates = await listCandidates(db, 'country=?', [market]);
   const gates = eligibility(db, candidates.map(c => c.id), new Map([[market,strategy]]),true);
+  const quality=require('./user-quality').reader(db,market);
   const creators = candidates.map(c => {
     const gate = gates.get(c.id);
     // Show the same quick check for older saved samples without changing
@@ -46,6 +47,7 @@ async function context(db, market) {
       reachable: !!outreachEmailOf(c).email, contact: c.email_status, tier, block,
       trial: gate.trial, risk: gate.risk, decision: gate.decision, fingerprint: gate.fingerprint,
       gambling: gate.gambling, otherRisk: gate.otherRisk,
+      quality:quality.evaluate(c.id,tier,goal,weeks),
       risks: c.llm_risks, videos, features, fit, llm_score: c.llm_score, rule_score: c.relevance_score,
       advancement: earned, reserve: gate.reserve, subscribers: c.subscribers,
       rule_weight: earned || c.relevance_score == null ? 0 : w?.mix.rule ?? 0,
@@ -53,7 +55,12 @@ async function context(db, market) {
       version: w?.version, weights: w?.weights, rank_arm: w?.arm, rank_experiment: w?.experiment,
     };
   });
-  return { market, goal, weeks, batch, placements, weights, creators, strategy };
+  return { market, goal, weeks, batch, placements, weights, creators, strategy,
+    user_quality:{rule:quality.rule,product:quality.product,observations:quality.observations.map(row=>({
+      placement_id:row.id,sample_id:row.sample_id,as_of:row.as_of,activated:row.activated,
+      eligible7:row.eligible7,retained7:row.retained7,repeat_users:row.repeat_users,
+      retention:row.retention,repeat:row.repeat,mature:row.mature,status:row.status,source:row.source
+    }))}};
 }
 
 module.exports = { context };

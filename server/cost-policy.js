@@ -206,6 +206,7 @@ async function cycle(db, market) {
     const rows = tx.raw.prepare('SELECT * FROM placements WHERE market=?').all(market);
     const rules = tx.raw.prepare('SELECT * FROM cost_rules WHERE market=?').all(market);
     weekly.refresh(tx, market, rows, rules.find(r => r.goal === 'growth')?.unit_limit);
+    require('./user-quality').refresh(tx,market);
     for (const {goal} of tx.raw.prepare('SELECT goal FROM loss_rules WHERE market=?').all(market))
       loss.refresh(tx,market,goal,rows);
     if (rows.length) for (const rule of rules) await monitor(tx, rule, rows);

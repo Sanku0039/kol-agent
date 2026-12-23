@@ -535,6 +535,20 @@ function v19(raw) {
     ALTER TABLE llm_ledger ADD COLUMN run_id TEXT;`);
 }
 
+function v20(raw) {
+  raw.exec(`CREATE TABLE quality_samples(
+    id INTEGER PRIMARY KEY,placement_id TEXT NOT NULL REFERENCES placements(id),as_of TEXT NOT NULL,
+    activated INTEGER NOT NULL,eligible7 INTEGER NOT NULL,retained7 INTEGER NOT NULL,
+    repeat_users INTEGER NOT NULL,source TEXT NOT NULL,received_at TEXT NOT NULL
+  );
+  CREATE INDEX quality_sample_history ON quality_samples(placement_id,as_of,id);
+  CREATE TABLE quality_rules(market TEXT PRIMARY KEY,stage TEXT NOT NULL,minimum INTEGER NOT NULL);
+  CREATE TABLE quality_decisions(
+    market TEXT NOT NULL,channel_id TEXT NOT NULL,tier TEXT NOT NULL,mode TEXT NOT NULL,
+    factor REAL NOT NULL,cap INTEGER,evidence TEXT NOT NULL,at TEXT NOT NULL,PRIMARY KEY(market,channel_id,tier)
+  );`);
+}
+
 const MIGRATIONS = [
   { version: 2, name: 'roi-feedback lineage and ledgers', up: v2 },
   { version: 3, name: 'channel queue and quota key', up: v3 },
@@ -554,6 +568,7 @@ const MIGRATIONS = [
   { version: 17, name: 'business contact deduplication', up: v17 },
   { version: 18, name: 'agent recovery checkpoints', up: v18 },
   { version: 19, name: 'parallel market dispatch', up: v19 },
+  { version: 20, name: 'acquired user quality', up: v20 },
 ];
 const LATEST = MIGRATIONS[MIGRATIONS.length - 1].version;
 

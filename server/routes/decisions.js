@@ -58,7 +58,8 @@ async function dashboard(db, market, config) {
   const trends = new Map(watch.map(r => [r.id, r]));
   const first = c => c.tier === 'P1' && !c.block;
   const prioritize = creators.some(c => c.advancement && !c.block);
-  creators.sort((a, b) => (prioritize && Number(first(b)) - Number(first(a))) || (b.score ?? -1) - (a.score ?? -1)
+  creators.sort((a, b) => (prioritize && Number(first(b)) - Number(first(a))) ||
+    (b.score ?? -1)*(b.quality?.factor || 1) - (a.score ?? -1)*(a.quality?.factor || 1)
     || (b.fit ?? -1) - (a.fit ?? -1)
     || growth.comparePotential(!a.block && trends.get(a.id), !b.block && trends.get(b.id)));
   const choices = weekly.available(db, market);
@@ -67,7 +68,8 @@ async function dashboard(db, market, config) {
     const last = feedback?.periods.at(-1);
     const linked = p.deal_id && !feedback?.stale && last?.users != null && last.cost > 0
       ? [{ id: p.deal_id, deal_date: last.date, users: last.users, cost: last.cost }] : [];
-    return { ...p, feedback, signed_growth: parseJson(snapshot)?.growth, contact_source: parseJson(snapshot)?.contact_source || 'unknown', promotion: parseJson(p.promotion), origin: parseJson(snapshot)?.origin,
+    return { ...p, quality_latest:ctx.user_quality.observations.find(row=>row.placement_id===p.id),
+      feedback, signed_growth: parseJson(snapshot)?.growth, contact_source: parseJson(snapshot)?.contact_source || 'unknown', promotion: parseJson(p.promotion), origin: parseJson(snapshot)?.origin,
       choices: p.settled_at || p.deal_id ? [] : choices.filter(d => weekly.matches(d, p)),
       imports: p.settled_at ? [] : p.deal_id ? linked :
         matchingDeals(imported, p).map(({ id, deal_date, cost, users }) => ({ id, deal_date, cost, users })) };
@@ -117,6 +119,7 @@ function commit(db, ctx, c, body) {
   check(!placements.some(p => p.channel_id === c.id && !p.settled_at), 'DUPLICATE', 'Already committed');
   const agreement = blind.agreement(db,ctx,c,body);
   const {quote,f,fits} = loss.estimate(db,ctx,c,body);
+  check(c.quality?.cap==null || quote<=c.quality.cap,'QUALITY_CAP','Reduce the repeat placement to its user-quality limit');
   check(!f || fits,'LOSS_CAP','Reduce the commitment to fit the remaining ordinary loss budget');
   policy.reserve(db, market, goal, quote);
   const trial = c.tier === 'P3' || !!agreement;
@@ -132,7 +135,7 @@ function commit(db, ctx, c, body) {
   const keyword = db.raw.prepare('SELECT found_keyword FROM channels WHERE id=?').get(c.id).found_keyword;
   const source = agreement ? 'manual' : body.contact_source ?? 'unknown';
   check(['agent', 'manual', 'unknown'].includes(source), 'SOURCE', 'Choose a contact source');
-  const snapshot = JSON.stringify({ keyword, negotiation:agreement, forecast:f?.data, strategy:c.strategy || undefined, contact_source: source, features: c.features, score: c.score, fit: c.fit, videos: c.videos,
+  const snapshot = JSON.stringify({ keyword, user_quality:c.quality, negotiation:agreement, forecast:f?.data, strategy:c.strategy || undefined, contact_source: source, features: c.features, score: c.score, fit: c.fit, videos: c.videos,
     growth: growth.asOf(db, c.id, signed), titles: c.titles,
     reserve: c.reserve ? { checked_at: c.reserve.checked_at, cap: Math.floor(batch.cap / 10) } : undefined,
     weeks, subscribers: c.subscribers, rule_score: c.rule_score, llm_score: c.llm_score, rule_weight: c.rule_weight,
@@ -177,7 +180,8 @@ function allocate(db,ctx,body) {
   let spend=ctx.strategy.totals[entries[0].c.strategy.bucket].left;
   let accepted=0;
   for (const {c,o,quote,reserved} of entries) {
-    if (!o.expected_users || !room || reserved>room || quote>Math.min(spend,batch.remaining,c.strategy.remaining)) continue;
+    if (!o.expected_users || !room || reserved>room ||
+      quote>Math.min(spend,batch.remaining,c.strategy.remaining,c.quality?.cap ?? Infinity)) continue;
     commit(db,ctx,c,{...o,batch_id:batch.id,confirmed:true});
     room-=reserved;
     spend-=quote;
@@ -230,6 +234,9 @@ async function apply(db, market, body) {
       return allocate(db,ctx,body);
     case 'loss_limits':
       loss.configure(db,market,ctx.goal,body);
+      break;
+    case 'quality_rules':
+      require('../user-quality').configure(db,market,body);
       break;
     case 'second_round':
       blind.second(db,ctx,body.cohort);
@@ -298,6 +305,15 @@ module.exports = function decisionRoutes(deps) {
     data.blind = {enabled:!!deps.auth.negotiatorEnabled,...blind.report(db,data.market,data.goal)};
     return data;
   }));
+  r.post('/:market/quality',handle(async req=>{
+    const market=marketOf(req.params.market);
+    check(market,'MARKET','Choose a supported market');
+    return db.transaction(async tx=>{
+      const result=require('../user-quality').importSamples(tx,market,req.body?.items);
+      await policy.cycle(tx,market);
+      return result;
+    });
+  }));
   r.post('/:market/estimate',handle(async req => {
     const ctx=await context(db,req.params.market);
     const c=ctx.creators.find(c=>c.id===req.body?.id);
@@ -337,7 +353,7 @@ module.exports = function decisionRoutes(deps) {
       if (body.action==='track_sample' && body.design==='blind')
         check(deps.auth.negotiatorEnabled,'NEGOTIATOR','Configure an independent negotiator first');
       await apply(tx, market, body);
-      if (['allocate_blind','loss_limits','limits', 'settle', 'link_deal', 'commit', 'goal', 'resume_cost', 'open'].includes(body.action)) await policy.cycle(tx, market);
+      if (['quality_rules','allocate_blind','loss_limits','limits', 'settle', 'link_deal', 'commit', 'goal', 'resume_cost', 'open'].includes(body.action)) await policy.cycle(tx, market);
     });
     return { ok: true };
   }));

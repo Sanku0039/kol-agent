@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { useI18n } from '../i18n';
 import { BlindAdmin, LossControls, Forecast, forecastFields } from './Negotiations';
+import {QualityControls,QualityAdvice,QualityObservation} from './UserQuality';
 import TrackPanel, { trackName } from './TrackPanel';
 import './decisions.css';
 
@@ -49,6 +50,7 @@ function Controls({ data, act, t }) {
       </form>)}
     </section>
     <LossControls data={data} act={act} t={t}/>
+    <QualityControls data={data} act={act} t={t}/>
     <section className="card">
       <h3 className="section-title">{t('近 90 天已结算合作', 'Settlements in the last 90 days')}</h3>
       {!results.length && <p className="section-hint">{t('设置规则后，在这里查看同期分组数据。', 'Set limits to see comparable cohorts here.')}</p>}
@@ -147,7 +149,8 @@ function Creator({ c, data, t, act }) {
   const withinCap = !data.policy?.rule || data.policy.rule.remaining >= estimated;
   const withinReserve = !c.reserve || estimated <= c.reserve.remaining;
   const withinTrack = !c.strategy || estimated <= c.strategy.remaining;
-  const canCommit = withinCap && withinTrack && withinReserve && (!p3 || (b?.goal === data.goal && b?.status === 'open' && b.remaining >= estimated));
+  const withinQuality=c.quality?.cap==null || estimated<=c.quality.cap;
+  const canCommit = withinQuality && withinCap && withinTrack && withinReserve && (!p3 || (b?.goal === data.goal && b?.status === 'open' && b.remaining >= estimated));
   const gamblingOnly = c.gambling && !c.otherRisk;
   const review = decision => act({ action: 'review', id: c.id, fingerprint: c.fingerprint, note, decision,
     ...(gamblingOnly ? {gambling_reviewed: clear} : {false_positive: clear}) });
@@ -164,6 +167,7 @@ function Creator({ c, data, t, act }) {
     adjacent_review: t('跨赛道', 'Adjacent'), rejected: t('已拒绝', 'Rejected'), paused: t('试投暂停', 'Pilot paused'),
   };
   return <article className="dc-creator">
+    <QualityAdvice quality={c.quality} t={t}/>
     <div className="dc-line">
       <b>{c.name}</b>
       {c.youtube_id && <a href={'https://www.youtube.com/channel/' + encodeURIComponent(c.youtube_id)} target="_blank" rel="noreferrer">YouTube ↗</a>}
@@ -260,7 +264,8 @@ function Creator({ c, data, t, act }) {
         {g.range && estimated > g.range[1] && <p className="dc-risk">{t('高于历史四分位区间，建议核对交付范围，协商置顶或二次展示。', 'Above the historical range. Check scope and discuss a pinned link or second placement.')}</p>}
         {!withinReserve && <p className="dc-risk">{t('超过该博主本批次的试投限额。', 'Over this creator’s pilot limit for the batch.')}</p>}
         {!withinTrack && <p className="dc-risk">{t('超过赛道或单人试投余额','Exceeds track or pilot balance')}</p>}
-          {withinTrack && withinReserve && !canCommit && <p className="dc-risk">{!withinCap ? t('超出该市场当前目标的月预算。', 'Over the monthly market budget.') : t('缺少当前目标的 P3 批次或可用预算不足。', 'Open a matching P3 batch or check the remaining limit.')}</p>}
+          {withinTrack && withinReserve && !canCommit && <p className="dc-risk">{!withinQuality ? t('超过用户质量复投上限。','Over the user-quality repeat-placement limit.') :
+            !withinCap ? t('超出该市场当前目标的月预算。', 'Over the monthly market budget.') : t('缺少当前目标的 P3 批次或可用预算不足。', 'Open a matching P3 batch or check the remaining limit.')}</p>}
         <div className="dc-line">
           <label><input type="checkbox" required /> {t('我已确认价格和交付，登记费用承诺', 'I confirm the terms and commitment')}</label>
           <button className={primary} disabled={!canCommit}>{t('登记合作', 'Record commitment')}</button>
@@ -295,7 +300,8 @@ export default function DecisionsPage() {
       if (body.action === 'refresh') {
         const result = await api.refreshCreator(market, body);
         if (!result.ok) setError(t('没有获取到视频数据，保留原记录。', 'No video data. Previous record kept.'));
-      } else if (body.action === 'video') await api.trackVideo(market, body);
+      } else if (body.action === 'user_quality') await api.saveUserQuality(market,body.items);
+      else if (body.action === 'video') await api.trackVideo(market, body);
       else await api.decide(market, { goal: data.goal, ...body });
       const next = await api.decisions(market);
       setData(next);
@@ -327,6 +333,7 @@ export default function DecisionsPage() {
       </select>
     </div>
     {error && <div className="dc-risk" role="alert">{error} <button className={secondary} onClick={() => window.location.reload()}>{t('刷新', 'Refresh')}</button></div>}
+    {data?.user_quality?.product.suspected && <p className="dc-risk">{t('多个档位的留存和复任务率同时下降，请优先检查产品体验、奖励与任务供给。','Retention and repeat-task rates declined across multiple tiers. Review product experience, rewards and task availability.')}</p>}
     {!data && !error && <p>{t('加载中…', 'Loading…')}</p>}
     {data && <fieldset key={market} disabled={busy}>
       <div className="card dc-line dc-controls">
@@ -525,6 +532,7 @@ function Placement({ p, act, t }) {
     </details>}
     {p.settled_at && p.contribution != null && <p>{t('合作利润', 'Contribution after creator cost')} {money(p.contribution - p.cost)} · ROI {percent((p.contribution - p.cost) / p.cost)}</p>}
     <Weekly p={p} act={act} t={t} />
+    <QualityObservation p={p} act={act} t={t}/>
     {!p.settled_at && Date.parse(p.due_at) <= Date.now() && <form className="dc-line" onSubmit={submit}>
       <select className="form-input" value={deal} onChange={e => setDeal(e.target.value)}>
         <option value="">{t('手工结算', 'Manual settlement')}</option>
