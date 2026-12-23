@@ -504,6 +504,19 @@ function v16(raw) {
   CREATE INDEX decline_pending ON decline_reviews(digest_day, received_at);`);
 }
 
+function v17(raw) {
+  raw.exec(`CREATE TABLE outreach_delivery_history (
+    id INTEGER PRIMARY KEY, email_id TEXT NOT NULL, channel_id TEXT NOT NULL,
+    to_email TEXT NOT NULL, sender_key TEXT, sent_at TEXT, last_attempt_at TEXT,
+    status TEXT NOT NULL, subject TEXT, body TEXT, smtp_message_id TEXT, archived_at TEXT NOT NULL,
+    UNIQUE(email_id,to_email)
+  );
+  CREATE TABLE contact_representations (
+    email TEXT NOT NULL, channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+    note TEXT NOT NULL, confirmed_at TEXT NOT NULL, PRIMARY KEY(email,channel_id)
+  );`);
+}
+
 const MIGRATIONS = [
   { version: 2, name: 'roi-feedback lineage and ledgers', up: v2 },
   { version: 3, name: 'channel queue and quota key', up: v3 },
@@ -520,6 +533,7 @@ const MIGRATIONS = [
   { version: 14, name: 'track strategy and trials', up: v14 },
   { version: 15, name: 'blind negotiations and loss reserves', up: v15 },
   { version: 16, name: 'daily decline reviews', up: v16 },
+  { version: 17, name: 'business contact deduplication', up: v17 },
 ];
 const LATEST = MIGRATIONS[MIGRATIONS.length - 1].version;
 

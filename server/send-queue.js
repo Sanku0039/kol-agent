@@ -99,6 +99,12 @@ async function processDue({ db, mailer, refreshQueue, log = console }, { now: fi
     }
     if (lastAt && clock().getTime() - lastAt < SPACING_MIN * 60000) { resting.add(e.sender_key); continue; }
     e.done = true;
+    if (require('./business-contacts').duplicate(db,e)) {
+      await db.exec(`UPDATE emails SET status='draft',scheduled_at=NULL,sender_key=NULL,error='already_emailed'
+        WHERE id=? AND status='scheduled'`,[e.id]);
+      out.held++;
+      continue;
+    }
     const hold = blocked(db, e.channel_id);
     if (hold) {
       await db.exec("UPDATE emails SET status = 'draft', scheduled_at = NULL, sender_key = NULL, error = ? WHERE id = ? AND status = 'scheduled'", [hold, e.id]);
@@ -107,7 +113,12 @@ async function processDue({ db, mailer, refreshQueue, log = console }, { now: fi
     }
     // Claim it: a second worker (or a stuck tick) can't send it twice.
     const started = clock().toISOString();
-    const claim = await db.exec("UPDATE emails SET status = 'sending', last_attempt_at = ?, attempts = attempts + 1 WHERE id = ? AND status = 'scheduled' AND scheduled_at = ?", [started, e.id, e.scheduled_at]);
+    const claim = await db.exec(`UPDATE emails SET status='sending',last_attempt_at=?,attempts=attempts+1
+      WHERE id=? AND status='scheduled' AND scheduled_at=? AND NOT EXISTS(
+        SELECT 1 FROM emails other WHERE other.id<>emails.id
+        AND lower(trim(other.to_email))=lower(trim(emails.to_email))
+        AND (other.status IN ('sent','replied','sending','needs_check') OR other.sent_at IS NOT NULL))`,
+      [started,e.id,e.scheduled_at]);
     if (!claim.changes) continue;
     let receipt;
     try {

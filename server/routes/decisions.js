@@ -109,6 +109,8 @@ function review(db, c, decision, note) {
 }
 
 function commit(db, ctx, c, body) {
+  check(!require('../business-contacts').needsConfirmation(db,c.id),
+    'REPRESENTATION','Confirm which channels the shared business contact represents in Outreach first');
   const { market, goal, weeks, batch, placements } = ctx;
   check(c.tier && !c.block && body.version === c.version && body.confirmed === true, 'HELD', 'Confirm the current recommendation first');
   check((body.advanced_at ?? null) === (c.advancement?.at ?? null), 'STALE', 'Refresh the performance tier');

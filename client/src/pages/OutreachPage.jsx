@@ -370,6 +370,47 @@ function ManualRow({ item, t, onSaved }) {
 // reads the first batch once, then new drafts are scheduled automatically
 // (under a daily cap). Creators with no public email are listed separately
 // for a manual lookup on YouTube.
+function BusinessContacts({groups,backups,load}) {
+  const {lang}=useI18n();
+  const tr=(zh,en)=>lang==='zh'?zh:en;
+  const [error,setError]=useState('');
+  const [busy,setBusy]=useState(false);
+  if (!groups.length && !backups.length) return null;
+  async function perform(action) {
+    setBusy(true);setError('');
+    try {await action();await load();}
+    catch(e){setError(e.message);}
+    finally{setBusy(false);}
+  }
+  return <section className="card">
+    <h3>{tr('商务联系人与备用邮箱','Business contacts and backup addresses')}</h3>
+    {error && <p role="alert">{error}</p>}
+    {groups.map(group=><details key={group.email}>
+      <summary>{group.email} · {group.channels.length} {tr('个频道','channels')}</summary>
+      <form onSubmit={event=>{
+        event.preventDefault();
+        const values=new FormData(event.currentTarget);
+        perform(()=>api.confirmBusinessContact({email:group.email,channel_ids:values.getAll('channels'),note:values.get('note')}));
+      }}><fieldset disabled={busy||!group.replied}>
+        {group.channels.map(channel=><label key={channel.id} style={{display:'block'}}>
+          <input type="checkbox" name="channels" value={channel.id} defaultChecked={channel.confirmed}/>
+          {channel.name}{channel.confirmed && tr('（已确认）',' (confirmed)')}
+        </label>)}
+        <label>{tr('回复中确认的代理关系','Representation confirmed in the reply')} <input name="note" required maxLength={500}/></label>
+        <button className="btn btn-secondary btn-sm">{tr('确认负责的频道','Confirm represented channels')}</button>
+      </fieldset></form>
+      {!group.replied && <p>{tr('收到回复后确认对方负责哪些频道。','Confirm represented channels after a reply arrives.')}</p>}
+    </details>)}
+    {backups.map(row=><div key={row.channel_id}>
+      <p>{row.name} · {row.to_email} · {tr('已退信','Bounced')}</p>
+      <p>{tr('备用商务邮箱','Backup business addresses')} · {row.alternatives.join(', ')}</p>
+      <button disabled={busy} className="btn btn-secondary btn-sm" onClick={()=>perform(()=>api.selectBackupEmail(row.channel_id))}>
+        {tr('选择可用备用邮箱并转回草稿','Select an unused backup and return to draft')}
+      </button>
+    </div>)}
+  </section>;
+}
+
 function DeclineReviews({rows,load}) {
   const {lang}=useI18n();
   const tr=(zh,en)=>lang==='zh'?zh:en;
@@ -655,6 +696,7 @@ export default function OutreachPage() {
         sync={checkReplies} syncing={busy} />
       <ReplySyncNotice sync={data.reply_sync} t={t} />
       <DeclineReviews rows={(data.decline_reviews || []).filter(r=>country==='all'||r.market===country)} load={load}/>
+      <BusinessContacts groups={data.business_contacts || []} backups={data.backup_contacts || []} load={load}/>
 
       {!job ? (
         <div className="card"><p style={{ margin: 0, color: 'var(--text-muted)' }}>{t('outreach.no_job')}</p></div>

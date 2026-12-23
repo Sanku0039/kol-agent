@@ -149,8 +149,10 @@ async function bookedSince(db, day) {
      WHERE status IN ('scheduled', 'sending') OR sent_at >= ?
      UNION ALL
      -- May have gone out: counts toward the cap of the day it was tried.
-     SELECT id, sender_key, status, scheduled_at, last_attempt_at AS sent_at FROM emails WHERE status = 'needs_check' AND last_attempt_at >= ?`,
-    [day, day]
+     SELECT id, sender_key, status, scheduled_at, last_attempt_at AS sent_at FROM emails WHERE status = 'needs_check' AND last_attempt_at >= ?
+     UNION ALL SELECT 'archive-'||id,sender_key,'sent',NULL,COALESCE(sent_at,last_attempt_at)
+       FROM outreach_delivery_history WHERE COALESCE(sent_at,last_attempt_at)>=?`,
+    [day, day, day]
   )).rows;
 }
 
@@ -187,7 +189,9 @@ async function replanSends(db, rows, { now, settings }) {
 async function senderState(db, key, now) {
   const today = todayUtc(now);
   const gone = (await bookedSince(db, today)).filter(b => b.status !== 'scheduled');
-  const last = (await db.queryOne('SELECT MAX(last_attempt_at) AS at FROM emails WHERE sender_key = ?', [key])).at;
+  const last = (await db.queryOne(`SELECT MAX(last_attempt_at) at FROM (
+    SELECT last_attempt_at FROM emails WHERE sender_key=?
+    UNION ALL SELECT last_attempt_at FROM outreach_delivery_history WHERE sender_key=?)`,[key,key])).at;
   return { sentToday: usedOnFor(gone, key, today)(today), lastAt: last ? Date.parse(last) : null };
 }
 
@@ -219,7 +223,8 @@ async function sentAddresses(db) {
   const rows = (await db.query(
     `SELECT lower(trim(to_email)) AS addr, MIN(COALESCE(sent_at, last_attempt_at)) AS sent_at FROM emails
      WHERE to_email IS NOT NULL AND (sent_at IS NOT NULL OR status IN ('sent', 'replied', 'needs_check'))
-     GROUP BY lower(trim(to_email))`
+     GROUP BY lower(trim(to_email))
+     UNION ALL SELECT lower(trim(to_email)),COALESCE(sent_at,last_attempt_at) FROM outreach_delivery_history`
   )).rows;
   return new Map(rows.map(r => [r.addr, r.sent_at]));
 }
@@ -257,6 +262,9 @@ async function scheduleOutreach(deps, emailIds, { limit, now = new Date() } = {}
   const sent = await sentAddresses(db);
   const bodies = new Map((await db.query(`SELECT id, body FROM emails WHERE id IN (${inList(emailIds)})`, emailIds)).rows.map(r => [r.id, r.body]));
   const taken = new Set((await db.query("SELECT to_email FROM emails WHERE status IN ('scheduled', 'sending')")).rows.map(r => addr(r.to_email)));
+  const takenChannels=new Set((await db.query(`SELECT COALESCE(NULLIF(c.youtube_id,''),c.id) identity
+    FROM emails e JOIN channels c ON c.id=e.channel_id
+    WHERE e.status IN ('scheduled','sending','sent','replied','needs_check') OR e.sent_at IS NOT NULL`)).rows.map(row=>row.identity));
   const gates = eligibility(db, drafts.map(r => r.id));
   const skipped = [];
   const rows = [];
@@ -268,7 +276,10 @@ async function scheduleOutreach(deps, emailIds, { limit, now = new Date() } = {}
     if (blocks.length) { skipped.push({ email_id: r.email_id, reason: blocks[0] }); continue; }
     if (a && sent.has(a)) { skipped.push({ email_id: r.email_id, reason: 'already_emailed' }); continue; }
     if (a && taken.has(a)) { skipped.push({ email_id: r.email_id, reason: 'already_queued' }); continue; }
+    const identity=r.youtube_id || r.id;
+    if (takenChannels.has(identity)) { skipped.push({email_id:r.email_id,reason:'already_queued'});continue; }
     if (a) taken.add(a);
+    takenChannels.add(identity);
     rows.push(r);
   }
   const { picked } = o.pickBatch(rows, { markets: settings.send_markets });

@@ -130,6 +130,8 @@ module.exports = function outreachRoutes(deps) {
       reply_sync: await syncHealth(deps),
       reply_sources: await sourceSummary(db),
       decline_reviews: declines,
+      business_contacts: require('../business-contacts').groups(db),
+      backup_contacts: require('../business-contacts').backups(db),
       items,
       stats,
     };
@@ -317,6 +319,16 @@ module.exports = function outreachRoutes(deps) {
 
   // An email the operator found by hand (YouTube About page). With
   // auto-send on, it is drafted and scheduled right away.
+  r.post('/contacts/confirm',handle(async req=>{
+    await db.transaction(async tx=>require('../business-contacts').confirm(tx,req.body || {}));
+    return {ok:true};
+  }));
+  r.post('/channels/:id/backup',handle(async req=>{
+    const hold=blocked(db,req.params.id);
+    if (hold) throw fail('HELD','Resolve the current creator hold first');
+    const result=require('../business-contacts').backup(db,req.params.id);
+    return {ok:true,...result};
+  }));
   r.post('/channels/:id/manual-email', handle(async (req) => {
     const email = String(req.body?.email || '').trim().toLowerCase();
     if (!EMAIL_SHAPE.test(email)) throw fail('BAD_EMAIL', 'Not an email address');

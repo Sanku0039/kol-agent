@@ -232,6 +232,14 @@ DeepSeek 会自动缓存提示词的前缀，命中缓存的输入 token 价格�
 
 新增 `blind_cases` 和 `negotiation_rounds` 保存抽样时的评分与人工谈判记录。`loss_rules` 和 `loss_forecasts` 保存每个市场与目标的亏损规则和每笔合作各周的预测。迁移不启用预算，不回填虚构的历史预测，不修改发信配置。详见[独立议价与亏损控制](negotiations.md)。
 
+## 第 16 版　拒绝回信复盘
+
+新增 `decline_reviews`，保存拒绝原因、人工判断、可复用的复盘结论和每日汇总日期。`replies.analysis` 记录后续回信的分类。
+
+## 第 17 版　商务联系人与备用邮箱
+
+新增 `outreach_delivery_history` 保存退信后切换邮箱前的发送记录，用于查重和发送额度核算。`contact_representations` 保存共用商务邮箱与具体频道的人工确认关系。迁移保留原有频道和建联记录。
+
 ## 通用邮箱过滤（不改表结构）
 
 - `customercare@`、`support@`、`info@`、`help@`、`noreply@`、`no-reply@` 这类通用邮箱不再当作博主邮箱，另存在联系方式的 `generic_emails` 里。只看 @ 前面的完整名字：`info.creator@` 仍算博主自己的。

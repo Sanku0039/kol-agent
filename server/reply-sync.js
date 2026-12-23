@@ -7,7 +7,7 @@
  * (by their address), and:
  *   - a reply  → contact becomes 'replied', the text is stored, and the LLM
  *                reads it (reply-analysis.js). There is no automatic
- *                follow-up: a creator gets one email from us, ever;
+ *                follow-up. A confirmed bounce may permit a known backup;
  *   - a bounce → contact becomes 'failed' with "Bounced: …", so the address
  *                isn't retried and shows up for a manual fix. Two in one UTC
  *                day switch the market's sending off (pauseForBounces).
@@ -255,13 +255,14 @@ async function syncHealth({ db, config, secrets }, now = new Date()) {
  * One sync pass over every sender inbox.
  * @returns {{ checked:number, replies:number, bounces:number, errors:Array, analyzed:string[] }}
  */
-async function syncReplies({ db, config, secrets, llm, openInbox = openGmailInbox, now = new Date(), log = console }) {
+async function syncReplies(deps) {
+  const { db, config, secrets, llm, openInbox = openGmailInbox, now = new Date(), log = console } = deps;
   const result = { checked: 0, replies: 0, bounces: 0, confirmed_sent: 0, errors: [], analyzed: [] };
   const accounts = await senderAccounts({ db, config, secrets });
 
   for (const acct of accounts) {
     const all = (await db.query(
-      `SELECT e.id, COALESCE(e.sent_at, e.last_attempt_at) AS sent_at, e.status, e.sender_key, e.to_email AS email, c.name AS channel_name, c.country,
+      `SELECT e.id,e.channel_id, COALESCE(e.sent_at, e.last_attempt_at) AS sent_at, e.status, e.sender_key, e.to_email AS email, c.name AS channel_name, c.country,
               s.score AS llm_score, s.status AS llm_status, c.rule_score AS relevance_score
        FROM emails e JOIN channels c ON c.id = e.channel_id LEFT JOIN scores s ON s.channel_id = c.id
        WHERE e.sent_at IS NOT NULL OR e.status = 'needs_check'`
@@ -349,6 +350,19 @@ async function syncReplies({ db, config, secrets, llm, openInbox = openGmailInbo
       if (bounced.size) {
         const off = await require('./outreach').pauseForBounces(db, [...bounced.values()], { now });
         if (off.length) { result.paused = [...(result.paused || []), ...off]; log.warn('[reply-sync] sending switched off after bounces:', off.join(', ')); }
+      }
+      for (const channelId of new Set(bounces.map(item=>item.contact.channel_id).filter(Boolean))) {
+        if (require('./eligibility').blocked(db,channelId)) continue;
+        try {
+          const backup=require('./business-contacts').backup(db,channelId);
+          const settings=await require('./outreach').getOutreachSettings(db);
+          const channel=await db.queryOne('SELECT country FROM channels WHERE id=?',[channelId]);
+          if (settings.auto_send_by_market[channel.country]) {
+            await require('./outreach').scheduleOutreach(deps,[backup.id],{now});
+          }
+        } catch (error) {
+          if (!['NO_BACKUP','BOUNCE_REQUIRED'].includes(error.code)) throw error;
+        }
       }
       // The last pass that read this inbox to the end: replies after it can't be in the database yet.
       const prev = (await syncStatus(db))[acct.key] || {};
