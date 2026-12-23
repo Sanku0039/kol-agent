@@ -310,15 +310,17 @@ async function syncReplies({ db, config, secrets, llm, openInbox = openGmailInbo
           [body.slice(0, 2000), at, now.toISOString(), c.id]
         );
         result.replies++;
-        // Read by the model once per email: an analysis already stored is kept (and costs nothing).
-        const analysed = await db.queryOne('SELECT reply_analysis FROM emails WHERE id = ?', [c.id]);
-        if (llm?.isConfigured?.() && !analysed?.reply_analysis) {
+        // Keep the original assessment and store later replies' assessments on their own rows.
+        const analysed = await db.queryOne('SELECT reply_analysis,reply_at FROM emails WHERE id = ?', [c.id]);
+        const followup = toMs(at)>toMs(analysed.reply_at);
+        if (llm?.isConfigured?.() && (followup || !analysed?.reply_analysis)) {
           try {
             const { analyzeReply } = require('./reply-analysis');
             const pr = require('./priority').priorityOf(c).priority;
             const a = await analyzeReply(body, { channel_name: c.channel_name, country: c.country, priority: pr },
               { complete: (args) => llm.complete({ ...args, purpose: 'reply' }) });
-            await db.exec('UPDATE emails SET reply_analysis = ? WHERE id = ?', [JSON.stringify(a), c.id]);
+            if (followup) await db.exec('UPDATE replies SET analysis=? WHERE message_id=? AND email_id=?',[JSON.stringify(a),r.message.messageId,c.id]);
+            else await db.exec('UPDATE emails SET reply_analysis = ? WHERE id = ?', [JSON.stringify(a), c.id]);
             result.analyzed.push(c.id);
           } catch (e) {
             log.warn('[reply-sync] analysis failed:', c.id, e.message);
@@ -326,6 +328,7 @@ async function syncReplies({ db, config, secrets, llm, openInbox = openGmailInbo
         }
       }
 
+      require('./decline-review').collect(db);
       const bounced = new Map();
       for (const b of bounces) {
         const c = b.contact;

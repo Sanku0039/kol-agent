@@ -42,6 +42,7 @@ function buildDeps(config, overrides = {}) {
   deps.reviewChannels = (rows, opts) => work.reviewChannels(deps, rows, opts);
   deps.startBackground = () => {
     const stops = [startSendQueue(deps), startReplySync(deps), startScheduler(deps), startSnapshotScheduler(deps), require('./policy-notices').start(deps), require('./cost-policy').start(deps), require('./channel-growth').start(deps)];
+    stops.push(require('./decline-review').start(deps));
     return () => stops.forEach(s => s());
   };
   deps.routes = buildRoutes(deps);

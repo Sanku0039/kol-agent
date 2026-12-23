@@ -83,15 +83,21 @@ module.exports = function outreachRoutes(deps) {
   }
 
   r.get('/overview', handle(async () => {
+    require('../decline-review').collect(db);
     const settings = await out.getOutreachSettings(db);
     const senders = await out.marketSenders(deps, settings);
     const mailboxes = (await db.query('SELECT id, email AS from_email, from_name, status, last_error, verified_at, created_at FROM mailboxes ORDER BY created_at')).rows;
     const emails = new Map((await db.query('SELECT * FROM emails')).rows.map(e => [e.channel_id, e]));
+    const declines = require('../decline-review').list(db);
+    const corrections = new Map(declines.filter(d=>!d.reply_id && d.corrected_intent).map(d=>[d.email_id,d]));
     // A draft to an address that already has an email sent is never sent: say so on the page.
     const sentTo = await out.sentAddresses(db);
     const gates = eligibility(db);
     const items = (await priority.rankLive(db, await listCandidates(db))).map(row => {
       const item = itemOf(row, emails.get(row.id));
+      const correction = corrections.get(item.contact?.id);
+      if (correction) item.contact.reply_analysis = {...item.contact.reply_analysis,
+        intent:correction.corrected_intent,summary_zh:correction.rationale};
       item.creator_hold = gates.get(row.id).block;
       if (item.creator_hold) item.draft_issues.push('creator_hold');
       if (item.contact?.status === 'draft') item.draft_issues = [...item.draft_issues, ...out.draftBlocks(settings, { country: row.country, body: item.contact.body, approved_at: item.draft_approved_at, to_email: item.contact.to_email, manual_email: row.manual_email })];
@@ -123,6 +129,7 @@ module.exports = function outreachRoutes(deps) {
       // Reply reading: on or off, and inboxes over 24 hours without a full pass.
       reply_sync: await syncHealth(deps),
       reply_sources: await sourceSummary(db),
+      decline_reviews: declines,
       items,
       stats,
     };
@@ -275,6 +282,10 @@ module.exports = function outreachRoutes(deps) {
   }));
 
   // Read the inboxes now instead of waiting for the next tick.
+  r.post('/replies/:id/review', handle(async req => {
+    await db.transaction(async tx=>require('../decline-review').review(tx,req.params.id,req.body || {}));
+    return {ok:true};
+  }));
   r.post('/replies/sync', handle(async () => {
     const res = await (deps.syncReplies || ((d) => syncReplies(d)))(deps);
     return { checked: res.checked, replies: res.replies, bounces: res.bounces,

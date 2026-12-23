@@ -66,6 +66,8 @@ function eligibility(db, ids = null, plans = new Map(), negotiation = false) {
     LEFT JOIN creator_reserves h ON h.channel_id=c.id
     ${ids ? 'WHERE c.id IN (' + inList(ids) + ')' : ''}`).all(...(ids || []));
   const batches = new Map();
+  const declined = new Set(db.raw.prepare(`SELECT DISTINCT e.channel_id FROM decline_reviews d JOIN emails e ON e.id=d.email_id
+    WHERE d.decision IN ('hold','pending')`).all().map(r=>r.channel_id));
   const policies = new Map();
   const controlled = new Set(db.raw.prepare(`SELECT b.channel_id FROM blind_cases b
     JOIN track_trials t ON t.cohort=b.cohort AND t.channel_id=b.channel_id
@@ -113,6 +115,7 @@ function eligibility(db, ids = null, plans = new Map(), negotiation = false) {
       gate.block = policies.get(r.country)(r.id, gate.tier) || gate.block;
     }
     if (controlled.has(r.id) && (!negotiation || !r.allocation?.pilot) && !gate.block) gate.block='blind';
+    if (declined.has(r.id) && !gate.block) gate.block='reply_decline';
     return [r.id, gate];
   }));
 }

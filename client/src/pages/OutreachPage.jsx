@@ -370,6 +370,52 @@ function ManualRow({ item, t, onSaved }) {
 // reads the first batch once, then new drafts are scheduled automatically
 // (under a daily cap). Creators with no public email are listed separately
 // for a manual lookup on YouTube.
+function DeclineReviews({rows,load}) {
+  const {lang}=useI18n();
+  const tr=(zh,en)=>lang==='zh'?zh:en;
+  const reasons={price:tr('报价','Price'),timing:tr('档期','Timing'),fit:tr('产品不匹配','Product fit'),
+    uninterested:tr('无意向','Not interested'),optout:tr('要求停止联系','Stop contact'),unknown:tr('待确认','Unknown')};
+  const choices={pending:tr('待复盘','Pending'),hold:tr('暂缓合作','Hold'),reopen:tr('恢复合作资格','Reopen'),
+    misclassified:tr('纠正误判，恢复资格','Correct classification and reopen')};
+  const [error,setError]=useState('');
+  const [busy,setBusy]=useState(false);
+  if (!rows.length) return null;
+  async function save(event,row) {
+    event.preventDefault();
+    const form=new FormData(event.currentTarget);
+    setBusy(true);
+    setError('');
+    try {
+      await api.reviewDecline(row.id,{reason:form.get('reason'),decision:form.get('decision'),
+        note:form.get('note'),corrected_intent:form.get('intent'),reusable:form.has('reuse'),previous:row.reviewed_at});
+      await load();
+    } catch(e) {setError(e.message);}
+    finally {setBusy(false);}
+  }
+  return <section className="card">
+    <h3>{tr('拒绝回信复盘','Declined replies')} · {rows.length}</h3>
+    {error && <p role="alert">{error}</p>}
+    {rows.map(row=><details key={row.id+(row.reviewed_at || '')}>
+      <summary>{row.received_at.slice(0,10)} · {row.market} · {row.name} · {reasons[row.reason]} · {choices[row.decision]}
+        {row.source==='learned' && tr('（Agent 复盘）',' (Agent review)')}</summary>
+      <p>{row.summary}</p><blockquote>{row.reply_text}</blockquote>
+      {row.learned_from && <p>{tr('参考人工复盘','Human precedent')} · {rows.find(r=>r.id===row.learned_from)?.name} · {row.learned_note}</p>}
+      <form onSubmit={e=>save(e,row)}><fieldset disabled={busy}>
+        <label>{tr('拒绝原因','Reason')} <select name="reason" defaultValue={row.reason}>
+          {Object.entries(reasons).filter(([k])=>row.reason!=='optout'||k==='optout').map(([k,v])=><option key={k} value={k}>{v}</option>)}</select></label>
+        <label>{tr('复盘决定','Decision')} <select name="decision" defaultValue={row.decision==='pending'?'hold':row.decision}>
+          {Object.entries(choices).filter(([k])=>k!=='pending' && (row.reason!=='optout'||k==='hold')).map(([k,v])=><option key={k} value={k}>{v}</option>)}</select></label>
+        {row.reason!=='optout' && <label>{tr('纠正误判时的分类','Corrected intent if misclassified')} <select name="intent" defaultValue={row.corrected_intent || 'willing'}>
+          <option value="willing">{tr('愿意合作','Willing')}</option><option value="question">{tr('有疑问','Question')}</option>
+          <option value="auto_reply">{tr('自动回复','Auto reply')}</option><option value="other">{tr('其他','Other')}</option></select></label>}
+        <label>{tr('判断依据','Rationale')} <input name="note" defaultValue={row.rationale || ''} required maxLength={500}/></label>
+        {row.reason!=='optout' && <label><input name="reuse" type="checkbox" defaultChecked={!!row.reusable}/>{tr('将此决定用于同市场、同原因的后续回信','Apply to future replies with this reason in this market')}</label>}
+        <button className="btn btn-secondary btn-sm">{tr('保存复盘','Save review')}</button>
+      </fieldset></form>
+    </details>)}
+  </section>;
+}
+
 export default function OutreachPage() {
   const { t } = useI18n();
   const toast = useToast();
@@ -608,6 +654,7 @@ export default function OutreachPage() {
       <NeedsCheck items={data.items.filter(i => i.contact?.status === 'needs_check')} t={t} onChanged={load}
         sync={checkReplies} syncing={busy} />
       <ReplySyncNotice sync={data.reply_sync} t={t} />
+      <DeclineReviews rows={(data.decline_reviews || []).filter(r=>country==='all'||r.market===country)} load={load}/>
 
       {!job ? (
         <div className="card"><p style={{ margin: 0, color: 'var(--text-muted)' }}>{t('outreach.no_job')}</p></div>

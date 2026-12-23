@@ -16,11 +16,12 @@ const INTENTS = ['willing', 'question', 'decline', 'auto_reply', 'other'];
 const SYSTEM = `You read a YouTube creator's reply to a brand's first outreach email. The brand is EARN111, an offerwall app; we asked whether they'd make one dedicated promo video and invited them to message us on WhatsApp/Telegram or reply.
 
 Decide whether they are willing, and summarise. Output ONLY JSON:
-{"intent": "willing|question|decline|auto_reply|other", "summary_zh": "..."}
+{"intent": "willing|question|decline|auto_reply|other", "summary_zh": "...", "decline_reason":"price|timing|fit|uninterested|optout|unknown"}
 
 - willing: positive or open to it (including "send details", "what's the budget", "contact me on WhatsApp", or naming a price).
 - question: they ask something before saying yes or no (e.g. "is it legit?", "which countries?").
 - decline: not interested, or asked us to stop.
+- For a decline choose its stated reason. Use optout only for an explicit request to stop contacting them. Use unknown when no reason is clear. A counteroffer or a question about budget is open to negotiation.
 - auto_reply: out-of-office or an automated message.
 - other: anything else.
 - summary_zh: at most two short sentences in Simplified Chinese saying what they said. Mention a price or a contact only if they gave one.
@@ -46,6 +47,7 @@ function parseAnalysis(text) {
   const raw = o.intent === 'quote' || o.intent === 'interested' ? 'willing' : o.intent;
   return {
     intent: INTENTS.includes(raw) ? raw : 'other',
+    ...(raw==='decline' ? {decline_reason:require('./decline-review').known(o.decline_reason) ? o.decline_reason : 'unknown'} : {}),
     summary_zh: String(o.summary_zh || '').trim().slice(0, 300),
   };
 }

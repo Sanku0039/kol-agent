@@ -12,7 +12,7 @@ const primary = 'btn btn-primary btn-sm';
 const secondary = 'btn btn-secondary btn-sm';
 const danger = 'btn btn-danger btn-sm';
 
-const holds = ['loss_cap','blind','track_budget','pilot_budget','reserve','reserve_budget','promotion_warning', 'paused', 'rejected', 'cost_hold', 'monthly_cap', 'creator_cost'];
+const holds = ['reply_decline','loss_cap','blind','track_budget','pilot_budget','reserve','reserve_budget','promotion_warning', 'paused', 'rejected', 'cost_hold', 'monthly_cap', 'creator_cost'];
 
 function Controls({ data, act, t }) {
   const { rule, results, holds: incidents, notices, lark } = data.policy;
@@ -152,6 +152,7 @@ function Creator({ c, data, t, act }) {
   const review = decision => act({ action: 'review', id: c.id, fingerprint: c.fingerprint, note, decision,
     ...(gamblingOnly ? {gambling_reviewed: clear} : {false_positive: clear}) });
   const reasons = {
+    reply_decline: t('拒绝回信，请在外联页复盘','Declined reply. Review in Outreach'),
     loss_cap: t('亏损额度不足或已暂停','Loss budget exhausted or paused'), blind: t('独立谈判中','Blinded negotiation'),
     track_budget: t('赛道预算已用完','Track budget exhausted'), pilot_budget: t('等待 P3 批次','Awaiting P3 batch'),
     sample: t('抽样复核', 'Blind sample'), brand_safety: t('品牌安全', 'Brand safety'), anomaly: t('互动异常', 'Unusual engagement'),

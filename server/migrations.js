@@ -491,6 +491,19 @@ function v15(raw) {
   `);
 }
 
+function v16(raw) {
+  raw.exec(`ALTER TABLE replies ADD COLUMN analysis TEXT;
+  CREATE TABLE decline_reviews (
+    id TEXT PRIMARY KEY, email_id TEXT NOT NULL REFERENCES emails(id) ON DELETE CASCADE,
+    reply_id TEXT REFERENCES replies(id) ON DELETE CASCADE,
+    market TEXT NOT NULL, reason TEXT NOT NULL, decision TEXT NOT NULL,
+    source TEXT NOT NULL, learned_from TEXT, learned_note TEXT, corrected_intent TEXT, received_at TEXT NOT NULL,
+    reviewed_at TEXT, rationale TEXT, reusable INTEGER NOT NULL DEFAULT 0, digest_day TEXT
+  );
+  CREATE INDEX decline_examples ON decline_reviews(market, reason, reviewed_at);
+  CREATE INDEX decline_pending ON decline_reviews(digest_day, received_at);`);
+}
+
 const MIGRATIONS = [
   { version: 2, name: 'roi-feedback lineage and ledgers', up: v2 },
   { version: 3, name: 'channel queue and quota key', up: v3 },
@@ -506,6 +519,7 @@ const MIGRATIONS = [
   { version: 13, name: 'creator reserve', up: v13 },
   { version: 14, name: 'track strategy and trials', up: v14 },
   { version: 15, name: 'blind negotiations and loss reserves', up: v15 },
+  { version: 16, name: 'daily decline reviews', up: v16 },
 ];
 const LATEST = MIGRATIONS[MIGRATIONS.length - 1].version;
 

@@ -95,6 +95,7 @@ export const api = {
   setOutreachManualEmail: (channelId, email) => request(`/outreach/channels/${encodeURIComponent(channelId)}/manual-email`, { method: 'POST', body: { email } }),
   retryFailedOutreach: () => request('/outreach/retry-failed', { method: 'POST', body: {} }),
   syncOutreachReplies: () => request('/outreach/replies/sync', { method: 'POST', body: {} }),
+  reviewDecline: (id,body) => request('/outreach/replies/'+encodeURIComponent(id)+'/review',{method:'POST',body}),
   addOutreachGmail: (data) => request('/outreach/mailboxes', { method: 'POST', body: data }),
   deleteMailbox: (id) => request(`/outreach/mailboxes/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   testOutreachSender: (key) => request('/outreach/mailboxes/test', { method: 'POST', body: { key } }),
