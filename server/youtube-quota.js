@@ -90,6 +90,19 @@ function createQuota({ db, dailyLimit = 10000, cap = () => null, now = () => new
     return usedOn.get(pacificDay(at)).used;
   }
 
+  async function reserve(endpoint,count=1) {
+    return db.transaction(async()=>{
+      const check=canCall(endpoint,count);
+      const tag=tags.getStore();
+      const share=tag?.market && require('./dispatch').allocation(db).find(row=>row.market===tag.market)?.share;
+      const used=tag?.market ? raw.prepare('SELECT COALESCE(SUM(units),0) n FROM quota_ledger WHERE day=? AND market=?')
+        .get(pacificDay(now()),tag.market).n : 0;
+      if(!check.allowed || (share && used+check.cost>Math.floor(limit()*share)))
+        throw Object.assign(Error('YouTube daily or market allocation exhausted'),{code:'QUOTA_EXHAUSTED'});
+      return record(endpoint,count);
+    });
+  }
+
   function status() {
     const day = pacificDay(now());
     const used = usedOn.get(day).used;
@@ -109,7 +122,7 @@ function createQuota({ db, dailyLimit = 10000, cap = () => null, now = () => new
     return raw.prepare('SELECT day, SUM(units) AS used FROM quota_ledger GROUP BY day ORDER BY day DESC LIMIT ?').all(days).reverse();
   }
 
-  return { canCall, record, status, history, tagged, runUsed, COSTS, keyId };
+  return { canCall, record, reserve, status, history, tagged, runUsed, COSTS, keyId };
 }
 
 /**

@@ -34,6 +34,7 @@ function buildDeps(config, overrides = {}) {
     youtube: overrides.youtube || createYouTube({ apiKey: config.youtube.apiKey, quota }),
     mailer: overrides.mailer || createMailer({ config, db, secrets }),
     tasks: overrides.tasks || createTasks(),
+    stageQueue: overrides.stageQueue || require('./stage-queue').createStageQueue(db),
     ...overrides,
   };
   // Shared channel work: the Discovery and Outreach routes and the Agent all

@@ -500,10 +500,11 @@ const runRow = (r) => (r ? {
  */
 async function startRun(deps, trigger = 'manual', market = null, { tryAdjacent = false } = {}) {
   const { db } = deps;
-  if (await db.queryOne("SELECT id FROM agent_runs WHERE status = 'running'")) throw fail('AGENT_RUNNING', 'An agent run is already going', 409);
   const all = await getAgentSettings(db);
   if (market && !kolAgent.MARKETS.includes(market)) throw fail('BAD_MARKET', 'Unknown market');
   const m = market || all.market;
+  if (await db.queryOne("SELECT id FROM agent_runs WHERE status='running' AND (market=? OR market IS NULL)",[m]))
+    throw fail('AGENT_RUNNING','An agent run for this market is already going',409);
   if (tryAdjacent && !all.keyword_agent_enabled) throw fail('AGENT_DISABLED', 'Enable the keyword agent to try another audience');
   const settings = { market: m, keywords: kolAgent.runKeywords(all, m), max_new: all.max_new, tryAdjacent };
   settings.selection = require('./track-strategy').keywords(db,m,all);
@@ -513,11 +514,14 @@ async function startRun(deps, trigger = 'manual', market = null, { tryAdjacent =
       .concat(settings.keywords.filter(k => k.arm === 'agent' && !words.includes(k.keyword)));
   }
   const id = newId();
-  await db.exec(
+  try { await db.exec(
     `INSERT INTO agent_runs (id, status, trigger_type, market, keywords, max_new, steps, created_at)
      VALUES (?, 'running', ?, ?, ?, ?, ?, ?)`,
     [id, trigger, m, JSON.stringify(settings.keywords.map(k => k.keyword)), settings.max_new, JSON.stringify(kolAgent.newStepLog()), nowIso()]
-  );
+  ); } catch(error) {
+    if(error.message.includes('agent_runs.market'))throw fail('AGENT_RUNNING','An agent run for this market is already going',409);
+    throw error;
+  }
   await db.exec('UPDATE agent_runs SET checkpoint=? WHERE id=?',[JSON.stringify({settings,ctx:{}}),id]);
   return launchRun(deps,settings,id);
 }
@@ -526,15 +530,21 @@ function launchRun(deps,settings,id,ctx={},previous=null) {
   const {db,tasks,quota}=deps;
   const m=settings.market;
   // Every YouTube call of the run is booked under it and its market.
-  const tagged = (fn) => (quota?.tagged ? quota.tagged({ runId: id, market: m }, fn) : fn());
+  const tagged = fn => {
+    const model=()=>deps.llm.tagged ? deps.llm.tagged({runId:id,market:m},fn) : fn();
+    return quota?.tagged ? quota.tagged({runId:id,market:m},model) : model();
+  };
   const done = tasks.run(`agent run ${id}`, () => tagged(async () => {
     try {
       if (previous) {
         const recovery=await require('./run-recovery').checkSent(deps);
         await db.exec('UPDATE agent_runs SET recovery=? WHERE id=?',[JSON.stringify({...recovery,state:'checked'}),id]);
       }
+      const handlers=agentSteps(deps,settings,id);
+      const stages=Object.fromEntries(Object.entries(handlers).map(([key,handler])=>[key,
+        context=>deps.stageQueue ? deps.stageQueue.run(id,m,key,()=>handler(context)) : handler(context)]));
       await kolAgent.executeRun({
-        steps: agentSteps(deps, settings, id),
+        steps: stages,
         ctx,
         previous,
         shouldStop: async () => !!(await db.queryOne('SELECT stop_requested FROM agent_runs WHERE id = ?', [id]))?.stop_requested,
@@ -561,7 +571,7 @@ async function resumeRun(deps,id) {
   await db.transaction(async tx=>{
     const row=await tx.queryOne('SELECT * FROM agent_runs WHERE id=?',[id]);
     if (!runRow(row)?.can_resume) throw fail('NO_CHECKPOINT','No recoverable checkpoint for this run',409);
-    if (await tx.queryOne("SELECT 1 FROM agent_runs WHERE status='running'"))
+    if (await tx.queryOne("SELECT 1 FROM agent_runs WHERE status='running' AND market=?",[row.market]))
       throw fail('AGENT_RUNNING','An agent run is already going',409);
     snapshot=parseJson(row.checkpoint);
     steps=parseJson(row.steps);
@@ -596,6 +606,20 @@ async function resumeRun(deps,id) {
     snapshot.ctx.resuming=true;
     snapshot.ctx.scoreSince=snapshot.ctx.scoreSince || steps.find(step=>step.key==='score')?.started_at || nowIso();
     snapshot.settings.recovering=true;
+    const first=steps.findIndex(step=>!['done','skipped'].includes(step.status));
+    if(first>=0) {
+      for(const step of steps.slice(first)) {
+        const job=tx.raw.prepare('SELECT status,lease_until,result FROM stage_jobs WHERE id=?').get(id+':'+step.key);
+        if(job?.status==='running' && job.lease_until>nowIso())
+          throw fail('AGENT_RUNNING','A worker still owns this stage',409);
+        if(job?.status==='running') tx.raw.prepare("UPDATE stage_jobs SET status='error',lease_until=NULL WHERE id=?")
+          .run(id+':'+step.key);
+        if(job?.status==='done' && parseJson(job.result)?.stop) tx.raw.prepare("UPDATE stage_jobs SET status='error',result=NULL WHERE id=?")
+          .run(id+':'+step.key);
+        if(step.key==='contacts' && step.status==='pending') tx.raw.prepare("UPDATE stage_jobs SET status='error',result=NULL WHERE run_id=? AND stage IN ('contacts','score','draft','send')")
+          .run(id);
+      }
+    }
     await tx.exec("UPDATE agent_runs SET status='running',stop_requested=0,error=NULL,finished_at=NULL,recovery=? WHERE id=?",
       [JSON.stringify({state:'checking',at:nowIso()}),id]);
   });
@@ -623,8 +647,8 @@ async function scheduleTick(deps, now = new Date()) {
   const { db } = deps;
   const settings = await getAgentSettings(db);
   if (!settings.schedule_enabled) return null;
-  const running = !!(await db.queryOne("SELECT id FROM agent_runs WHERE status = 'running'"));
   for (const market of kolAgent.MARKETS) {
+    const running=!!(await db.queryOne("SELECT id FROM agent_runs WHERE status='running' AND market=?",[market]));
     const last = await db.queryOne(
       `SELECT MAX(created_at) AS at FROM agent_runs
        WHERE market = ? AND substr(created_at, 1, 10) = ? AND (trigger_type = 'scheduled' OR status = 'done')`,
@@ -637,9 +661,12 @@ async function scheduleTick(deps, now = new Date()) {
 function startScheduler(deps, { everyMs = 10 * 60 * 1000, log = console } = {}) {
   markInterrupted(deps.db).then(async()=>{
     await deps.db.exec("UPDATE emails SET status='needs_check' WHERE status='sending'");
-    const row=await deps.db.queryOne(`SELECT id FROM agent_runs WHERE status='error'
-      AND error='Interrupted by a server restart' AND checkpoint IS NOT NULL ORDER BY created_at DESC LIMIT 1`);
-    if (row) await resumeRun(deps,row.id);
+    await deps.db.exec(`UPDATE stage_jobs SET status='error',lease_until=NULL,error='Worker interrupted'
+      WHERE status='running' AND run_id IN (SELECT id FROM agent_runs WHERE status='error'
+      AND error='Interrupted by a server restart')`);
+    const rows=(await deps.db.query(`SELECT id FROM agent_runs WHERE status='error'
+      AND error='Interrupted by a server restart' AND checkpoint IS NOT NULL ORDER BY created_at`)).rows;
+    for(const row of rows) await resumeRun(deps,row.id);
   }).catch(error=>log.warn('[agent] startup recovery failed:',error.message));
   const tick = () => scheduleTick(deps).then(r => r && log.info(`[agent] scheduled run ${r.id}`)).catch(e => log.warn('[agent] schedule tick failed:', e.message));
   const timer = setInterval(tick, everyMs);

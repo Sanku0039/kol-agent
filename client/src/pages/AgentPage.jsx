@@ -4,6 +4,7 @@ import { useToast } from '../components/Toast';
 import { useI18n } from '../i18n';
 import { Funnel } from './OutreachPage';
 import { funnelOf } from '../utils/kolStage';
+import DispatchPanel from './DispatchPanel';
 
 const STEP_BADGE = {
   pending: 'badge-gray', running: 'badge-purple', done: 'badge-green',
@@ -261,7 +262,8 @@ export default function AgentPage() {
   if (loadError && !data) return <div className="page-container"><p style={{ color: 'var(--danger)' }}>{loadError.message}</p></div>;
   if (!data || !form) return <div className="page-container"><p style={{ color: 'var(--text-muted)' }}>{t('common.loading')}</p></div>;
 
-  const { settings, quota, ready, running, runs } = data;
+  const { settings, quota, ready, runs } = data;
+  const running=data.running_by_market ? data.running_by_market[form.market] : data.running;
   const keywords = form.keywords.split('\n').map(k => k.trim()).filter(Boolean);
   // The keyword agent's own list for this market (read-only here).
   const agentKeywords = settings.markets?.[form.market]?.agent || [];
@@ -351,7 +353,7 @@ export default function AgentPage() {
               id="agent-market"
               className="form-input"
               value={form.market}
-              disabled={!!running}
+              disabled={busy}
               onChange={e => {
                 const m = e.target.value;
                 setTryAdjacent(false);
@@ -450,6 +452,7 @@ export default function AgentPage() {
       </div>
 
       {outreach?.items && <Funnel items={outreach.items} t={t} />}
+      <DispatchPanel data={data.dispatch} reload={load}/>
 
       {runs.length > 0 && (
         <section className="card" style={{ marginBottom: 24 }}>

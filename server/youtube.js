@@ -46,7 +46,8 @@ function createYouTube({ apiKey, quota, fetchImpl = fetch }) {
       url.searchParams.set(k, Array.isArray(v) ? v.join(',') : String(v));
     }
     // Booked before the response: Google charges the call either way.
-    quota.record(endpoint, 1);
+    if(quota.reserve) await quota.reserve(endpoint,1);
+    else quota.record(endpoint,1);
     let res;
     try {
       res = await fetchImpl(url, { signal: AbortSignal.timeout(30_000) });

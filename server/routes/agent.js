@@ -61,6 +61,8 @@ module.exports = function agentRoutes(deps) {
       },
       running: runs.find(x => x.status === 'running') || null,
       runs,
+      running_by_market: Object.fromEntries(runs.filter(run=>run.status==='running').map(run=>[run.market,run])),
+      dispatch: require('../dispatch').report(db),
     };
   }));
 
@@ -71,6 +73,11 @@ module.exports = function agentRoutes(deps) {
       if (b[k] !== undefined) patch[k] = b[k];
     }
     return agent.saveAgentSettings(db, patch);
+  }));
+  r.get('/dispatch',handle(()=>require('../dispatch').report(db)));
+  r.put('/dispatch',handle(async req=>{
+    await db.transaction(async tx=>require('../dispatch').configure(tx,req.body || {}));
+    return require('../dispatch').report(db);
   }));
 
   r.post('/runs', handle(async (req) => {

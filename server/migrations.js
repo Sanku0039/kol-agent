@@ -521,6 +521,20 @@ function v18(raw) {
   raw.exec('ALTER TABLE agent_runs ADD COLUMN checkpoint TEXT; ALTER TABLE agent_runs ADD COLUMN recovery TEXT;');
 }
 
+function v19(raw) {
+  raw.exec(`CREATE UNIQUE INDEX one_running_market ON agent_runs(market) WHERE status='running';
+    CREATE TABLE stage_jobs(
+      id TEXT PRIMARY KEY,run_id TEXT NOT NULL REFERENCES agent_runs(id),market TEXT NOT NULL,stage TEXT NOT NULL,
+      status TEXT NOT NULL,priority REAL NOT NULL DEFAULT 1,queued_at TEXT NOT NULL,started_at TEXT,finished_at TEXT,
+      owner TEXT,lease_until TEXT,result TEXT,error TEXT,attempts INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX ready_stage_jobs ON stage_jobs(status,priority,queued_at);
+    CREATE TABLE sender_slots(sender_key TEXT PRIMARY KEY,day TEXT NOT NULL,claimed INTEGER NOT NULL,last_claim_at TEXT NOT NULL);
+    CREATE TABLE llm_reservations(id TEXT PRIMARY KEY,at TEXT NOT NULL,market TEXT,run_id TEXT,usd REAL NOT NULL);
+    ALTER TABLE llm_ledger ADD COLUMN market TEXT;
+    ALTER TABLE llm_ledger ADD COLUMN run_id TEXT;`);
+}
+
 const MIGRATIONS = [
   { version: 2, name: 'roi-feedback lineage and ledgers', up: v2 },
   { version: 3, name: 'channel queue and quota key', up: v3 },
@@ -539,6 +553,7 @@ const MIGRATIONS = [
   { version: 16, name: 'daily decline reviews', up: v16 },
   { version: 17, name: 'business contact deduplication', up: v17 },
   { version: 18, name: 'agent recovery checkpoints', up: v18 },
+  { version: 19, name: 'parallel market dispatch', up: v19 },
 ];
 const LATEST = MIGRATIONS[MIGRATIONS.length - 1].version;
 

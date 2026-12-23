@@ -12,6 +12,7 @@
  * from llm_cache unless the caller passes cache: false (drafts want variety).
  */
 const crypto = require('crypto');
+const {AsyncLocalStorage}=require('node:async_hooks');
 const { nowIso } = require('./util');
 
 // USD per million tokens, used when LLM_PRICE_INPUT / LLM_PRICE_OUTPUT are
@@ -62,6 +63,29 @@ const monthOf = (d) => d.toISOString().slice(0, 7);
 function createLlm({ config, db, fetchImpl = fetch, retryDelayMs = 1500, now = () => new Date() }) {
   const { apiKey, baseUrl, model: defaultModel } = config.llm;
   const monthlyCap = Number(config.llm.monthlyCapUsd) || 0;
+  const tags=new AsyncLocalStorage();
+  const tagged=(values,fn)=>tags.run({...tags.getStore(),...values},fn);
+
+  async function reserveBudget(model,body) {
+    if(!db || !(monthlyCap>0))return null;
+    const input=Buffer.byteLength(JSON.stringify(body),'utf8')+1024;
+    const estimate=2*costUsd(model,input,body.max_tokens);
+    const id=crypto.randomUUID();
+    const tag=tags.getStore() || {};
+    const month=monthOf(now());
+    await db.transaction(async()=>{
+      const spent=db.raw.prepare("SELECT COALESCE(SUM(cost_usd),0) n FROM llm_ledger WHERE substr(at,1,7)=?").get(month).n;
+      const held=db.raw.prepare("SELECT COALESCE(SUM(usd),0) n FROM llm_reservations WHERE substr(at,1,7)=?").get(month).n;
+      const share=tag.market && require('./dispatch').allocation(db).find(row=>row.market===tag.market)?.share;
+      const marketSpent=tag.market ? db.raw.prepare("SELECT COALESCE(SUM(cost_usd),0) n FROM llm_ledger WHERE substr(at,1,7)=? AND market=?").get(month,tag.market).n : 0;
+      const marketHeld=tag.market ? db.raw.prepare("SELECT COALESCE(SUM(usd),0) n FROM llm_reservations WHERE substr(at,1,7)=? AND market=?").get(month,tag.market).n : 0;
+      if(spent+held+estimate>monthlyCap || (share && marketSpent+marketHeld+estimate>monthlyCap*share))
+        throw Object.assign(Error('LLM budget includes concurrent reservations'),{code:'LLM_BUDGET_EXHAUSTED'});
+      db.raw.prepare('INSERT INTO llm_reservations VALUES(?,?,?,?,?)')
+        .run(id,now().toISOString(),tag.market || null,tag.runId || null,estimate);
+    });
+    return id;
+  }
 
   const isConfigured = () => !!apiKey;
 
@@ -98,10 +122,10 @@ function createLlm({ config, db, fetchImpl = fetch, retryDelayMs = 1500, now = (
   async function ledger(row) {
     if (!db) return;
     await db.exec(
-      `INSERT INTO llm_ledger (at, purpose, model, input_tokens, output_tokens, cost_usd, cached, cache_hit_tokens, cache_miss_tokens)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO llm_ledger (at, purpose, model, input_tokens, output_tokens, cost_usd, cached, cache_hit_tokens, cache_miss_tokens,market,run_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [nowIso(), row.purpose || null, row.model, row.inputTokens, row.outputTokens, row.cost, row.cached ? 1 : 0,
-        row.cacheHitTokens ?? null, row.cacheMissTokens ?? null]
+        row.cacheHitTokens ?? null, row.cacheMissTokens ?? null,tags.getStore()?.market || null,tags.getStore()?.runId || null]
     );
   }
 
@@ -128,6 +152,7 @@ function createLlm({ config, db, fetchImpl = fetch, retryDelayMs = 1500, now = (
     }
 
     await checkBudget(model);
+    const reservation=await reserveBudget(model,body);
     let lastErr;
     for (let attempt = 0; attempt < 2; attempt++) {
       if (attempt) await sleep(retryDelayMs);
@@ -175,6 +200,7 @@ function createLlm({ config, db, fetchImpl = fetch, retryDelayMs = 1500, now = (
       const cost = costUsd(p.in || p.out ? usedModel : model, usage.inputTokens, usage.outputTokens, process.env, usage.cacheHitTokens);
       usage.costUsd = cost;
       await ledger({ purpose, model: usedModel, ...usage, cost, cached: false });
+      if(reservation) await db.exec('DELETE FROM llm_reservations WHERE id=?',[reservation]);
       if (cache && db && out) {
         await db.exec(
           `INSERT OR REPLACE INTO llm_cache (key, text, model, input_tokens, output_tokens, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
@@ -199,7 +225,7 @@ function createLlm({ config, db, fetchImpl = fetch, retryDelayMs = 1500, now = (
   }
 
   const cost = (m, inputTokens, outputTokens, cacheHitTokens = 0) => costUsd(m, inputTokens, outputTokens, process.env, cacheHitTokens);
-  return { isConfigured, complete, costUsd: cost, dailySpend, monthSpend, monthlyCap, model: defaultModel };
+  return { isConfigured, complete, costUsd: cost, dailySpend, monthSpend, monthlyCap, model: defaultModel,tagged };
 }
 
 /**

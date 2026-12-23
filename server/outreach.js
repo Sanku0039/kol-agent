@@ -192,7 +192,11 @@ async function senderState(db, key, now) {
   const last = (await db.queryOne(`SELECT MAX(last_attempt_at) at FROM (
     SELECT last_attempt_at FROM emails WHERE sender_key=?
     UNION ALL SELECT last_attempt_at FROM outreach_delivery_history WHERE sender_key=?)`,[key,key])).at;
-  return { sentToday: usedOnFor(gone, key, today)(today), lastAt: last ? Date.parse(last) : null };
+  const slot=await db.queryOne('SELECT day,claimed,last_claim_at FROM sender_slots WHERE sender_key=?',[key]);
+  return {
+    sentToday: Math.max(usedOnFor(gone,key,today)(today),slot?.day===today ? slot.claimed : 0),
+    lastAt: Math.max(last ? Date.parse(last) : 0,slot ? Date.parse(slot.last_claim_at) : 0) || null,
+  };
 }
 
 /** Sent / queued today per Gmail (UTC day, the day the cap counts). */

@@ -69,7 +69,7 @@ before(async () => {
 after(async () => { await t.close(); });
 beforeEach(async () => {
   mails = [];
-  for (const tb of ['replies', 'drafts', 'emails', 'channels', 'settings']) await db.exec(`DELETE FROM ${tb}`);
+  for (const tb of ['sender_slots','replies', 'drafts', 'emails', 'channels', 'settings']) await db.exec(`DELETE FROM ${tb}`);
   await out.saveOutreachSettings(db, { send_markets: ['IN', 'PK'], sender_by_market: { IN: 'env' }, auto_send_by_market: { IN: true } });
 });
 const add = async (id, { status = 'draft', country = 'IN', ...x } = {}) => {

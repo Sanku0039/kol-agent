@@ -117,12 +117,29 @@ async function processDue({ db, mailer, refreshQueue, log = console }, { now: fi
     }
     // Claim it: a second worker (or a stuck tick) can't send it twice.
     const started = clock().toISOString();
-    const claim = await db.exec(`UPDATE emails SET status='sending',last_attempt_at=?,attempts=attempts+1
+    const claim = await db.transaction(async()=>{
+      const day=started.slice(0,10);
+      const slot=db.raw.prepare(`INSERT INTO sender_slots VALUES(?,?,?,?)
+        ON CONFLICT(sender_key) DO UPDATE SET day=excluded.day,
+        claimed=CASE WHEN sender_slots.day=excluded.day THEN MAX(sender_slots.claimed,?)+1 ELSE ? END,
+        last_claim_at=excluded.last_claim_at
+        WHERE (sender_slots.day<>excluded.day OR MAX(sender_slots.claimed,?)<?)
+          AND julianday(sender_slots.last_claim_at)<=julianday(?)`).run(
+          e.sender_key,day,sentToday+1,started,sentToday,sentToday+1,sentToday,settings.daily_cap,
+          new Date(clock().getTime()-SPACING_MIN*60000).toISOString());
+      if(!slot.changes)return {changes:0};
+      const saved=await db.exec(`UPDATE emails SET status='sending',last_attempt_at=?,attempts=attempts+1
       WHERE id=? AND status='scheduled' AND scheduled_at=? AND NOT EXISTS(
         SELECT 1 FROM emails other WHERE other.id<>emails.id
         AND lower(trim(other.to_email))=lower(trim(emails.to_email))
         AND (other.status IN ('sent','replied','sending','needs_check') OR other.sent_at IS NOT NULL))`,
       [started,e.id,e.scheduled_at]);
+      if(!saved.changes) throw Object.assign(Error('Email claim changed'),{code:'CLAIM_CHANGED'});
+      return saved;
+    }).catch(error=>{
+      if(error.code==='CLAIM_CHANGED')return {changes:0};
+      throw error;
+    });
     if (!claim.changes) continue;
     let receipt;
     try {

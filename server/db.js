@@ -8,13 +8,13 @@
  *
  * better-sqlite3 is synchronous, so every call resolves at once. The async
  * shape keeps the modules that take a `db` free to be tested with fakes.
- * A transaction is BEGIN / COMMIT on the one connection: the callback only
- * awaits these calls, which settle as microtasks, so no other request can
- * slip its statements in between.
+ * Nested calls keep their transaction context. Independent transactions
+ * queue per connection, and API reads/writes wait for the active transaction.
  */
 const fs = require('fs');
 const path = require('path');
 const Database = require('better-sqlite3');
+const {AsyncLocalStorage}=require('node:async_hooks');
 const { SCHEMA, VIEWS, SCHEMA_VERSION } = require('./schema');
 const { runMigrations } = require('./migrations');
 
@@ -37,6 +37,11 @@ function openDb(file = ':memory:', { backup = true, migrate = true, log = null }
   raw.exec(VIEWS);
 
   const cache = new Map();
+  const transactions=new AsyncLocalStorage();
+  let transactionTail=Promise.resolve();
+  const waitForTransaction=async()=>{
+    if (!transactions.getStore()?.active) await transactionTail;
+  };
   const prep = (sql) => {
     let st = cache.get(sql);
     if (!st) {
@@ -59,26 +64,39 @@ function openDb(file = ':memory:', { backup = true, migrate = true, log = null }
       return migrated;
     },
     async query(sql, params) {
+      await waitForTransaction();
       return { rows: prep(sql).all(norm(params)) };
     },
     async queryOne(sql, params) {
+      await waitForTransaction();
       return prep(sql).get(norm(params)) ?? null;
     },
     async exec(sql, params) {
+      await waitForTransaction();
       const r = prep(sql).run(norm(params));
       return { changes: r.changes };
     },
     async transaction(fn) {
-      if (raw.inTransaction) return fn(api); // nested: join the outer one
-      raw.exec('BEGIN');
-      try {
-        const out = await fn(api);
-        raw.exec('COMMIT');
-        return out;
-      } catch (e) {
-        if (raw.inTransaction) raw.exec('ROLLBACK');
-        throw e;
-      }
+      if (transactions.getStore()?.active) return fn(api);
+      const preceding=transactionTail;
+      let release;
+      transactionTail=new Promise(resolve=>{release=resolve;});
+      await preceding;
+      const token={active:true};
+      return transactions.run(token,async()=>{
+        try {
+          raw.exec('BEGIN IMMEDIATE');
+          const result=await fn(api);
+          raw.exec('COMMIT');
+          return result;
+        } catch(error) {
+          if(raw.inTransaction)raw.exec('ROLLBACK');
+          throw error;
+        } finally {
+          token.active=false;
+          release();
+        }
+      });
     },
     close() {
       try { raw.close(); } catch { /* already closed */ }
