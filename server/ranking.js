@@ -79,7 +79,7 @@ function rankings(db, market, goal, placements) {
     const active = current(db, market, goal, tier);
     const { weights, mix } = active;
     const group = placements.filter(p => {
-      if (p.tier !== tier || p.goal !== goal || p.market !== market) return false;
+      if (p.attribution_fault || p.tier !== tier || p.goal !== goal || p.market !== market) return false;
       const snapshot = parseJson(p.snapshot);
       return !snapshot?.advancement && !snapshot?.reserve && !snapshot?.strategy;
     });
@@ -152,7 +152,7 @@ async function keywordFeedback(db, market) {
   const goal = await goalOf(db, market);
   const rows = db.raw.prepare(`SELECT json_extract(snapshot,'$.keyword') AS keyword, tier, COUNT(*) AS n,
     ROUND(10000.0 * SUM(CASE WHEN goal='growth' THEN users ELSE views END) / SUM(cost), 2) AS per_100_cny
-    FROM placements WHERE market=? AND goal=? AND settled_at IS NOT NULL AND cost>0
+    FROM placements WHERE market=? AND goal=? AND attribution_fault IS NULL AND settled_at IS NOT NULL AND cost>0
     GROUP BY keyword, tier HAVING keyword IS NOT NULL AND COUNT(DISTINCT channel_id)>=5 ORDER BY n DESC LIMIT 20`).all(market, goal);
   const exploring = db.raw.prepare(`SELECT scope FROM cost_holds WHERE market=? AND goal=? AND resumed_at IS NULL`)
     .all(market, goal).map(r => r.scope);

@@ -294,11 +294,8 @@ function estimateMissing(deals, { today = new Date().toISOString().slice(0, 10),
 }
 
 /**
- * Drop settled deals whose cost per user is above maxCny (rate = PKR per
- * 1 CNY). The operator's call: such deals are left out of every figure.
- * They are still stored, marked excluded, so an analysis can show what
- * leaving them out changed. Deals with no users have no cost per user and
- * are kept.
+ * Partition by the historical CPA threshold. The import uses the matching
+ * summaries as audit flags and stores all rows, including zero conversions.
  * @returns {{ kept, dropped: summaries, droppedDeals: the full deals }}
  */
 function dropOverCostPerUser(deals, { rate, maxCny }) {

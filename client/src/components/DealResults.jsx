@@ -206,7 +206,7 @@ export default function DealResults({ market, t, creators = [] }) {
   // Notes of the import batches behind what is on screen.
   const shown = data.imports.filter(i => market === 'all' || (i.options?.market || 'PK') === market);
   const basisOf = shown.filter(i => i.estimate_basis);
-  const drops = shown.filter(i => i.options?.drop?.deals?.length);
+  const drops = shown.map(i => ({ ...i, flags: i.options?.cost_flags || i.options?.drop })).filter(i => i.flags?.deals?.length);
   const currencies = [...new Set(inMarket.map(d => d.currency || 'PKR'))];
 
   const card = (label, value, sub, cls = '') => (
@@ -324,7 +324,7 @@ export default function DealResults({ market, t, creators = [] }) {
 
           {drops.map(i => (
             <p key={i.id} style={{ fontSize: 12, color: 'var(--text-muted)', margin: '0 0 12px' }}>
-              {t('deals.dropped_line', { market: t(`outreach.country_${i.options?.market || 'PK'}`), count: i.options.drop.deals.length, max: i.options.drop.max_cny, names: i.options.drop.deals.map(d => d.name).join('、') })}
+              {t('deals.dropped_line', { market: t(`outreach.country_${i.options?.market || 'PK'}`), count: i.flags.deals.length, max: i.flags.max_cny, names: i.flags.deals.map(d => d.name).join('、') })}
             </p>
           ))}
 

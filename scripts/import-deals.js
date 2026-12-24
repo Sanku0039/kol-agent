@@ -12,7 +12,7 @@
  *               wrong months)
  * --cumulative  row:prefix of a settlement line whose amount is the total
  *               paid so far in its round
- * --drop-over-cny N  remove settled deals costing more than N CNY per user
+ * --drop-over-cny N  flag settled deals costing more than N CNY per user
  *               (with --rate, PKR per 1 CNY; default 41)
  * --estimate    fill deals with no settlement yet with the settled average
  *               (flagged as estimated)
@@ -87,10 +87,10 @@ async function main() {
     const sheet = readXlsx(opts.buffer)[0];
     let parsed = di.parseDeals(sheet.rows, opts);
     let dropped = [];
-    if (opts.dropOverCny) ({ kept: parsed, dropped } = di.dropOverCostPerUser(parsed, { rate: opts.rate || di.DEFAULT_RATES[opts.currency || di.MARKET_CURRENCY[opts.market]] || 41, maxCny: opts.dropOverCny }));
+    if (opts.dropOverCny) ({ dropped } = di.dropOverCostPerUser(parsed, { rate: opts.rate || di.DEFAULT_RATES[opts.currency || di.MARKET_CURRENCY[opts.market]] || 41, maxCny: opts.dropOverCny }));
     let basis = null;
     if (opts.estimate) ({ deals: parsed, basis } = di.estimateMissing(parsed, { today: opts.today }));
-    console.log(JSON.stringify({ sheet: sheet.name, deals: parsed.length, estimated: parsed.filter(d => d.estimated).length, dropped, basis }, null, 2));
+    console.log(JSON.stringify({ sheet: sheet.name, deals: parsed.length, estimated: parsed.filter(d => d.estimated).length, flagged: dropped, basis }, null, 2));
     return;
   }
   const r = await deals.importDeals(db, opts);

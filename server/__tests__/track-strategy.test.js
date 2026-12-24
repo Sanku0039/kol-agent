@@ -71,6 +71,71 @@ test('early 1–2 week results can justify re-exploration, never a new score on 
 const tracks = [{id:'core',terms:['alpha','bravo','charlie']},{id:'games',terms:['players','play apps','gaming'],manual:true},
   {id:'study',terms:['learn english','learn math','learn mobile']}];
 const limits = {monthly_cap:100000,unit_limit:1000,min_creators:3};
+test('repeated failures in one keyword enroll a bounded same-tier pilot once, with financial and attribution controls',async t=>{
+  const {db,post,read}=await setup(t);
+  const policy=require('../cost-policy');
+  const at=days=>new Date(Date.now()-days*day).toISOString();
+  for (const [id,word,users] of [['bad1','alpha',0],['bad2','alpha',0],['bad3','alpha',0],['good','charlie',100]]) {
+    seed(db,id,55,word);
+    result(db,id,'PK','core',word,users);
+  }
+  const due=at(1), signed=new Date(Date.parse(due)-28*day).toISOString();
+  db.raw.prepare('UPDATE placements SET signed_at=?,due_at=?,settled_at=?').run(signed,due,due);
+  for (const id of ['new1','new2','new3']) seed(db,id,55,'bravo');
+  seed(db,'same-word',55,'alpha');
+  seed(db,'other-tier',85,'bravo');
+  await post('open',{cap:3000,limit_cost:1000});
+  await policy.cycle(db,'PK');
+  let view=await read();
+  const review=view.failure_learning;
+  assert.equal(review.proposals.length,1);
+  assert.equal(review.pilots.length,1);
+  assert.equal(review.pilots[0].status,'pending');
+  assert.deepEqual(db.raw.prepare("SELECT channel_id,cap FROM track_trials WHERE arm='failure' ORDER BY channel_id").all(),
+    ['new1','new2','new3'].map(channel_id=>({channel_id,cap:1000})));
+  assert.equal(view.placements.find(p=>p.id==='bad1').outcome_state,'final_zero');
+  assert.equal(policy.gateFor(db,'PK')('bad1','P2'),'creator_cost');
+  const selected=view.creators.find(c=>c.id==='new1');
+  await post('review',{id:selected.id,fingerprint:selected.fingerprint,decision:'approve',note:'eligible'});
+  const ready=(await read()).creators.find(c=>c.id===selected.id);
+  const sign={id:ready.id,version:ready.version,fingerprint:ready.fingerprint,batch_id:view.batch.id,confirmed:true};
+  assert.equal(ready.tier,'P2');
+  assert.equal((await post('commit',{...sign,quote:1001},400)).code,'TRACK_CAP');
+  await post('commit',{...sign,quote:1000});
+  await post('attribution_fault',{id:'bad1',note:'Verified broken campaign link'});
+  view=await read();
+  assert.equal(view.placements.find(p=>p.id==='bad1').outcome_state,'attribution_fault');
+  assert.equal(view.failure_learning.proposals.length,0);
+  assert.equal(view.failure_learning.pilots[0].status,'expired');
+  assert.ok(!view.creators.find(c=>c.id==='new2').strategy?.pilot);
+  assert.equal(policy.gateFor(db,'PK')('bad1','P2'),null);
+  const all=view.policy.results.find(r=>r.scope==='all');
+  assert.equal(all.cost,2000);
+  assert.equal(all.unit_cost,20);
+});
+
+test('failure evidence distinguishes missing weekly activations from a verified weekly zero',()=>{
+  const {outcomeState}=require('../failure-learning');
+  const sample=feedback=>outcomeState({goal:'growth',feedback:JSON.stringify(feedback)});
+  assert.equal(sample({periods:[{users:null}]}),'awaiting');
+  assert.equal(sample({periods:[{users:0}]}),'weekly_zero');
+  assert.equal(sample({periods:[{users:2}]}),'weekly');
+  assert.equal(sample({stale:true,periods:[{users:0}]}),'awaiting');
+});
+
+test('one dominant loss or multiple deals by one creator cannot authorize a keyword pilot',()=>{
+  const {signals}=require('../failure-learning');
+  const due=new Date(Date.now()-day).toISOString();
+  const base={market:'PK',tier:'P3',goal:'growth',signed_at:new Date(Date.parse(due)-28*day).toISOString(),
+    due_at:due,settled_at:due,snapshot:JSON.stringify({keyword:'alpha',strategy:{track:'core'}})};
+  const sample=(id,cost,users)=>({...base,channel_id:id,cost,users});
+  const rule={...limits,market:'PK',goal:'growth'};
+  const rows=[sample('one',1000000,0),sample('two',1100,1),sample('three',1100,1),sample('good',1000,10)];
+  assert.deepEqual(signals(rows,rule,4),[]);
+  assert.deepEqual(signals(Array(5).fill(rows[0]),rule,4),[]);
+  assert.equal(signals(rows.slice(0,3),rule,4).length,1);
+  assert.deepEqual(signals([rows[0],rows[1],{...rows[2],tier:'P1'}],rule,4),[]);
+});
 async function setup(t,pool=[],options={}) {
   const llm = fakeLlm(args => args.purpose==='track_profile' ?
     JSON.stringify({hypothesis:'mobile learners',counterexample:'no activations',terms:['belajar aplikasi','https://evil.test']}) :

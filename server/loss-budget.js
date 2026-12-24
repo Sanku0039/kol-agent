@@ -31,7 +31,7 @@ function calibration(db,rule,p,week) {
   const rows = db.raw.prepare(`SELECT a.channel_id,a.cost,a.contribution,a.quote,f.base,f.data
     FROM loss_forecasts f JOIN placements a ON a.id=f.placement_id
     WHERE a.market=? AND a.goal=? AND a.tier=? AND a.channel_id<>? AND f.week=?
-      AND a.contribution IS NOT NULL AND a.settled_at>=a.due_at AND a.settled_at<=?
+      AND a.attribution_fault IS NULL AND a.contribution IS NOT NULL AND a.settled_at>=a.due_at AND a.settled_at<=?
       AND f.at<a.settled_at AND a.cost>0 ORDER BY a.settled_at DESC`)
     .all(rule.market,rule.goal,p.tier,p.channel_id,week,nowIso());
   const seen = new Set(), errors = [];

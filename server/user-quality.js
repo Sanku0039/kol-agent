@@ -58,7 +58,7 @@ function samples(db,market) {
     JOIN quality_samples q ON q.placement_id=p.id
     WHERE p.market=? AND q.id=(SELECT id FROM quality_samples WHERE placement_id=p.id ORDER BY as_of DESC,id DESC LIMIT 1)
     ORDER BY p.signed_at DESC,p.id`).all(market).map(row=>{
-    const cohort_ready=!!row.settled_at && row.settled_at>=row.due_at && row.settled_at<=nowIso() &&
+    const cohort_ready=!row.attribution_fault && !!row.settled_at && row.settled_at>=row.due_at && row.settled_at<=nowIso() &&
       row.as_of>=row.due_at.slice(0,10) && row.activated===row.users && row.eligible7===row.activated &&
       row.activated>0 && row.cost>0;
     const mature=cohort_ready && row.contribution!=null;
@@ -106,7 +106,7 @@ function reader(db,market) {
     if(goal!=='growth')return {...normal,mode:'reach'};
     if(rule.effective==='launch')return {...normal,mode:'explore'};
     if(product.suspected)return {...normal,mode:'check_product'};
-    const own=observations.filter(row=>row.channel_id===channelId && row.tier===tier && row.weeks===weeks).slice(0,3);
+    const own=observations.filter(row=>!row.attribution_fault && row.channel_id===channelId && row.tier===tier && row.weeks===weeks).slice(0,3);
     const peers=unique(mature.filter(row=>row.channel_id!==channelId && row.tier===tier && row.weeks===weeks)).slice(0,100);
     if(peers.length<rule.minimum)return normal;
     const peer=baseline(peers);

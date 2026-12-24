@@ -71,14 +71,21 @@ function gateFor(db, market) {
   const b = budget(db, market, goal);
   const lossBudget = loss.report(db,market,goal);
   const paused = new Set();
+  const finalOver = new Set();
   const flagged = new Set();
   const seen = new Set();
   const affected = new Set();
-  for (const p of db.raw.prepare(`SELECT channel_id,tier,snapshot,feedback,promotion,settled_at FROM placements
+  for (const p of db.raw.prepare(`SELECT channel_id,tier,snapshot,feedback,promotion,settled_at,due_at,cost,users,attribution_fault FROM placements
       WHERE market=? AND goal=? ORDER BY signed_at DESC`).all(market, goal)) {
-    if (!seen.has(p.channel_id) && parseJson(p.feedback)?.paused) paused.add(p.channel_id);
+    const feedback = parseJson(p.feedback);
+    if (!p.attribution_fault && !seen.has(p.channel_id)) {
+      const matureOver = goal === 'growth' && b && p.settled_at >= p.due_at && p.settled_at <= nowIso() &&
+        p.users != null && p.cost > p.users * b.unit_limit;
+      if (feedback?.paused) paused.add(p.channel_id);
+      if (matureOver && !(parseJson(p.snapshot)?.trial && feedback?.final && feedback.limit && !feedback.paused)) finalOver.add(p.channel_id);
+      seen.add(p.channel_id);
+    }
     if (!p.settled_at && parseJson(p.promotion)?.alert && require('./promotion').waiting(p)) flagged.add(p.channel_id);
-    seen.add(p.channel_id);
     if (holds.has(scopeOf(parseJson(p.snapshot)?.origin, p.tier))) affected.add(p.channel_id);
   }
   return (id, tier) => {
@@ -86,11 +93,11 @@ function gateFor(db, market) {
     if (paused.has(id)) return 'creator_cost';
     if (holds.has('loss') || lossBudget?.available === 0) return 'loss_cap';
     if (b?.remaining === 0) return 'monthly_cap';
-    if (!holds.size) return null;
+    if (!holds.size) return finalOver.has(id) ? 'creator_cost' : null;
     if (promoted.has(id) && ['P3', 'P1', 'P3>P1'].some(scope => holds.has(scope))) return 'cost_hold';
     if (holds.has('all') || holds.has('budget') || affected.has(id) || holds.has(tier) ||
         holds.has(scopeOf(lineage(db, id, tier).origin, tier))) return 'cost_hold';
-    return null;
+    return finalOver.has(id) ? 'creator_cost' : null;
   };
 }
 
@@ -149,7 +156,7 @@ function assess(db, rule, scope, rows, detail = {}) {
 async function compare(db, rule, rows, kind, weights) {
   const key = kind + '_experiment';
   const arm = kind + '_arm';
-  const concurrent = rows.filter(p => p.s[key] && ['treatment', 'control'].includes(p.s[arm]));
+  const concurrent = rows.filter(p => !p.attribution_fault && p.s[key] && ['treatment', 'control'].includes(p.s[arm]));
   for (const group of groups(concurrent, p => JSON.stringify([p.s[key], p.s.origin || p.tier,
     kind === 'rank' ? p.tier : p.s.rank_experiment || 0])).values()) {
     const test = group.filter(p => p.s[arm] === 'treatment');
@@ -191,6 +198,7 @@ async function monitor(db, rule, placements) {
   if (require('./trial-batches').latest(db, market)?.status !== 'paused') {
     require('./creator-advancement').advance(db, rule, placements);
   }
+  await require('./failure-learning').enroll(db,rule,placements,mature_weeks);
   for (const w of weights) {
     const floor = goal === 'growth' ? 10000 : 10000000;
     if (w.sources.proposal && w.sources.after.per100 * rule.unit_limit >= floor) {

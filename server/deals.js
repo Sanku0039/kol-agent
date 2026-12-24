@@ -116,11 +116,7 @@ async function importDeals(db, opts) {
   const currency = opts.currency || di.MARKET_CURRENCY[market] || 'PKR';
   const rate = opts.rate || di.DEFAULT_RATES[currency] || 41;
   let deals = di.parseDeals(sheet.rows, { market, currency, monthFix: opts.monthFix || {}, cumulative: opts.cumulative || [] });
-  // Removal rule first, so the averages used for estimates come only from
-  // the deals that stay.
-  let dropped = [];
-  let droppedDeals = [];
-  if (opts.dropOverCny) ({ kept: deals, dropped, droppedDeals } = di.dropOverCostPerUser(deals, { rate, maxCny: opts.dropOverCny }));
+  const flagged = opts.dropOverCny ? di.dropOverCostPerUser(deals, { rate, maxCny: opts.dropOverCny }).dropped : [];
   let basis = null;
   if (opts.estimate) ({ deals, basis } = di.estimateMissing(deals, { today: opts.today }));
 
@@ -143,7 +139,7 @@ async function importDeals(db, opts) {
   let matched = 0;
   const options = {
     market, currency, monthFix: opts.monthFix || {}, cumulative: opts.cumulative || [], estimate: !!opts.estimate, today: opts.today || null,
-    drop: opts.dropOverCny ? { max_cny: opts.dropOverCny, rate, deals: dropped } : null,
+    cost_flags: flagged.length ? { max_cny: opts.dropOverCny, rate, deals: flagged } : null,
     generated: !!opts.generated,
   };
   await db.transaction(async (tx) => {
@@ -153,12 +149,10 @@ async function importDeals(db, opts) {
       [importId, opts.fileName || null, sha, sheet.name, deals.length, deals.filter(d => d.estimated).length,
         JSON.stringify(options), basis ? JSON.stringify(basis) : null, nowIso()]
     );
-    const excludedReason = opts.dropOverCny ? `over_cost_per_user:${opts.dropOverCny}` : null;
-    const rows = [...deals.map(d => [d, null]), ...droppedDeals.map(d => [d, excludedReason])];
-    for (const [d, excluded] of rows) {
+    for (const d of deals) {
       const id = newId();
       const channelId = matchChannel(d, channels);
-      if (channelId && !excluded) matched++;
+      if (channelId) matched++;
       const o = di.dealOutcome(d, { rate, target: di.TARGET_CNY });
       await tx.exec(
         `INSERT INTO deals (id, import_id, source_row, market, name, handle_key, app_id, deal_date, deal_status, link,
@@ -168,7 +162,7 @@ async function importDeals(db, opts) {
         [id, importId, d.source_row, d.market, d.name, d.handle_key, d.app_id, d.deal_date, d.deal_status, d.link,
           d.currency || currency, d.prepay_pkr, d.prepay_note, d.exposure, d.paid_pkr, o.total_cost_pkr, d.users, d.share_earning,
           d.dead && !d.payments.length ? 'dead' : null, d.estimated ? 1 : 0, d.estimate_note || null,
-          channelId, d.notes, excluded ? 1 : 0, excluded, tierOfChannel(channels, channelId), tierSourceOf(channels, channelId), nowIso()]
+          channelId, d.notes, 0, null, tierOfChannel(channels, channelId), tierSourceOf(channels, channelId), nowIso()]
       );
       await insertWeeks(tx, id, d.payments);
     }
@@ -179,7 +173,7 @@ async function importDeals(db, opts) {
     deals: deals.length,
     estimated: deals.filter(d => d.estimated).length,
     matched,
-    dropped,
+    dropped: [], flagged,
     replaced,
     basis,
   };
@@ -369,7 +363,13 @@ async function importWeekly(db, { fileName, buffer, apply = false }) {
   if (parsed.columns.weeks < 0) throw fail('NO_WEEKS_COLUMN', 'No weekly settlement column found');
 
   const deals = (await db.query('SELECT id, name, app_id, deal_date, currency FROM deals WHERE app_id IS NOT NULL AND excluded = 0')).rows;
-  const byApp = new Map(deals.map(d => [di.normAppId(d.app_id), d]));
+  // A restored high-CPA deal may share an ID with a later manual entry.
+  // Keep the weekly row unmatched until its owner can be distinguished.
+  const byApp = new Map();
+  for (const deal of deals) {
+    const key = di.normAppId(deal.app_id);
+    byApp.set(key,byApp.has(key) ? null : deal);
+  }
   const unmatched = new Set();
   const plan = new Map(); // deal id -> { deal, list, added, updated }
   let emptyRows = 0;

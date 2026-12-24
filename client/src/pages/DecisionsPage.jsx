@@ -50,6 +50,13 @@ function Controls({ data, act, t }) {
       </form>)}
     </section>
     <LossControls data={data} act={act} t={t}/>
+    {!!data.failure_learning?.proposals.length && <div>
+      <h3>{t('失败样本复盘','Failure review')}</h3>
+      {data.failure_learning.proposals.map(p=><p key={p.key}>{p.track} · {p.tier} · {p.keyword} · {p.weak}/{p.creators} {t('位博主超线，同赛道试投其他搜索词','creators above limit. Pilot alternative keywords in this track.')}</p>)}
+    </div>}
+    {data.failure_learning?.pilots.map(p=><p key={p.cohort}>{p.signal.keyword} · {t('替代搜索词试投','Alternative keyword pilot')} · {p.settled}/{p.count}
+      {' · '}{({expired:t('依据已失效，停止新增试投','Evidence expired, enrollment closed'),pending:t('待结算','Pending'),passed:t('达标','Passed'),failed:t('未达标','Failed'),inconclusive:t('归因待核实','Inconclusive')})[p.status]}
+      {' · '}{money(p.cost)} · {p.users} {t('有效用户','activations')}</p>)}
     <QualityControls data={data} act={act} t={t}/>
     <section className="card">
       <h3 className="section-title">{t('近 90 天已结算合作', 'Settlements in the last 90 days')}</h3>
@@ -144,7 +151,7 @@ function Creator({ c, data, t, act }) {
   const estimated = cents(quote) + (insured ? cents(forecast.reward) : 0);
   const v = c.videos;
   const g = c.guidance;
-  const p3 = c.tier === 'P3' || !!agreement;
+  const p3 = c.strategy?.arm === 'failure' || c.tier === 'P3' || !!agreement;
   const b = data.batch;
   const withinCap = !data.policy?.rule || data.policy.rule.remaining >= estimated;
   const withinReserve = !c.reserve || estimated <= c.reserve.remaining;
@@ -518,6 +525,7 @@ function Placement({ p, act, t }) {
     e.preventDefault();
     const f = new FormData(e.target);
     act({ action: 'settle', id: p.id, confirmed: true, deal_id: deal || null, cost: cents(f.get('cost')),
+      attribution_fault: f.get('fault')?.trim() || null,
       contribution: f.get('contribution') === '' ? null : cents(f.get('contribution')),
       users: growth ? Number(f.get('result')) : null, views: growth ? null : Number(f.get('result')) });
   }
@@ -532,6 +540,16 @@ function Placement({ p, act, t }) {
     </details>}
     {p.settled_at && p.contribution != null && <p>{t('合作利润', 'Contribution after creator cost')} {money(p.contribution - p.cost)} · ROI {percent((p.contribution - p.cost) / p.cost)}</p>}
     <Weekly p={p} act={act} t={t} />
+    {p.outcome_state && <p>{({
+      awaiting:t('待回传或待核对','Awaiting verified data'), weekly_zero:t('周报零新增，继续观察','Weekly zero, continue tracking'),
+      weekly:t('已收到周报','Weekly data received'), final_zero:t('最终零新增','Confirmed final zero'),
+      final:t('已确认最终新增','Final activations confirmed'), attribution_fault:t('已核实归因故障','Verified attribution fault')
+    })[p.outcome_state]} {p.attribution_fault}</p>}
+    {growth && p.settled_at && !p.attribution_fault && <details><summary>{t('登记已核实的归因故障','Record a verified attribution fault')}</summary>
+      <form onSubmit={e=>{e.preventDefault(); act({action:'attribution_fault',id:p.id,note:new FormData(e.target).get('note')});}}>
+        <input className="form-input" name="note" aria-label={t('故障原因','Fault reason')} maxLength={500} required/>
+        <button className={secondary}>{t('保存原因','Save reason')}</button>
+      </form></details>}
     <QualityObservation p={p} act={act} t={t}/>
     {!p.settled_at && Date.parse(p.due_at) <= Date.now() && <form className="dc-line" onSubmit={submit}>
       <select className="form-input" value={deal} onChange={e => setDeal(e.target.value)}>
@@ -543,7 +561,9 @@ function Placement({ p, act, t }) {
         <input type="number" className="form-input" name="result" required min="0" step="1" /></label>}
       <label>{t('归因收入扣除其他成本，未扣博主费用（选填）', 'Attributed value after other costs, before creator fee (optional)')} ¥
         <input type="number" className="form-input" name="contribution" step="0.01" /></label>
-      <label><input type="checkbox" required /> {t('已完成归因与结算', 'Final results confirmed')}</label>
+      {growth && <label>{t('已核实的归因故障原因（选填）','Verified attribution fault (optional)')}
+        <input className="form-input" name="fault" maxLength={500}/></label>}
+      <label><input type="checkbox" required /> {t('已核对归因情况和实际支出', 'Final results confirmed')}</label>
       <button className={primary}>{t('保存结算', 'Settle')}</button>
     </form>}
   </article>;

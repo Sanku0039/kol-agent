@@ -103,10 +103,12 @@ async function loadData(db) {
     weeksByDeal.set(w.deal_id, list);
   }
   const lineageSince = (await getSetting(db, 'lineage', {}))?.since || null;
-  const drops = (await db.query("SELECT options, created_at FROM import_batches WHERE kind = 'deals'")).rows
-    .map(b => ({ options: parseJson(b.options, {}) || {}, created_at: b.created_at }))
+  const restored = new Set((await db.query("SELECT import_id,source_row FROM deals WHERE excluded_reason GLOB 'over_cost_per_user:*'")).rows
+    .map(d => d.import_id + '/' + d.source_row));
+  const drops = (await db.query("SELECT id,options, created_at FROM import_batches WHERE kind = 'deals'")).rows
+    .map(b => ({ id:b.id, options: parseJson(b.options, {}) || {}, created_at: b.created_at }))
     .filter(b => b.options.drop?.deals?.length)
-    .map(b => ({ market: b.options.market || 'PK', currency: b.options.currency || 'PKR', rate: b.options.drop.rate, deals: b.options.drop.deals.map(d => ({ cost: d.cost_pkr, users: d.users })) }));
+    .map(b => ({ market: b.options.market || 'PK', currency: b.options.currency || 'PKR', rate: b.options.drop.rate, deals: b.options.drop.deals.filter(d => !restored.has(b.id + '/' + d.source_row)).map(d => ({ cost: d.cost_pkr, users: d.users })) }));
   return {
     channels,
     emails: (await db.query('SELECT channel_id, sent_at, reply_at, cooperated_at, smtp_message_id FROM emails')).rows,

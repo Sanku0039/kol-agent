@@ -35,7 +35,8 @@ async function benchmarks(db, market, weeks) {
   return db.raw.prepare(`SELECT id,channel_id,users,currency,deal_date,tier_at_signing AS tier,
       COALESCE(prepay_pkr,0)+COALESCE(paid_pkr,0) AS local_cost FROM deals d
     WHERE market=? AND date(deal_date) IS NOT NULL AND deal_date<=? AND excluded=0 AND estimated=0 AND users>=0
-      AND EXISTS(SELECT 1 FROM deal_weeks w WHERE w.deal_id=d.id AND w.counted=1 AND w.estimated=0)
+      AND EXISTS(SELECT 1 FROM deal_weeks w WHERE w.deal_id=d.id AND w.counted=1 AND w.estimated=0
+        AND (d.users>0 OR w.users_cumulative IS NOT NULL))
       AND NOT EXISTS(SELECT 1 FROM placements p WHERE p.deal_id=d.id)`).all(market, until)
     .map(d => ({ ...d, cost: Math.round(100 * d.local_cost / rates[d.currency]) }))
     .filter(d => d.cost > 0 && Number.isSafeInteger(d.cost));
@@ -48,7 +49,7 @@ function matchingDeals(history, p) {
 async function dashboard(db, market, config) {
   const ctx = await context(db, market);
   const imported = await benchmarks(db, market, ctx.weeks);
-  const history = imported.concat(ctx.placements.filter(p => p.settled_at && p.users != null));
+  const history = imported.concat(ctx.placements.filter(p => !p.attribution_fault && p.settled_at && p.users != null));
   const active = new Set(ctx.placements.filter(p => !p.settled_at).map(p => p.channel_id));
   const visible = ctx.creators.filter(c => (c.tier || c.reserve) && c.block !== 'incomplete' && c.block !== 'p3' && !active.has(c.id));
   const creators = visible.map(c => c.block === 'sample'
@@ -68,7 +69,7 @@ async function dashboard(db, market, config) {
     const last = feedback?.periods.at(-1);
     const linked = p.deal_id && !feedback?.stale && last?.users != null && last.cost > 0
       ? [{ id: p.deal_id, deal_date: last.date, users: last.users, cost: last.cost }] : [];
-    return { ...p, quality_latest:ctx.user_quality.observations.find(row=>row.placement_id===p.id),
+    return { ...p, outcome_state:require('../failure-learning').outcomeState(p), quality_latest:ctx.user_quality.observations.find(row=>row.placement_id===p.id),
       feedback, signed_growth: parseJson(snapshot)?.growth, contact_source: parseJson(snapshot)?.contact_source || 'unknown', promotion: parseJson(p.promotion), origin: parseJson(snapshot)?.origin,
       choices: p.settled_at || p.deal_id ? [] : choices.filter(d => weekly.matches(d, p)),
       imports: p.settled_at ? [] : p.deal_id ? linked :
@@ -86,7 +87,7 @@ async function dashboard(db, market, config) {
       COUNT(CASE WHEN EXISTS(SELECT 1 FROM placements p WHERE p.channel_id=s.channel_id
         AND p.signed_at>=s.sampled_at AND p.tier='P3' AND p.settled_at IS NOT NULL) THEN 1 END) AS settled
     FROM sampled s LEFT JOIN emails e ON e.channel_id=s.channel_id AND e.sent_at>=s.sampled_at`).get(market);
-  return { ...ctx, creators, placements, funnel,
+  return { ...ctx, creators, placements, funnel, failure_learning:require('../failure-learning').report(db,ctx),
     strategy: ctx.strategy ? tracks.summary(db,ctx.strategy) : tracks.disabled(db,market,ctx.goal,ctx.weeks),
     p3_learning: advancement.patterns(db, market, ctx.goal, ctx.weeks),
     growth: watch,
@@ -122,7 +123,7 @@ function commit(db, ctx, c, body) {
   check(c.quality?.cap==null || quote<=c.quality.cap,'QUALITY_CAP','Reduce the repeat placement to its user-quality limit');
   check(!f || fits,'LOSS_CAP','Reduce the commitment to fit the remaining ordinary loss budget');
   policy.reserve(db, market, goal, quote);
-  const trial = c.tier === 'P3' || !!agreement;
+  const trial = c.tier === 'P3' || !!agreement || c.strategy?.arm === 'failure';
   if (trial) budgets.checkCapacity(batch, goal, {...body,quote});
   if (c.reserve) check(trial && c.reserve.phase === 'trial' && quote <= c.reserve.remaining,
     'RESERVE_CAP', 'Returning creators are limited to 10% of the P3 batch per creator');
@@ -208,12 +209,15 @@ async function settle(db, ctx, body) {
   const views = body.views ?? null;
   check((count(users) || (p.goal === 'reach' && users == null)) && (count(views) || (p.goal === 'growth' && views == null)),
     'RESULT', 'Enter a final outcome, including zero');
+  const fault = body.attribution_fault;
+  check(fault == null || (p.goal === 'growth' && typeof fault === 'string' && fault.trim() && fault.length <= 500),
+    'ATTRIBUTION','Record the verified attribution fault');
   const contribution = body.contribution ?? null;
   check(contribution == null || (Number.isSafeInteger(contribution) && Math.abs(contribution) <= 1e12),
     'CONTRIBUTION', 'Enter the attributed value before the creator fee in CNY cents or leave it blank');
   // Do not discard a cost overrun. It must count towards the stop condition.
-  db.raw.prepare(`UPDATE placements SET cost=?, users=?, views=?, settled_at=?, deal_id=?, contribution=? WHERE id=?`)
-    .run(budgets.money(cost), users ?? null, views, nowIso(), p.deal_id || body.deal_id || null, contribution, p.id);
+  db.raw.prepare(`UPDATE placements SET cost=?, users=?, views=?, settled_at=?, deal_id=?, contribution=?, attribution_fault=? WHERE id=?`)
+    .run(budgets.money(cost), users ?? null, views, nowIso(), p.deal_id || body.deal_id || null, contribution, fault?.trim() || null, p.id);
   if (p.batch_id) db.raw.prepare('UPDATE trial_batches SET sealed_at=COALESCE(sealed_at,?) WHERE id=?').run(nowIso(), p.batch_id);
 }
 
@@ -268,6 +272,12 @@ async function apply(db, market, body) {
       check(ctx.batch?.status === 'open' && ctx.batch.id === body.id, 'BATCH', 'No matching open batch');
       db.raw.prepare('UPDATE trial_batches SET sealed_at=? WHERE id=?').run(nowIso(), body.id);
       break;
+    case 'attribution_fault': {
+      const result = db.raw.prepare(`UPDATE placements SET attribution_fault=? WHERE id=? AND market=?
+        AND goal='growth' AND settled_at IS NOT NULL AND attribution_fault IS NULL`).run(note,body.id,market);
+      check(note && result.changes,'ATTRIBUTION','Choose a settled growth placement and record the verified fault');
+      break;
+    }
     case 'settle':
       await settle(db, ctx, body);
       break;
@@ -353,7 +363,7 @@ module.exports = function decisionRoutes(deps) {
       if (body.action==='track_sample' && body.design==='blind')
         check(deps.auth.negotiatorEnabled,'NEGOTIATOR','Configure an independent negotiator first');
       await apply(tx, market, body);
-      if (['quality_rules','allocate_blind','loss_limits','limits', 'settle', 'link_deal', 'commit', 'goal', 'resume_cost', 'open'].includes(body.action)) await policy.cycle(tx, market);
+      if (['quality_rules','allocate_blind','loss_limits','limits', 'settle', 'attribution_fault', 'link_deal', 'commit', 'goal', 'resume_cost', 'open'].includes(body.action)) await policy.cycle(tx, market);
     });
     return { ok: true };
   }));

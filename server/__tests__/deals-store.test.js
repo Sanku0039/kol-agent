@@ -67,27 +67,19 @@ test('import: the same file twice is refused; undo removes the whole batch', asy
   assert.equal(again.deals, 3);
 });
 
-test('import: the drop rule removes expensive deals before estimating and is recorded on the batch', async () => {
-  const { imports } = await deals.listDeals(DB);
-  for (const i of imports) await deals.undoImport(DB, i.id);
-  // Guide: (2600 + 360 + 3700) / 26 users / 41 ≈ ¥6; Earner: (5200 + 7300.25) / 27 / 41 ≈ ¥11
-  const r = await deals.importDeals(DB, { fileName: 'x.xlsx', buffer: FILE, monthFix: { 6: 10, 7: 11 }, dropOverCny: 10, rate: 41, estimate: true, today: '2026-12-03' });
-  assert.equal(r.deals, 2);
-  assert.deepEqual(r.dropped.map(d => d.name), ['@demoearner']);
+test('legacy CPA threshold flags the expensive row and retains its costs, users and import lineage', async () => {
+  for (const i of (await deals.listDeals(DB)).imports) await deals.undoImport(DB,i.id);
+  const report = await deals.importDeals(DB, {fileName:'x.xlsx', buffer:FILE, monthFix:{6:10,7:11},
+    dropOverCny:10,rate:41,estimate:true,today:'2026-12-03'});
+  assert.equal(report.deals,3);
+  assert.deepEqual(report.dropped,[]);
+  assert.deepEqual(report.flagged.map(d=>d.name),['@demoearner']);
   const after = await deals.listDeals(DB);
-  assert.deepEqual(after.imports[0].options.drop.deals.map(d => d.name), ['@demoearner']);
-  assert.equal(after.imports[0].estimate_basis.settled, 1); // the average comes from the kept deal only
-  // The dropped deal is stored, marked excluded, and every read skips it.
-  const ex = await queryOne("SELECT excluded, excluded_reason, tier_at_signing FROM deals WHERE name = '@demoearner'");
-  assert.deepEqual({ ...ex }, { excluded: 1, excluded_reason: 'over_cost_per_user:10', tier_at_signing: 'P3' });
-  assert.ok(!after.deals.some(d => d.name === '@demoearner'));
-  assert.equal(after.deals.length, 2);
-  const created = await deals.createDeal(DB, { channelId: 'res-1', appId: '100001', dealDate: '2026-12-01', prepay: 0 });
-  assert.ok(created.id, 'an excluded deal does not hold its APP ID');
-  await deals.deleteDeal(DB, created.id);
-  // Undoing the batch removes the excluded deal too.
-  await deals.undoImport(DB, after.imports[0].id);
-  assert.equal((await queryOne('SELECT COUNT(*) AS n FROM deals')).n, 0);
+  assert.equal(after.imports[0].options.cost_flags.deals.length,1);
+  assert.equal(after.imports[0].estimate_basis.settled,2);
+  assert.equal(after.deals.find(d=>d.name==='@demoearner').users,27);
+  assert.equal(after.deals.length,3);
+  await deals.undoImport(DB,after.imports[0].id);
 });
 
 test('import: currency by market, and a real log replaces the generated batch of the same market only', async () => {
@@ -123,41 +115,27 @@ test('linkDeals: links deals to creators found after the import', async () => {
   assert.equal(list.deals.find(d => d.name === '@priya').channel_id, 'res-2');
 });
 
-test('excluded deals: stored with excluded = 1, yet every figure equals the old rule that dropped them', async () => {
-  const { summarize, byPriority } = await import('../../client/src/utils/dealStats.js');
-  const settings = { rates: { PKR: 41, INR: 12, BDT: 17 }, cny_rate: 41, target_cny: 20 };
-  const opts = { fileName: 'x.xlsx', monthFix: { 6: 10, 7: 11 }, rate: 41, estimate: true, today: '2026-12-03' };
-  const seed = async (db) => db.exec("INSERT INTO channels (id, url, name, created_at) VALUES ('res-1', 'https://www.youtube.com/@demoearner', 'Demo Earner', '2026-12-01T00:00:00Z')");
-
-  // Now: the rule keeps the expensive deal, marked excluded.
-  const now = openDb(':memory:');
-  await seed(now);
-  await deals.importDeals(now, { ...opts, buffer: FILE, dropOverCny: 10 });
-  const ex = await now.queryOne('SELECT name, excluded, excluded_reason FROM deals WHERE excluded = 1');
-  assert.deepEqual({ ...ex }, { name: '@demoearner', excluded: 1, excluded_reason: 'over_cost_per_user:10' });
-
-  // Before: the same deal never reached the database (here: the row is not in the file).
-  const before = openDb(':memory:');
-  await seed(before);
-  const rowsWithout = [
-    ['make deal date', 'name', 'APP ID', 'Whether to make the payment for the cooperation fee', 'Video link or TG channel link', 'pre pay-money(pkr)', 'Exposure/7days and first time', 'Effective payment date and amount'],
-    [46318, '@demoguide42', '1', 'done', 'https://youtu.be/y', '2600', null, '6.30——360（3people+30.5share earning）\n7.6——3700（26people+260.5share earning）'],
-    [46328, '@newguy', '2', 'Done', null, null, null, null],
-  ];
-  await deals.importDeals(before, { ...opts, buffer: xlsxFromRows(rowsWithout, 'KOC') });
-
-  // source_row is left out: removing the row from the file renumbers the rows after it.
-  const strip = ({ id, import_id, created_at, source_row, excluded, excluded_reason, tier_at_signing, priority_source_at_signing, payments, ...d }) =>
-    ({ ...d, payments: payments.map(({ id: _i, deal_id: _d, ...p }) => p) });
-  const a = (await deals.listDeals(now)).deals.map(strip);
-  const b = (await deals.listDeals(before)).deals.map(strip);
-  assert.deepEqual(a, b, 'listDeals: the same deals, field for field');
-
-  // The ROI page's own totals (client code), all deals and settled only.
-  const settled = (list) => list.filter(d => !d.estimated && d.payments.length);
-  assert.deepEqual(summarize(a, settings), summarize(b, settings));
-  assert.deepEqual(summarize(settled(a), settings), summarize(settled(b), settings));
-  assert.deepEqual(byPriority(a, settings), byPriority(b, settings));
-  now.close();
-  before.close();
+test('restoring a legacy threshold exclusion counts its cost exactly once in ROI', async t => {
+  const db=openDb(':memory:');
+  t.after(()=>db.close());
+  const result=await deals.importDeals(db,{fileName:'legacy.xlsx',buffer:FILE,monthFix:{6:10,7:11},rate:41,dropOverCny:10});
+  await db.exec("UPDATE deals SET excluded=1,excluded_reason='over_cost_per_user:10' WHERE name='@demoearner'");
+  await db.exec('UPDATE import_batches SET options=? WHERE id=?',[JSON.stringify({drop:{rate:41,deals:result.flagged}}),result.import_id]);
+  db.raw.exec('ALTER TABLE placements DROP COLUMN attribution_fault');
+  require('../migrations').MIGRATIONS.find(m=>m.version===21).up(db.raw);
+  assert.equal((await deals.listDeals(db)).deals.length,3);
+  const roi=require('../roi-analysis');
+  const data=await roi.loadData(db);
+  assert.equal(data.drops.flatMap(b=>b.deals).length,0);
+  const m=roi.analyze(data,{now:'2027-06-01'}).markets.PK;
+  assert.equal(m.sensitivity.added_deals,0);
+  assert.equal(m.sensitivity.with_excluded,m.sensitivity.cost_per_user);
+  // The app ID could be reused while the historical order was excluded.
+  await db.exec("UPDATE deals SET app_id='100001' WHERE name='@newguy'");
+  const before=(await db.queryOne('SELECT COUNT(*) n FROM deal_weeks')).n;
+  const weekly=await deals.importWeekly(db,{fileName:'weekly.csv',apply:true,
+    buffer:Buffer.from('APP ID,weekly\n100001,11.7——2310（12people+245share earning）')});
+  assert.deepEqual(weekly.unmatched,['100001']);
+  assert.equal(weekly.matched.length,0);
+  assert.equal((await db.queryOne('SELECT COUNT(*) n FROM deal_weeks')).n,before);
 });

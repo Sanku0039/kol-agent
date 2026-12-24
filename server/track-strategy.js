@@ -78,7 +78,7 @@ function trackOf(p, keyword) {
   return p.map.get(key(keyword)) || 'other';
 }
 function mature(r, weeks) {
-  return r.settled_at && r.settled_at <= nowIso() && r.settled_at >= r.due_at && r.cost > 0 &&
+  return !r.attribution_fault && r.settled_at && r.settled_at <= nowIso() && r.settled_at >= r.due_at && r.cost > 0 &&
     Number.isInteger(r.goal === 'growth' ? r.users : r.views) &&
     Date.parse(r.due_at) - Date.parse(r.signed_at) === weeks * 604800000;
 }
@@ -168,10 +168,13 @@ function build(db, market, goal, weeks, placements) {
     s.left = !Object.values(buckets).includes(b) ? 0 : Math.max(0,Math.min(rule.remaining,s.cap-s.used,['manual','transfer'].includes(b) ? shared : Infinity));
   }
   const trials = db.raw.prepare('SELECT * FROM track_trials WHERE market=? AND goal=?').all(market,goal);
+  const failure = require('./failure-learning');
+  const signals = new Set(failure.signals(rows,rule,weeks).map(p=>p.key));
+  const activePilots = new Set(failure.trials(db,market,goal).filter(p=>signals.has(p.signal.key)).map(p=>p.cohort));
   const perTrack = plan.tracks.map(t => ({...t,bucket:buckets[t.id],
     ...stats(valid.filter(r => r.track === t.id),rule)}));
   return {plan,rule,map,buckets,totals,foreign,perTrack,rows,valid,weeks,trials,
-    picked:new Map(trials.filter(r => r.selected && !r.placement_id).map(r => [r.channel_id,r]))};
+    picked:new Map(trials.filter(r => r.selected && !r.placement_id && (r.arm !== 'failure' || activePilots.has(r.cohort))).map(r => [r.channel_id,r]))};
 }
 
 function keywords(db,market,all) {
@@ -217,7 +220,7 @@ function allocation(s,id,keyword) {
   const track = pilot?.track || trackOf(s,keyword);
   const bucket = s.buckets[track];
   const remaining = Math.min(s.totals[bucket].left,pilot?.cap ?? Infinity);
-  return {track,bucket,remaining,revision:s.plan.revision,
+  return {track,bucket,keyword,remaining,revision:s.plan.revision,
     ...(pilot ? {pilot:pilot.cohort,weeks:pilot.weeks,original:pilot.original,band:pilot.band,arm:pilot.arm,cap:pilot.cap} : {})};
 }
 function weights(s,track,tier) {

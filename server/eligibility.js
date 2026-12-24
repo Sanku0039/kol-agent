@@ -46,7 +46,7 @@ function assess(r) {
   if (r.allocation?.pilot && !risk && !incomplete && tier && decision !== 'reject') {
     if (decision !== 'approve') block = videos?.alerts?.length ? 'anomaly' : 'sample';
   }
-  const blindTier = r.allocation?.arm==='blind' && tier && tierOf(r.allocation.original);
+  const blindTier = ['failure','blind'].includes(r.allocation?.arm) && tier && tierOf(r.allocation.original);
   return { tier:blindTier || (r.allocation?.pilot && tier ? 'P3' : tier), risk, gambling, otherRisk, trial, incomplete, videos, decision, fingerprint, block, attempts: r.attempts || 0 };
 }
 

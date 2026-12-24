@@ -100,13 +100,13 @@ function refresh(db, market, placements, limit) {
   const today = nowIso().slice(0, 10);
   const sources = new Map();
   const pool = [];
-  for (const d of db.raw.prepare(`SELECT d.*,c.found_keyword,p.snapshot,p.goal,p.settled_at,p.tier
+  for (const d of db.raw.prepare(`SELECT d.*,c.found_keyword,p.snapshot,p.goal,p.settled_at,p.tier,p.attribution_fault
       FROM deals d LEFT JOIN channels c ON d.channel_id=c.id LEFT JOIN placements p ON d.id=p.deal_id
       WHERE d.market=? AND d.estimated=0 AND d.excluded=0 ORDER BY d.deal_date DESC`).all(market)) {
     const data = series(d, weeks.get(d.id) || [], rates, today);
     if (!data) continue;
     sources.set(d.id, { d, ...data });
-    if (d.goal && (d.goal !== 'growth' || !d.settled_at)) continue;
+    if (d.attribution_fault || d.goal && (d.goal !== 'growth' || !d.settled_at)) continue;
     if (!data.periods.length || data.periods.some(w => w.users == null || w.cost <= 0)) continue;
     if (d.goal && d.settled_at.slice(0, 10) > today) continue;
     pool.push({ channel_id: d.channel_id, settled_at: d.settled_at, tier: d.tier || d.tier_at_signing, periods: data.periods,

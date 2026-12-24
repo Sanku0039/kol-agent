@@ -12,17 +12,19 @@ function shuffle(rows) {
 
 // The trial designs answer different questions. Random strata include low
 // scores. Blind draws balance the three original tiers. The randomized ranking test must not condition its pool on a tier.
-function draw(db,ctx,track,design,size,automatic=false) {
+function draw(db,ctx,track,design,size,automatic=false,signal=null) {
   const s = ctx.strategy;
   if (!s?.perTrack.some(t => t.id === track) || !Number.isSafeInteger(size) || size<1 || size>20 ||
-      !['stratified','compare','blind'].includes(design)) throw fail('TRIAL','Invalid pilot design');
+      !(['stratified','compare','blind'].includes(design) || (automatic && design === 'failure' && signal))) throw fail('TRIAL','Invalid pilot design');
   const prior = new Set([...s.trials,...ctx.placements].map(r => r.channel_id));
   const pool = shuffle(ctx.creators.filter(c => c.strategy?.track === track && !prior.has(c.id) &&
+    (!signal || (c.tier === signal.tier && c.strategy.keyword && c.strategy.keyword.trim().toLowerCase() !== signal.keyword)) &&
     !c.contact && c.reachable && !c.risk && !c.reserve && !c.advancement && !c.incomplete &&
     !c.videos?.alerts?.length && [null,'p3','adjacent_review'].includes(c.block) &&
     Number.isFinite(c.llm_score) && (design !== 'compare' || Number.isFinite(c.rule_score))));
   const cohort = newId(), at = nowIso();
-  const cap = Math.floor(s.rule.monthly_cap * s.plan.options.pilotPercent / 100);
+  const pilotBudget = s.rule.monthly_cap * s.plan.options.pilotPercent / 100;
+  const cap = signal ? Math.floor(Math.min(pilotBudget,ctx.batch.remaining,s.totals[s.buckets[track]].left)/size) : Math.floor(pilotBudget);
   if (!cap) {
     if (automatic) return null;
     throw fail('TRIAL','Monthly cap is too small for a pilot');
@@ -34,7 +36,10 @@ function draw(db,ctx,track,design,size,automatic=false) {
     insert.run(ctx.market,ctx.goal,track,c.id,cohort,at,arm,experimentBand(c.llm_score),c.llm_score,c.rule_score,Number(selected),cap,ctx.weeks);
     if (selected) count++;
   };
-  if (design === 'blind') {
+  if (design === 'failure') {
+    if (pool.length < size) return null;
+    pool.slice(0,size).forEach(c => enroll(c,'failure',true));
+  } else if (design === 'blind') {
     for (const tier of ['P1','P2','P3']) {
       const picks=pool.filter(c=>require('./priority').tierOf(c.llm_score)===tier).slice(0,size);
       if (picks.length!==size) throw fail('POOL','Not enough eligible creators in every tier');
@@ -63,7 +68,7 @@ function draw(db,ctx,track,design,size,automatic=false) {
   if (!count && !automatic) throw fail('POOL','No eligible unsampled candidates');
   if (!count) return null;
   db.raw.prepare(`INSERT INTO track_events(market,goal,at,kind,details) VALUES(?,?,?,'trial',?)`)
-    .run(ctx.market,ctx.goal,at,JSON.stringify({cohort,track,design,count,automatic}));
+    .run(ctx.market,ctx.goal,at,JSON.stringify({cohort,track,design,count,automatic,signal:signal || undefined}));
   return {cohort,count};
 }
 
@@ -72,7 +77,7 @@ function earlyResults(rows,cohort,rule) {
   const data = rows.filter(r => r.snap.strategy.pilot === cohort);
   const weeks = data.map(r => {
     const f = parseJson(r.feedback);
-    if (!f || f.stale || f.paused || f.early) return null;
+    if (r.attribution_fault || !f || f.stale || f.paused || f.early) return null;
     const w = f.periods?.[1] || f.periods?.[0];
     if (!w || w.users == null || !(w.cost>0) || !Number.isFinite(Date.parse(w.date)) || Date.parse(w.date) < Date.parse(r.signed_at.slice(0,10))+7*86400000 ||
         Date.parse(w.date)>Date.now()) return null;

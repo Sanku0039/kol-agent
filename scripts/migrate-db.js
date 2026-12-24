@@ -42,7 +42,7 @@ function snapshot(raw) {
   for (const t of tables(raw)) rows[t] = raw.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get().n;
   const quotaCol = has(raw, 'quota_ledger', 'units') ? 'units' : 'used';
   const quota = Object.fromEntries(raw.prepare(`SELECT day, SUM(${quotaCol}) AS u FROM quota_ledger GROUP BY day`).all().map(r => [r.day, r.u]));
-  const shown = has(raw, 'deals', 'excluded') ? 'WHERE excluded = 0' : '';
+  const shown = has(raw, 'deals', 'excluded') ? "WHERE excluded = 0 OR excluded_reason GLOB 'over_cost_per_user:*'" : '';
   const roi = raw.prepare(`SELECT market, estimated, COUNT(*) AS deals, ROUND(SUM(total_cost_pkr), 2) AS cost, SUM(users) AS users
     FROM deals ${shown} GROUP BY market, estimated ORDER BY market, estimated`).all();
   return { version: raw.pragma('user_version', { simple: true }), rows, quota, roi };
@@ -107,7 +107,7 @@ function main() {
   const checks = {
     version_is_latest: after.version === LATEST,
     quota_per_day_unchanged: JSON.stringify(before.quota) === JSON.stringify(after.quota),
-    roi_totals_unchanged: JSON.stringify(before.roi) === JSON.stringify(after.roi),
+    roi_totals_including_high_cost_unchanged: JSON.stringify(before.roi) === JSON.stringify(after.roi),
     no_table_lost_rows: Object.entries(before.rows).every(([t, n]) => t === 'quota_ledger' || (after.rows[t] ?? -1) >= n),
     // Only when something was migrated (and so backed up).
     ...(res?.applied?.length ? { backup_matches_before: !!backupRows && JSON.stringify(backupRows) === JSON.stringify(before) } : {}),

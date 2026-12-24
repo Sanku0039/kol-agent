@@ -549,6 +549,11 @@ function v20(raw) {
   );`);
 }
 
+function v21(raw) {
+  raw.exec(`ALTER TABLE placements ADD COLUMN attribution_fault TEXT;
+    UPDATE deals SET excluded=0 WHERE excluded=1 AND excluded_reason GLOB 'over_cost_per_user:*';`);
+}
+
 const MIGRATIONS = [
   { version: 2, name: 'roi-feedback lineage and ledgers', up: v2 },
   { version: 3, name: 'channel queue and quota key', up: v3 },
@@ -569,6 +574,7 @@ const MIGRATIONS = [
   { version: 18, name: 'agent recovery checkpoints', up: v18 },
   { version: 19, name: 'parallel market dispatch', up: v19 },
   { version: 20, name: 'acquired user quality', up: v20 },
+  { version: 21, name: 'failure evidence', up: v21 },
 ];
 const LATEST = MIGRATIONS[MIGRATIONS.length - 1].version;
 
