@@ -563,8 +563,9 @@ async function backtestData(db, { splitAt = null, now = new Date() } = {}) {
   const rates = await fx.currentRates(db);
   const settled = new Set((await db.query('SELECT DISTINCT deal_id FROM deal_weeks')).rows.map(r => r.deal_id));
   const dealRows = (await db.query(
-    `SELECT id, channel_id, market, currency, prepay_pkr, paid_pkr, users, deal_date FROM deals
-     WHERE excluded = 0 AND estimated = 0 AND channel_id IS NOT NULL AND deal_date IS NOT NULL`
+    `SELECT id, channel_id, market, currency, prepay_pkr, paid_pkr, users, deal_date,(SELECT cash_delta FROM placements WHERE deal_id=deals.id) cash_delta FROM deals
+     WHERE excluded = 0 AND estimated = 0 AND channel_id IS NOT NULL AND deal_date IS NOT NULL
+     AND NOT EXISTS(SELECT 1 FROM placements WHERE deal_id=deals.id AND recon_hold=1)`
   )).rows.filter(d => settled.has(d.id));
   const observed = await replyObservation(db, now);
   const cutoff = new Date(Date.parse(observed.at) - LIMITS.reply_days * 86400000).toISOString();
@@ -576,7 +577,7 @@ async function backtestData(db, { splitAt = null, now = new Date() } = {}) {
     || (dealRows.length >= 6 ? median(dealRows.map(d => d.deal_date)) : median([...dealRows.map(d => d.deal_date), ...sends.filter(e => e.sent_at <= cutoff).map(e => e.sent_at.slice(0, 10))]))
     || now.toISOString().slice(0, 10);
   const deals = dealRows.map(d => {
-    const cost = ((d.prepay_pkr || 0) + (d.paid_pkr || 0)) / (rates[d.currency || 'PKR'] || 1);
+    const cost = ((d.prepay_pkr || 0) + (d.paid_pkr || 0)) / (rates[d.currency || 'PKR'] || 1) + (d.cash_delta || 0)/100;
     return {
       id: d.id, channel_id: d.channel_id, market: d.market, date: d.deal_date, cost_cny: cost, users: d.users || 0,
       value: cost > 0 ? ((d.users || 0) * 100) / cost : null,
@@ -883,7 +884,7 @@ Answer with ONLY a JSON object: {"title": "<short>", "rationale": "<what in the 
 async function calibrationReport(db, { splitAt = null, now = new Date() } = {}) {
   const ra = require('./roi-analysis');
   const params = await ra.analysisParams(db, { bootstrap_iterations: 200 });
-  const data = await ra.loadData(db);
+  const data = await ra.loadData(db,{learning:true});
   const split = splitAt || (await backtestData(db, { now })).split_at;
   const first = await firstEvents(db);
   const historical = new Map();

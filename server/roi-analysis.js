@@ -74,7 +74,7 @@ function cleanAnalysisParams(s, overrides = {}) {
 }
 
 /** Everything the analysis reads, in one pass over the database. */
-async function loadData(db) {
+async function loadData(db,{learning=false}={}) {
   const { eligibility, failedPages } = require('./eligibility');
   const gates = eligibility(db);
   const failed = failedPages(db);
@@ -114,7 +114,9 @@ async function loadData(db) {
     emails: (await db.query('SELECT channel_id, sent_at, reply_at, cooperated_at, smtp_message_id FROM emails')).rows,
     verification: await verification.loadVerification(db),
     deals: (await db.query(`SELECT id, market, currency, prepay_pkr, paid_pkr, users, estimated, excluded, excluded_reason,
-      deal_date, tier_at_signing, priority_source_at_signing, channel_id FROM deals`)).rows,
+      deal_date, tier_at_signing, priority_source_at_signing, channel_id,
+      (SELECT cash_delta FROM placements WHERE deal_id=deals.id) cash_delta FROM deals
+      ${learning ? 'WHERE NOT EXISTS(SELECT 1 FROM placements WHERE deal_id=deals.id AND recon_hold=1)' : ''}`)).rows,
     weeksByDeal,
     fx: (await db.query('SELECT id, currency, effective_date, rate FROM fx_rates')).rows,
     rates: await fx.currentRates(db),
@@ -216,8 +218,8 @@ function analyze(data, params) {
       dated: signed != null,
       mature: signed != null && now - signed >= matureMs,
       users: d.users || 0,
-      now_c: Math.round((costLocal * 100) / rateNow),
-      dated_c: Math.round(dated * 100),
+      now_c: Math.round((costLocal * 100) / rateNow)+(d.cash_delta || 0),
+      dated_c: Math.round(dated * 100)+(d.cash_delta || 0),
       fx_missing: [...new Set(missing)],
     };
   });

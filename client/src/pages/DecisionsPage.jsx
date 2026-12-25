@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { useI18n } from '../i18n';
 import { BlindAdmin, LossControls, Forecast, forecastFields } from './Negotiations';
+import {PaymentDesk,PaymentAccount} from './PaymentDesk';
 import {QualityControls,QualityAdvice,QualityObservation} from './UserQuality';
 import TrackPanel, { trackName } from './TrackPanel';
 import './decisions.css';
@@ -13,7 +14,7 @@ const primary = 'btn btn-primary btn-sm';
 const secondary = 'btn btn-secondary btn-sm';
 const danger = 'btn btn-danger btn-sm';
 
-const holds = ['reply_decline','loss_cap','blind','track_budget','pilot_budget','reserve','reserve_budget','promotion_warning', 'paused', 'rejected', 'cost_hold', 'monthly_cap', 'creator_cost'];
+const holds = ['reconciliation','reply_decline','loss_cap','blind','track_budget','pilot_budget','reserve','reserve_budget','promotion_warning', 'paused', 'rejected', 'cost_hold', 'monthly_cap', 'creator_cost'];
 
 function Controls({ data, act, t }) {
   const { rule, results, holds: incidents, notices, lark } = data.policy;
@@ -49,6 +50,7 @@ function Controls({ data, act, t }) {
         <button className={secondary}>{t('复核后恢复', 'Resume after review')}</button>
       </form>)}
     </section>
+    {data.payments && <PaymentDesk data={data} act={act} t={t}/>}
     <LossControls data={data} act={act} t={t}/>
     {!!data.failure_learning?.proposals.length && <div>
       <h3>{t('失败样本复盘','Failure review')}</h3>
@@ -170,6 +172,7 @@ function Creator({ c, data, t, act }) {
     advanced_review: t('晋升后资料有变，需重新复核', 'Evidence changed since approval'),
     promotion_warning: t('推广视频互动异常', 'Unusual promotion metrics'),
     cost_hold: t('成本风控暂停', 'Cost hold'), monthly_cap: t('本月预算已用完', 'Monthly cap reached'),
+    reconciliation:t('付款差额待核对','Payment under review'),
     creator_cost: t('跨赛道获客成本超线', 'Activation cost above limit'),
     adjacent_review: t('跨赛道', 'Adjacent'), rejected: t('已拒绝', 'Rejected'), paused: t('试投暂停', 'Pilot paused'),
   };
@@ -509,7 +512,7 @@ function Weekly({ p, t, act }) {
     {last && <details open={!p.settled_at}>
       <summary>{t('累计周报', 'Cumulative results')} · {f.paused ? t('暂缓新增合作', 'New deals on hold') : last.recovered ? t('成本下降超过 25%，恢复候选资格', 'Cost fell over 25%, eligible again') : t('持续观察', 'Tracking')}</summary>
       {f.periods.map(w => <p className="dc-stats" key={w.week}>
-        W{w.week} · {w.date} · {money(w.cost)} · {w.users ?? '—'} {t('有效用户', 'activations')} · CPA {money(w.cpa)}
+        W{w.week} · {w.date} · {money(w.cost)} · {w.users ?? '—'} {t('有效用户', 'activations')} {w.new_users!=null && <>（{t('本期新增','new this period')} {w.new_users}）</>} · CPA {money(w.cpa)}
         {history?.curve[w.week - 1]?.cpa != null && <> · {t('历史同期', 'Historical CPA')} {money(history.curve[w.week - 1].cpa)}</>}
       </p>)}
       {!!history?.n && <p>{t('同类合作', 'Comparable creators')} {history.n} · {t('零转化', 'Zero conversions')} {history.zero} · {t('各期累计转化占比', 'Cumulative shares')} {history.curve.map(row => percent(row.share)).join(' / ')}</p>}
@@ -539,11 +542,13 @@ function Placement({ p, act, t }) {
       <Observation row={p.signed_growth} t={t} />
     </details>}
     {p.settled_at && p.contribution != null && <p>{t('合作利润', 'Contribution after creator cost')} {money(p.contribution - p.cost)} · ROI {percent((p.contribution - p.cost) / p.cost)}</p>}
+    {!!p.recon_hold && <p className="dc-risk">{t('付款差额待核对。周报继续接收，结算、复投和 ROI 学习暂停。','Payment under review. Weekly reporting continues while settlement, repeat placement and ROI learning are paused.')}</p>}
+    <PaymentAccount p={p} act={act} t={t}/>
     <Weekly p={p} act={act} t={t} />
     {p.outcome_state && <p>{({
       awaiting:t('待回传或待核对','Awaiting verified data'), weekly_zero:t('周报零新增，继续观察','Weekly zero, continue tracking'),
       weekly:t('已收到周报','Weekly data received'), final_zero:t('最终零新增','Confirmed final zero'),
-      final:t('已确认最终新增','Final activations confirmed'), attribution_fault:t('已核实归因故障','Verified attribution fault')
+      reconciliation:t('付款待对账','Payment under review'),final:t('已确认最终新增','Final activations confirmed'), attribution_fault:t('已核实归因故障','Verified attribution fault')
     })[p.outcome_state]} {p.attribution_fault}</p>}
     {growth && p.settled_at && !p.attribution_fault && <details><summary>{t('登记已核实的归因故障','Record a verified attribution fault')}</summary>
       <form onSubmit={e=>{e.preventDefault(); act({action:'attribution_fault',id:p.id,note:new FormData(e.target).get('note')});}}>
@@ -551,7 +556,7 @@ function Placement({ p, act, t }) {
         <button className={secondary}>{t('保存原因','Save reason')}</button>
       </form></details>}
     <QualityObservation p={p} act={act} t={t}/>
-    {!p.settled_at && Date.parse(p.due_at) <= Date.now() && <form className="dc-line" onSubmit={submit}>
+    {!p.recon_hold && !p.settled_at && Date.parse(p.due_at) <= Date.now() && <form className="dc-line" onSubmit={submit}>
       <select className="form-input" value={deal} onChange={e => setDeal(e.target.value)}>
         <option value="">{t('手工结算', 'Manual settlement')}</option>
         {p.imports.map(d => <option key={d.id} value={d.id}>{d.deal_date} · {money(d.cost)} · {d.users}</option>)}

@@ -200,7 +200,7 @@ async function listDeals(db) {
      FROM import_batches WHERE kind IN ('deals', 'weekly') ORDER BY created_at DESC`
   )).rows.map(i => ({ ...i, options: { ...(parseJson(i.options, {}) || {}), ...(i.kind === 'weekly' ? { kind: 'weekly' } : {}) }, estimate_basis: parseJson(i.estimate_basis, null) }));
   const deals = (await db.query(
-    `SELECT d.*, c.name AS matched_channel, c.url AS matched_url,
+    `SELECT d.*, (SELECT cash_delta FROM placements WHERE deal_id=d.id) cash_delta,c.name AS matched_channel, c.url AS matched_url,
             s.status AS m_llm_status, s.score AS m_llm_score, c.rule_score AS m_relevance_score
      FROM deals d
      LEFT JOIN channels c ON c.id = d.channel_id
@@ -354,7 +354,12 @@ async function deleteDeal(db, dealId) {
  * matched deals, recomputes them and records the batch. The same week
  * imported again overwrites, it is never counted twice.
  */
-async function importWeekly(db, { fileName, buffer, apply = false }) {
+async function importWeekly(db, options) {
+  return options.apply ? db.transaction(tx=>mergeWeekly(tx,options)) : mergeWeekly(db,options);
+}
+
+async function mergeWeekly(db, { fileName, buffer, apply = false }) {
+  const sha = crypto.createHash('sha256').update(buffer).digest('hex');
   const sheets = readTable(buffer, fileName);
   const sheet = sheets.find(s => s.rows.length > 1) || sheets[0];
   if (!sheet) throw fail('EMPTY_FILE', 'The file has no rows');
@@ -374,19 +379,21 @@ async function importWeekly(db, { fileName, buffer, apply = false }) {
   const plan = new Map(); // deal id -> { deal, list, added, updated }
   let emptyRows = 0;
 
+  const seen = new Set(db.raw.prepare('SELECT deal_id FROM weekly_revisions WHERE file_hash=?').all(sha).map(r=>r.deal_id));
   for (const row of parsed.rows) {
     const deal = byApp.get(row.app_id);
     if (!deal) { unmatched.add(row.shown || row.app_id); continue; }
+    if (seen.has(deal.id)) continue;
     const { payments } = di.parsePayments(row.text, { dealDate: deal.deal_date });
     if (!payments.length) { emptyRows++; continue; }
     let cur = plan.get(deal.id);
     if (!cur) {
       const existing = (await db.query('SELECT * FROM deal_weeks WHERE deal_id = ? ORDER BY seq', [deal.id])).rows
         .map(p => ({ ...p, counted: !!p.counted, estimated: !!p.estimated }));
-      cur = { deal, list: existing, added: 0, updated: 0 };
+      cur = { deal, before: existing, list: existing, added: 0, updated: 0 };
     }
     const m = di.mergeWeeks(cur.list, payments);
-    plan.set(deal.id, { deal, list: m.list, added: cur.added + m.added, updated: cur.updated + m.updated });
+    plan.set(deal.id, { deal, before:cur.before, list: m.list, added: cur.added + m.added, updated: cur.updated + m.updated });
   }
 
   const matched = [...plan.values()].map(({ deal, list, added, updated }) => ({
@@ -410,9 +417,11 @@ async function importWeekly(db, { fileName, buffer, apply = false }) {
   if (!apply) return report;
 
   const importId = newId();
-  const sha = crypto.createHash('sha256').update(buffer).digest('hex');
+  if (!plan.size && seen.size) return {...report,replayed:true};
   await db.transaction(async (tx) => {
-    for (const { deal, list } of plan.values()) {
+    const revision = tx.raw.prepare('INSERT INTO weekly_revisions(deal_id,file_hash,before_json,after_json,at) VALUES(?,?,?,?,?)');
+    for (const { deal, before, list } of plan.values()) {
+      revision.run(deal.id,sha,JSON.stringify(before),JSON.stringify(list),nowIso());
       await tx.exec('DELETE FROM deal_weeks WHERE deal_id = ?', [deal.id]);
       await insertWeeks(tx, deal.id, list.map(p => ({ ...p, estimated: false })));
     }
@@ -424,7 +433,7 @@ async function importWeekly(db, { fileName, buffer, apply = false }) {
         nowIso()]
     );
     for (const id of plan.keys()) await recompute(tx, id);
-    for (const { market } of tx.raw.prepare('SELECT DISTINCT market FROM placements WHERE deal_id IS NOT NULL AND settled_at IS NULL').all()) {
+    for (const { market } of tx.raw.prepare('SELECT DISTINCT market FROM placements WHERE deal_id IS NOT NULL AND (settled_at IS NULL OR settled_week IS NOT NULL OR cash_delta<>0) UNION SELECT market FROM cash_payments').all()) {
       await require('./cost-policy').cycle(tx, market);
     }
   });

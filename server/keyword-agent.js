@@ -584,7 +584,7 @@ async function runKeywordAgent(deps, { runId, market, budget, getSettings, saveS
     summary: null,
     tokens: { input: 0, output: 0, cache_hit: 0 }, cost: 0, model: null,
   };
-  let data = await loadData(db);
+  let data = await loadData(db,{learning:true});
   const history = await searchedBefore(db, market, data);
   let settings = await getSettings();
   const lists = () => {
@@ -605,7 +605,7 @@ async function runKeywordAgent(deps, { runId, market, budget, getSettings, saveS
   const wasTrial = k => events.get(keyOf(k))?.some(e => e.adjacent);
   const nextPage = (k) => cursors.cursorOf(db, market, k).page;
   const table = async () => {
-    data = await loadData(db);
+    data = await loadData(db,{learning:true});
     const analysis = analyze(data, params);
     return keywordTable({ analysis, data, market, lists: lists(), rates, searchedThisRun: st.searched.map(s => s.keyword), events, since, nextPage, history });
   };

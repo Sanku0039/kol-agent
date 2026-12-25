@@ -78,7 +78,7 @@ function trackOf(p, keyword) {
   return p.map.get(key(keyword)) || 'other';
 }
 function mature(r, weeks) {
-  return !r.attribution_fault && r.settled_at && r.settled_at <= nowIso() && r.settled_at >= r.due_at && r.cost > 0 &&
+  return !r.recon_hold && !r.attribution_fault && r.settled_at && r.settled_at <= nowIso() && r.settled_at >= r.due_at && r.cost > 0 &&
     Number.isInteger(r.goal === 'growth' ? r.users : r.views) &&
     Date.parse(r.due_at) - Date.parse(r.signed_at) === weeks * 604800000;
 }

@@ -77,7 +77,7 @@ function earlyResults(rows,cohort,rule) {
   const data = rows.filter(r => r.snap.strategy.pilot === cohort);
   const weeks = data.map(r => {
     const f = parseJson(r.feedback);
-    if (r.attribution_fault || !f || f.stale || f.paused || f.early) return null;
+    if (r.recon_hold || r.attribution_fault || !f || f.stale || f.paused || f.early) return null;
     const w = f.periods?.[1] || f.periods?.[0];
     if (!w || w.users == null || !(w.cost>0) || !Number.isFinite(Date.parse(w.date)) || Date.parse(w.date) < Date.parse(r.signed_at.slice(0,10))+7*86400000 ||
         Date.parse(w.date)>Date.now()) return null;
@@ -114,14 +114,14 @@ function report(db,trials,rows,rule) {
     if (t.arm==='blind' ? manual.has(t.cohort+'/'+t.channel_id) : sent.has(t.channel_id)) r.contacted++;
     if (!p) continue;
     r.signed++;
-    if (!p.settled_at || p.settled_at < p.due_at || p.settled_at > nowIso()) { r.pending++; continue; }
+    if (p.recon_hold || !p.settled_at || p.settled_at < p.due_at || p.settled_at > nowIso()) { r.pending++; continue; }
     r.settled++;
     const result = rule.goal === 'growth' ? p.users : p.views;
     r.cost += p.cost;
     r.results += result;
     r.byCreator.push([p.cost,result]);
     for (const x of histories.get(t.channel_id) || []) {
-      if (x.signed_at <= p.signed_at || !x.settled_at || x.settled_at < x.due_at || x.settled_at > nowIso() ||
+      if (x.recon_hold || x.signed_at <= p.signed_at || !x.settled_at || x.settled_at < x.due_at || x.settled_at > nowIso() ||
           Date.parse(x.due_at)-Date.parse(x.signed_at) !== window*604800000) continue;
       r.repeat.n++;
       r.repeat.cost += x.cost;

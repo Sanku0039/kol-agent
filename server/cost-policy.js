@@ -25,11 +25,14 @@ function configure(db, market, goal, body) {
 function budget(db, market, goal) {
   const rule = ruleFor(db, market, goal);
   if (!rule) return null;
-  const { reserved, spent } = db.raw.prepare(`SELECT
+  let { reserved, spent } = db.raw.prepare(`SELECT
       COALESCE(SUM(CASE WHEN settled_at IS NULL THEN MAX(quote,COALESCE(accrued,0)) ELSE cost END),0) AS reserved,
       COALESCE(SUM(COALESCE(cost,accrued,0)),0) AS spent
     FROM placements WHERE market=? AND goal=? AND substr(signed_at,1,7)=?`).get(market, goal, month());
-  return { ...rule, month: month(), reserved, spent, remaining: Math.max(0, rule.monthly_cap - reserved) };
+  const {unassigned}=db.raw.prepare("SELECT COALESCE(SUM(suspense),0) unassigned FROM cash_payments WHERE market=? AND goal=? AND substr(paid,1,7)=?").get(market,goal,month());
+  reserved+=unassigned;
+  spent+=unassigned;
+  return { ...rule, month: month(), unassigned,reserved, spent, remaining: Math.max(0, rule.monthly_cap - reserved) };
 }
 
 function reserve(db, market, goal, quote) {
@@ -70,6 +73,7 @@ function gateFor(db, market) {
   const promoted = require('./creator-advancement').existing(db, market, goal);
   const b = budget(db, market, goal);
   const lossBudget = loss.report(db,market,goal);
+  const unsettled=new Set(db.raw.prepare('SELECT channel_id FROM placements WHERE market=? AND recon_hold=1').all(market).map(r=>r.channel_id));
   const paused = new Set();
   const finalOver = new Set();
   const flagged = new Set();
@@ -89,6 +93,7 @@ function gateFor(db, market) {
     if (holds.has(scopeOf(parseJson(p.snapshot)?.origin, p.tier))) affected.add(p.channel_id);
   }
   return (id, tier) => {
+    if (unsettled.has(id)) return 'reconciliation';
     if (flagged.has(id)) return 'promotion_warning';
     if (paused.has(id)) return 'creator_cost';
     if (holds.has('loss') || lossBudget?.available === 0) return 'loss_cap';
@@ -156,7 +161,7 @@ function assess(db, rule, scope, rows, detail = {}) {
 async function compare(db, rule, rows, kind, weights) {
   const key = kind + '_experiment';
   const arm = kind + '_arm';
-  const concurrent = rows.filter(p => !p.attribution_fault && p.s[key] && ['treatment', 'control'].includes(p.s[arm]));
+  const concurrent = rows.filter(p => !p.recon_hold && !p.attribution_fault && p.s[key] && ['treatment', 'control'].includes(p.s[arm]));
   for (const group of groups(concurrent, p => JSON.stringify([p.s[key], p.s.origin || p.tier,
     kind === 'rank' ? p.tier : p.s.rank_experiment || 0])).values()) {
     const test = group.filter(p => p.s[arm] === 'treatment');
@@ -184,7 +189,7 @@ async function monitor(db, rule, placements) {
   const b = budget(db, market, goal);
   if (b.reserved > b.monthly_cap) hold(db, rule, 'budget', { month: b.month, reserved: b.reserved, limit: b.monthly_cap });
   const weights = rank.rankings(db, market, goal, placements);
-  for (const rows of cohorts(placements, rule).values()) {
+  for (const rows of cohorts(placements.filter(p=>!p.recon_hold), rule).values()) {
     assess(db, rule, 'all', rows);
     for (const [scope, group] of groups(rows, p => scopeOf(p.s.origin, p.tier))) {
       if (scope.includes('>')) assess(db, rule, scope, group);
@@ -217,7 +222,7 @@ async function cycle(db, market) {
     require('./user-quality').refresh(tx,market);
     for (const {goal} of tx.raw.prepare('SELECT goal FROM loss_rules WHERE market=?').all(market))
       loss.refresh(tx,market,goal,rows);
-    if (rows.length) for (const rule of rules) await monitor(tx, rule, rows);
+    for (const rule of rules) await monitor(tx, rule, rows);
   });
 }
 

@@ -11,7 +11,7 @@ export function rateOf(d, settings) {
 
 export function outcomeOf(d, settings) {
   const rate = rateOf(d, settings);
-  const cost = (d.prepay_pkr || 0) + (d.paid_pkr || 0);
+  const cost = (d.prepay_pkr || 0) + (d.paid_pkr || 0) + (d.cash_delta || 0)*rate/100;
   const perUser = d.users > 0 ? cost / d.users : null;
   let outcome;
   if (!d.payments?.length && !d.users && d.outcome !== 'dead') outcome = 'pending';

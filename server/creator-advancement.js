@@ -16,7 +16,7 @@ function settled(rows, rule) {
     .map(p => {
       const outcome = p.goal === 'growth' ? p.users : p.views;
       const weeks = (Date.parse(p.due_at) - Date.parse(p.signed_at)) / 604800000;
-      const valid = !p.attribution_fault && Number.isSafeInteger(weeks) && weeks > 0 && Date.parse(p.settled_at) >= Date.parse(p.due_at) &&
+      const valid = !p.recon_hold && !p.attribution_fault && Number.isSafeInteger(weeks) && weeks > 0 && Date.parse(p.settled_at) >= Date.parse(p.due_at) &&
         Number.isSafeInteger(p.cost) && p.cost > 0 && Number.isSafeInteger(outcome) && outcome >= 0;
       return { ...p, outcome, weeks, per100: valid ? outcome * 10000 / p.cost : null };
     }).sort((a, b) => a.settled_at.localeCompare(b.settled_at) || a.id.localeCompare(b.id));

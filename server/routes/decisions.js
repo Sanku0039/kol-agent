@@ -49,7 +49,7 @@ function matchingDeals(history, p) {
 async function dashboard(db, market, config) {
   const ctx = await context(db, market);
   const imported = await benchmarks(db, market, ctx.weeks);
-  const history = imported.concat(ctx.placements.filter(p => !p.attribution_fault && p.settled_at && p.users != null));
+  const history = imported.concat(ctx.placements.filter(p => !p.recon_hold && !p.attribution_fault && p.settled_at && p.users != null));
   const active = new Set(ctx.placements.filter(p => !p.settled_at).map(p => p.channel_id));
   const visible = ctx.creators.filter(c => (c.tier || c.reserve) && c.block !== 'incomplete' && c.block !== 'p3' && !active.has(c.id));
   const creators = visible.map(c => c.block === 'sample'
@@ -64,12 +64,13 @@ async function dashboard(db, market, config) {
     || (b.fit ?? -1) - (a.fit ?? -1)
     || growth.comparePotential(!a.block && trends.get(a.id), !b.block && trends.get(b.id)));
   const choices = weekly.available(db, market);
+  const payees=new Map(db.raw.prepare('SELECT placement_id,payee FROM payment_payees').all().map(r=>[r.placement_id,r.payee]));
   const placements = ctx.placements.map(({ snapshot, ...p }) => {
     const feedback = parseJson(p.feedback);
     const last = feedback?.periods.at(-1);
     const linked = p.deal_id && !feedback?.stale && last?.users != null && last.cost > 0
-      ? [{ id: p.deal_id, deal_date: last.date, users: last.users, cost: last.cost }] : [];
-    return { ...p, outcome_state:require('../failure-learning').outcomeState(p), quality_latest:ctx.user_quality.observations.find(row=>row.placement_id===p.id),
+      ? [{ id: p.deal_id, deal_date: last.date, users: last.users, cost: p.accrued ?? last.cost }] : [];
+    return { ...p, payee:payees.get(p.id), outcome_state:require('../failure-learning').outcomeState(p), quality_latest:ctx.user_quality.observations.find(row=>row.placement_id===p.id),
       feedback, signed_growth: parseJson(snapshot)?.growth, contact_source: parseJson(snapshot)?.contact_source || 'unknown', promotion: parseJson(p.promotion), origin: parseJson(snapshot)?.origin,
       choices: p.settled_at || p.deal_id ? [] : choices.filter(d => weekly.matches(d, p)),
       imports: p.settled_at ? [] : p.deal_id ? linked :
@@ -87,7 +88,7 @@ async function dashboard(db, market, config) {
       COUNT(CASE WHEN EXISTS(SELECT 1 FROM placements p WHERE p.channel_id=s.channel_id
         AND p.signed_at>=s.sampled_at AND p.tier='P3' AND p.settled_at IS NOT NULL) THEN 1 END) AS settled
     FROM sampled s LEFT JOIN emails e ON e.channel_id=s.channel_id AND e.sent_at>=s.sampled_at`).get(market);
-  return { ...ctx, creators, placements, funnel, failure_learning:require('../failure-learning').report(db,ctx),
+  return { ...ctx, creators, placements, funnel, payments:require('../payment-reconciliation').report(db,market,ctx.goal), failure_learning:require('../failure-learning').report(db,ctx),
     strategy: ctx.strategy ? tracks.summary(db,ctx.strategy) : tracks.disabled(db,market,ctx.goal,ctx.weeks),
     p3_learning: advancement.patterns(db, market, ctx.goal, ctx.weeks),
     growth: watch,
@@ -195,17 +196,23 @@ function allocate(db,ctx,body) {
 async function settle(db, ctx, body) {
   const p = ctx.placements.find(x => x.id === body.id);
   check(p && !p.settled_at && p.due_at <= nowIso() && body.confirmed === true, 'NOT_MATURE', 'Confirm final results after the observation period');
+  check(!p.recon_hold,'RECON_HOLD','Resolve the payment discrepancy before confirming settlement');
   let { users, cost } = body;
+  let settledWeek=null;
   if (p.deal_id && body.deal_id) {
     const f = parseJson(p.feedback);
     const last = f?.periods.at(-1);
     check(p.deal_id === body.deal_id && !f?.stale && last?.users != null, 'BAD_DEAL', 'Verify the linked weekly results');
-    ({ users, cost } = last);
+    users=last.users;
+    cost=p.accrued;
+    settledWeek=last.date;
   } else if (body.deal_id) {
     const hit = matchingDeals(await benchmarks(db, ctx.market, ctx.weeks), p).find(d => d.id === body.deal_id);
     check(hit, 'BAD_DEAL', 'Choose an unused settled deal for this creator');
     ({ users, cost } = hit);
   }
+  const {paid}=db.raw.prepare("SELECT COALESCE(SUM(cents),0) paid FROM cash_payments WHERE related=? AND state<>'pending'").get(p.id);
+  check(!(cost<paid),'RECON_COST','The final cost must include all confirmed debits');
   const views = body.views ?? null;
   check((count(users) || (p.goal === 'reach' && users == null)) && (count(views) || (p.goal === 'growth' && views == null)),
     'RESULT', 'Enter a final outcome, including zero');
@@ -216,17 +223,27 @@ async function settle(db, ctx, body) {
   check(contribution == null || (Number.isSafeInteger(contribution) && Math.abs(contribution) <= 1e12),
     'CONTRIBUTION', 'Enter the attributed value before the creator fee in CNY cents or leave it blank');
   // Do not discard a cost overrun. It must count towards the stop condition.
-  db.raw.prepare(`UPDATE placements SET cost=?, users=?, views=?, settled_at=?, deal_id=?, contribution=?, attribution_fault=? WHERE id=?`)
-    .run(budgets.money(cost), users ?? null, views, nowIso(), p.deal_id || body.deal_id || null, contribution, fault?.trim() || null, p.id);
+  db.raw.prepare(`UPDATE placements SET cost=?, users=?, views=?, settled_at=?, deal_id=?, contribution=?, attribution_fault=?,settled_week=? WHERE id=?`)
+    .run(budgets.money(cost), users ?? null, views, nowIso(), p.deal_id || body.deal_id || null, contribution, fault?.trim() || null, settledWeek,p.id);
   if (p.batch_id) db.raw.prepare('UPDATE trial_batches SET sealed_at=COALESCE(sealed_at,?) WHERE id=?').run(nowIso(), p.batch_id);
 }
 
 async function apply(db, market, body) {
   const ctx = await context(db, market);
   const { action } = body;
-  check(body.goal === ctx.goal, 'STALE', 'Refresh the market goal');
+  const paymentAction=['payment_import','payment_payee','payment_resolve'].includes(action);
+  check(paymentAction ? ['growth','reach'].includes(body.goal) : body.goal === ctx.goal, 'STALE', 'Refresh the market goal');
   const note = noteOf(body);
   switch (action) {
+    case 'payment_import':
+      require('../payment-reconciliation').ingest(db,market,body.goal,body.items);
+      break;
+    case 'payment_payee':
+      require('../payment-reconciliation').setPayee(db,market,body.goal,body.id,body.payee);
+      break;
+    case 'payment_resolve':
+      require('../payment-reconciliation').resolve(db,market,body.goal,body);
+      break;
     case 'tracks':
       tracks.configure(db,market,ctx.goal,body);
       break;
@@ -309,6 +326,12 @@ async function apply(db, market, body) {
 module.exports = function decisionRoutes(deps) {
   const { db, config } = deps;
   const r = express.Router();
+  r.get('/:market/placements/:id/weekly-history',handle(req=>{
+    const p=db.raw.prepare('SELECT deal_id FROM placements WHERE market=? AND id=?').get(req.params.market,req.params.id);
+    check(p,'PLACEMENT','Choose a placement in this market');
+    return db.raw.prepare('SELECT before_json,after_json,at FROM weekly_revisions WHERE deal_id=? ORDER BY id DESC')
+      .all(p.deal_id).map(v=>({at:v.at,before:parseJson(v.before_json),after:parseJson(v.after_json)}));
+  }));
   r.post('/:market/profile', handle(req => require('../track-profile').preview(deps,req.params.market,req.body || {})));
   r.get('/:market', handle(async req => {
     const data = await dashboard(db, req.params.market, config);
@@ -363,7 +386,7 @@ module.exports = function decisionRoutes(deps) {
       if (body.action==='track_sample' && body.design==='blind')
         check(deps.auth.negotiatorEnabled,'NEGOTIATOR','Configure an independent negotiator first');
       await apply(tx, market, body);
-      if (['quality_rules','allocate_blind','loss_limits','limits', 'settle', 'attribution_fault', 'link_deal', 'commit', 'goal', 'resume_cost', 'open'].includes(body.action)) await policy.cycle(tx, market);
+      if (['payment_import','payment_payee','payment_resolve','quality_rules','allocate_blind','loss_limits','limits', 'settle', 'attribution_fault', 'link_deal', 'commit', 'goal', 'resume_cost', 'open'].includes(body.action)) await policy.cycle(tx, market);
     });
     return { ok: true };
   }));

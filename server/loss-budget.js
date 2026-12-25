@@ -31,7 +31,7 @@ function calibration(db,rule,p,week) {
   const rows = db.raw.prepare(`SELECT a.channel_id,a.cost,a.contribution,a.quote,f.base,f.data
     FROM loss_forecasts f JOIN placements a ON a.id=f.placement_id
     WHERE a.market=? AND a.goal=? AND a.tier=? AND a.channel_id<>? AND f.week=?
-      AND a.attribution_fault IS NULL AND a.contribution IS NOT NULL AND a.settled_at>=a.due_at AND a.settled_at<=?
+      AND a.recon_hold=0 AND a.attribution_fault IS NULL AND a.contribution IS NOT NULL AND a.settled_at>=a.due_at AND a.settled_at<=?
       AND f.at<a.settled_at AND a.cost>0 ORDER BY a.settled_at DESC`)
     .all(rule.market,rule.goal,p.tier,p.channel_id,week,nowIso());
   const seen = new Set(), errors = [];
@@ -94,10 +94,14 @@ function report(db,market,goal) {
     const evidence=parseJson(r.data,{});
     detail.push({id:r.id,planned,current,week:r.week,n:evidence.n ?? 0,underestimated:evidence.underestimated ?? 0,adjusted:evidence.error!=null});
   }
+  const {unassigned}=db.raw.prepare("SELECT COALESCE(SUM(suspense),0) unassigned FROM cash_payments WHERE market=? AND goal=? AND paid>=?")
+    .get(market,goal,rule.started.slice(0,10));
+  pending+=unassigned;
+  ordinary+=unassigned;
   const used=realized+pending;
   const buffer_used=Math.min(rule.buffer,surprise);
   const available=Math.max(0,rule.cap-rule.buffer-ordinary-Math.max(0,surprise-rule.buffer));
-  return {...rule,realized,pending,missing,used,ordinary,surprise,buffer_used,available,detail,
+  return {...rule,realized,pending,unassigned,missing,used,ordinary,surprise,buffer_used,available,detail,
     quantile:quantile(rule),over:used>rule.cap};
 }
 

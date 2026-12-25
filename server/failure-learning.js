@@ -2,6 +2,7 @@ const {nowIso,parseJson} = require('./util');
 
 function outcomeState(p) {
   if (p.goal !== 'growth') return null;
+  if (p.recon_hold) return 'reconciliation';
   if (p.attribution_fault) return 'attribution_fault';
   if (p.settled_at && p.settled_at >= p.due_at && p.settled_at <= nowIso() && p.users != null)
     return p.users === 0 ? 'final_zero' : 'final';

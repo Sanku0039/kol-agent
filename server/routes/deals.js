@@ -23,7 +23,7 @@ module.exports = function dealRoutes({ db }) {
   const r = express.Router();
   const withFeedback = fn => db.transaction(async tx => {
     const result = await fn(tx);
-    for (const { market } of tx.raw.prepare('SELECT DISTINCT market FROM placements WHERE settled_at IS NULL AND deal_id IS NOT NULL').all()) {
+    for (const { market } of tx.raw.prepare('SELECT DISTINCT market FROM placements WHERE deal_id IS NOT NULL AND (settled_at IS NULL OR settled_week IS NOT NULL) UNION SELECT market FROM cash_payments').all()) {
       await require('../cost-policy').cycle(tx, market);
     }
     return result;

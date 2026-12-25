@@ -23,7 +23,7 @@ function configure(db,input) {
 
 function allocation(db,markets=MARKETS) {
   const {minimum}=rules(db);
-  const rows=db.raw.prepare(`SELECT * FROM placements WHERE attribution_fault IS NULL AND settled_at>=due_at AND settled_at<=?
+  const rows=db.raw.prepare(`SELECT * FROM placements WHERE recon_hold=0 AND attribution_fault IS NULL AND settled_at>=due_at AND settled_at<=?
     AND cost>0 ORDER BY settled_at DESC`).all(nowIso());
   const evidence=markets.map(market=>{
     const goal=parseJson(db.raw.prepare('SELECT value FROM settings WHERE key=?').get('goal_'+market)?.value,'growth');

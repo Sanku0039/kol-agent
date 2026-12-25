@@ -554,6 +554,23 @@ function v21(raw) {
     UPDATE deals SET excluded=0 WHERE excluded=1 AND excluded_reason GLOB 'over_cost_per_user:*';`);
 }
 
+function v22(raw) {
+  raw.exec(`ALTER TABLE placements ADD COLUMN recon_hold INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE placements ADD COLUMN cash_delta INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE placements ADD COLUMN settled_week TEXT;
+    CREATE TABLE weekly_revisions(id INTEGER PRIMARY KEY,deal_id TEXT NOT NULL,file_hash TEXT NOT NULL,
+      before_json TEXT NOT NULL,after_json TEXT NOT NULL,at TEXT NOT NULL,UNIQUE(deal_id,file_hash));
+    CREATE TABLE payment_payees(placement_id TEXT PRIMARY KEY REFERENCES placements(id),payee TEXT NOT NULL);
+    CREATE TABLE cash_payments(id INTEGER PRIMARY KEY,source TEXT NOT NULL,reference TEXT NOT NULL,
+      market TEXT NOT NULL,goal TEXT NOT NULL,payee TEXT NOT NULL,kind TEXT NOT NULL,
+      currency TEXT NOT NULL,minor INTEGER NOT NULL,cents INTEGER NOT NULL,paid TEXT NOT NULL,service TEXT,
+      order_ref TEXT,state TEXT NOT NULL DEFAULT 'pending',related TEXT REFERENCES placements(id),
+      reason TEXT,slot TEXT,delta INTEGER NOT NULL DEFAULT 0,suspense INTEGER NOT NULL DEFAULT 0,
+      override_id TEXT REFERENCES placements(id),decision TEXT,note TEXT,reviewed_at TEXT,
+      UNIQUE(source,reference));
+    CREATE INDEX payments_scope ON cash_payments(market,goal);`);
+}
+
 const MIGRATIONS = [
   { version: 2, name: 'roi-feedback lineage and ledgers', up: v2 },
   { version: 3, name: 'channel queue and quota key', up: v3 },
@@ -575,6 +592,7 @@ const MIGRATIONS = [
   { version: 19, name: 'parallel market dispatch', up: v19 },
   { version: 20, name: 'acquired user quality', up: v20 },
   { version: 21, name: 'failure evidence', up: v21 },
+  { version: 22, name: 'payment reconciliation', up: v22 },
 ];
 const LATEST = MIGRATIONS[MIGRATIONS.length - 1].version;
 

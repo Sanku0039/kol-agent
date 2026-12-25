@@ -90,6 +90,7 @@ function baseline(pool, p, key, n) {
 }
 
 function refresh(db, market, placements, limit) {
+  const changes=require('./payment-reconciliation').reconcile(db,market,placements);
   const rates = db.raw.prepare('SELECT * FROM fx_rates').all();
   const weeks = new Map();
   for (const w of db.raw.prepare(`SELECT w.* FROM deal_weeks w JOIN deals d ON d.id=w.deal_id
@@ -100,29 +101,40 @@ function refresh(db, market, placements, limit) {
   const today = nowIso().slice(0, 10);
   const sources = new Map();
   const pool = [];
-  for (const d of db.raw.prepare(`SELECT d.*,c.found_keyword,p.snapshot,p.goal,p.settled_at,p.tier,p.attribution_fault
+  for (const d of db.raw.prepare(`SELECT d.*,c.found_keyword,p.snapshot,p.goal,p.settled_at,p.tier,p.attribution_fault,p.recon_hold
       FROM deals d LEFT JOIN channels c ON d.channel_id=c.id LEFT JOIN placements p ON d.id=p.deal_id
       WHERE d.market=? AND d.estimated=0 AND d.excluded=0 ORDER BY d.deal_date DESC`).all(market)) {
     const data = series(d, weeks.get(d.id) || [], rates, today);
     if (!data) continue;
     sources.set(d.id, { d, ...data });
-    if (d.attribution_fault || d.goal && (d.goal !== 'growth' || !d.settled_at)) continue;
+    if (d.recon_hold || d.attribution_fault || d.goal && (d.goal !== 'growth' || !d.settled_at)) continue;
     if (!data.periods.length || data.periods.some(w => w.users == null || w.cost <= 0)) continue;
     if (d.goal && d.settled_at.slice(0, 10) > today) continue;
     pool.push({ channel_id: d.channel_id, settled_at: d.settled_at, tier: d.tier || d.tier_at_signing, periods: data.periods,
       topic: topic(market, parseJson(d.snapshot)?.keyword || d.found_keyword) });
   }
-  const save = db.raw.prepare('UPDATE placements SET feedback=?, accrued=? WHERE id=?');
+  const save = db.raw.prepare('UPDATE placements SET feedback=?, accrued=?,cost=?,users=?,cash_delta=? WHERE id=?');
   for (const p of placements) {
-    if (p.settled_at && parseJson(p.feedback)?.final) continue;
+    const adjustments=changes.get(p.id) || [];
+    const delta=adjustments.reduce((n,r)=>n+r.delta,0);
+    if (p.settled_at && parseJson(p.feedback)?.final && !p.settled_week && delta===p.cash_delta) continue;
     const snap = parseJson(p.snapshot, {});
     const src = sources.get(p.deal_id);
     const valid = src && matches(src.d, p);
     const old = parseJson(p.feedback, {});
     const adjacent = p.goal === 'growth' && snap.trial;
-    const periods = valid ? evaluate(src.periods, limit, adjacent) : old.periods || [];
+    const rawPeriods=valid ? src.periods.filter(w=>!p.settled_week || w.date<=p.settled_week) : [];
+    const adjusted=rawPeriods.map((w,i)=>({...w,cost:w.cost+adjustments.filter(r=>r.date<=w.date).reduce((n,r)=>n+r.delta,0),
+      new_users:w.users!=null && (!i || rawPeriods[i-1].users!=null) ? w.users-(i?rawPeriods[i-1].users:0) : null}));
+    const periods = valid ? evaluate(adjusted, limit, adjacent) : old.periods || [];
     const last = periods.at(-1);
     const history = p.goal === 'growth' ? baseline(pool, p, topic(market, snap.keyword), weekCount(p)) : null;
+    if (p.settled_at) {
+      if (p.settled_week && valid && last?.date===p.settled_week && last.users!=null) {
+        p.cost=rawPeriods.at(-1).cost+delta;
+        p.users=last.users;
+      } else p.cost+=delta-p.cash_delta;
+    }
     let paused = last?.paused || false;
     // Final confirmation isn't an extra period. An unchanged result must
     // preserve a recovery. Changed final totals override provisional data.
@@ -132,9 +144,10 @@ function refresh(db, market, placements, limit) {
     const share = history?.curve[last?.week - 1]?.share;
     const feedback = { periods, history, paused, limit: adjacent ? limit : null, final: !!p.settled_at,
       stale: !!(p.deal_id && !valid), early: share != null && share < 0.5 };
-    p.accrued = p.cost ?? (valid ? src.cost : p.accrued);
+    p.accrued = p.cost ?? (valid ? src.cost+delta : p.accrued!=null || delta ? (p.accrued || 0)-p.cash_delta+delta : null);
+    p.cash_delta=delta;
     p.feedback = JSON.stringify(feedback);
-    save.run(p.feedback, p.accrued, p.id);
+    save.run(p.feedback,p.accrued,p.cost,p.users,delta,p.id);
   }
 }
 
