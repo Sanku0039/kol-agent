@@ -99,6 +99,7 @@ export const api = {
   setOutreachManualEmail: (channelId, email) => request(`/outreach/channels/${encodeURIComponent(channelId)}/manual-email`, { method: 'POST', body: { email } }),
   retryFailedOutreach: () => request('/outreach/retry-failed', { method: 'POST', body: {} }),
   syncOutreachReplies: () => request('/outreach/replies/sync', { method: 'POST', body: {} }),
+  confirmContactIdentity: body => request('/outreach/contact-identities',{method:'POST',body}),
   reviewDecline: (id,body) => request('/outreach/replies/'+encodeURIComponent(id)+'/review',{method:'POST',body}),
   confirmBusinessContact: body => request('/outreach/contacts/confirm',{method:'POST',body}),
   selectBackupEmail: id => request('/outreach/channels/'+encodeURIComponent(id)+'/backup',{method:'POST',body:{}}),

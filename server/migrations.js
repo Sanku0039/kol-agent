@@ -571,6 +571,19 @@ function v22(raw) {
     CREATE INDEX payments_scope ON cash_payments(market,goal);`);
 }
 
+function v23(raw) {
+  raw.exec(`CREATE TABLE contact_stops(
+    id TEXT PRIMARY KEY,channel_id TEXT NOT NULL,email TEXT NOT NULL,youtube_id TEXT,url TEXT,
+    scope TEXT NOT NULL,body TEXT NOT NULL,at TEXT NOT NULL);
+    CREATE TABLE contact_identity_links(
+    a TEXT NOT NULL REFERENCES channels(id),b TEXT NOT NULL REFERENCES channels(id),
+    kind TEXT NOT NULL,evidence TEXT NOT NULL,at TEXT NOT NULL,PRIMARY KEY(a,b));
+    CREATE TABLE contact_consents(
+    stop_id TEXT NOT NULL REFERENCES contact_stops(id),channel_id TEXT NOT NULL,email TEXT NOT NULL,
+    reply_id TEXT NOT NULL,body TEXT NOT NULL,at TEXT NOT NULL,
+    PRIMARY KEY(stop_id,channel_id,email,reply_id));`);
+}
+
 const MIGRATIONS = [
   { version: 2, name: 'roi-feedback lineage and ledgers', up: v2 },
   { version: 3, name: 'channel queue and quota key', up: v3 },
@@ -593,6 +606,7 @@ const MIGRATIONS = [
   { version: 20, name: 'acquired user quality', up: v20 },
   { version: 21, name: 'failure evidence', up: v21 },
   { version: 22, name: 'payment reconciliation', up: v22 },
+  { version: 23, name: 'persistent contact preferences', up: v23 },
 ];
 const LATEST = MIGRATIONS[MIGRATIONS.length - 1].version;
 

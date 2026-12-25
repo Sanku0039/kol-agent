@@ -2,7 +2,7 @@ const { parseJson, nowIso, fail } = require('./util');
 const { notify } = require('./policy-notices');
 
 const labels = { price:'报价不合适', timing:'档期不合适', fit:'产品不匹配', uninterested:'无合作意向', optout:'要求停止联系', unknown:'原因待确认' };
-const optout = /unsubscribe|do(?:n['’]t| not) (?:email|contact|message) me|stop (?:emailing|contacting|messaging) me|remove me from|退订|不要再联系|请勿联系/i;
+const optout = require('./contact-preferences').stopText;
 const known = reason => Object.hasOwn(labels,reason);
 
 function collect(db) {
@@ -20,7 +20,7 @@ function collect(db) {
     (id,email_id,reply_id,market,reason,decision,source,learned_from,learned_note,received_at) VALUES(?,?,?,?,?,?,?,?,?,?)`);
   for (const row of rows) {
     const analysis = parseJson(row.reply_analysis, {});
-    const stop = optout.test(row.reply_text) || analysis?.decline_reason==='optout';
+    const stop = optout.test(require('./reply-sync').stripQuoted(row.reply_text)) || analysis?.decline_reason==='optout';
     if (!stop && analysis?.intent!=='decline') continue;
     const reason = stop ? 'optout' : known(analysis.decline_reason) ? analysis.decline_reason : 'unknown';
     const market = row.country || 'unknown';
@@ -28,6 +28,7 @@ function collect(db) {
     insert.run(row.id,row.email_id,row.reply_id,market,reason,stop?'hold':precedent?.decision || 'pending',
       precedent?'learned':'initial',precedent?.id || null,precedent?.rationale || null,row.reply_at);
   }
+  require('./contact-preferences').sync(db);
 }
 
 function review(db, id, input) {

@@ -109,7 +109,7 @@ async function processDue({ db, mailer, refreshQueue, log = console }, { now: fi
       out.held++;
       continue;
     }
-    const hold = blocked(db, e.channel_id);
+    const hold = blocked(db, e.channel_id,e.to_email);
     if (hold) {
       await db.exec("UPDATE emails SET status = 'draft', scheduled_at = NULL, sender_key = NULL, error = ? WHERE id = ? AND status = 'scheduled'", [hold, e.id]);
       out.held++;
@@ -118,6 +118,7 @@ async function processDue({ db, mailer, refreshQueue, log = console }, { now: fi
     // Claim it: a second worker (or a stuck tick) can't send it twice.
     const started = clock().toISOString();
     const claim = await db.transaction(async()=>{
+      if (blocked(db,e.channel_id,e.to_email)) return {changes:0};
       const day=started.slice(0,10);
       const slot=db.raw.prepare(`INSERT INTO sender_slots VALUES(?,?,?,?)
         ON CONFLICT(sender_key) DO UPDATE SET day=excluded.day,

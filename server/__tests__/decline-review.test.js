@@ -29,7 +29,7 @@ test('daily declines are bundled once and reviewed decisions apply to comparable
   function seed(id,market='PK',reason='timing') {
     db.raw.prepare('INSERT INTO channels(id,name,url,country,created_at) VALUES(?,?,?,?,?)').run(id,id,id,market,at);
     db.raw.prepare('INSERT INTO emails(id,channel_id,to_email,reply_at,reply_text,reply_analysis,created_at) VALUES(?,?,?,?,?,?,?)')
-      .run(id,id,'private@example.test',at,'Booked this month',JSON.stringify({intent:'decline',decline_reason:reason}),at);
+      .run(id,id,id+'@private.example.test',at,'Booked this month',JSON.stringify({intent:'decline',decline_reason:reason}),at);
   }
   seed('first');
   collect(db);

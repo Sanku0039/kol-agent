@@ -39,6 +39,7 @@ function confirm(db,input) {
     ON CONFLICT(email,channel_id) DO UPDATE SET note=excluded.note,confirmed_at=excluded.confirmed_at`);
   db.raw.prepare('DELETE FROM contact_representations WHERE email=?').run(email);
   for (const id of ids) save.run(email,id,note,nowIso());
+  require('./contact-preferences').sync(db);
 }
 
 function needsConfirmation(db,channelId) {
@@ -69,7 +70,8 @@ function backup(db,channelId) {
     if (!row || row.status!=='failed' || !row.error?.startsWith('Bounced:') || row.reply_at ||
         !db.raw.prepare("SELECT 1 FROM replies WHERE email_id=? AND direction='bounce'").get(row.id))
       throw fail('BOUNCE_REQUIRED','Confirm a delivery failure before selecting a backup');
-    const next=availableBackups(db,row)[0];
+    const preferences=require('./contact-preferences').sync(db);
+    const next=availableBackups(db,row).find(address=>!preferences.blocked(channelId,address));
     if (!next) throw fail('NO_BACKUP','No unused business backup address');
     db.raw.prepare(`INSERT INTO outreach_delivery_history(email_id,channel_id,to_email,sender_key,sent_at,last_attempt_at,
       status,subject,body,smtp_message_id,archived_at) VALUES(?,?,?,?,?,?,'bounced',?,?,?,?)`)

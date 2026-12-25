@@ -129,6 +129,7 @@ module.exports = function outreachRoutes(deps) {
       // Reply reading: on or off, and inboxes over 24 hours without a full pass.
       reply_sync: await syncHealth(deps),
       reply_sources: await sourceSummary(db),
+      contact_preferences:require('../contact-preferences').list(db),
       decline_reviews: declines,
       business_contacts: require('../business-contacts').groups(db),
       backup_contacts: require('../business-contacts').backups(db),
@@ -284,6 +285,10 @@ module.exports = function outreachRoutes(deps) {
   }));
 
   // Read the inboxes now instead of waiting for the next tick.
+  r.post('/contact-identities',handle(async req=>{
+    await db.transaction(tx=>require('../contact-preferences').link(tx,req.body || {}));
+    return {ok:true};
+  }));
   r.post('/replies/:id/review', handle(async req => {
     await db.transaction(async tx=>require('../decline-review').review(tx,req.params.id,req.body || {}));
     return {ok:true};

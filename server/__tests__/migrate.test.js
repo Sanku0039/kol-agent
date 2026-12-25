@@ -73,7 +73,7 @@ function oldDb() {
 test('migrate: channels deduped, emails / runs / deals / quota / settings carried over', async () => {
   const db = openDb(':memory:', { migrate: false });
   const report = migrate(oldDb(), db, () => {});
-  assert.deepEqual(report.schema, ['2 roi-feedback lineage and ledgers', '3 channel queue and quota key', '4 search page cursors', '5 scoring proposals', '6 llm prefix-cache tokens', '7 reviewed drafts', '8 creator decisions and trial budgets', '9 weekly feedback and policy controls', '10 settlement contribution', '11 creator advancements', '12 weekly channel observations', '13 creator reserve', '14 track strategy and trials', '15 blind negotiations and loss reserves', '16 daily decline reviews', '17 business contact deduplication', '18 agent recovery checkpoints', '19 parallel market dispatch', '20 acquired user quality', '21 failure evidence', '22 payment reconciliation']);
+  assert.deepEqual(report.schema, ['2 roi-feedback lineage and ledgers', '3 channel queue and quota key', '4 search page cursors', '5 scoring proposals', '6 llm prefix-cache tokens', '7 reviewed drafts', '8 creator decisions and trial budgets', '9 weekly feedback and policy controls', '10 settlement contribution', '11 creator advancements', '12 weekly channel observations', '13 creator reserve', '14 track strategy and trials', '15 blind negotiations and loss reserves', '16 daily decline reviews', '17 business contact deduplication', '18 agent recovery checkpoints', '19 parallel market dispatch', '20 acquired user quality', '21 failure evidence', '22 payment reconciliation', '23 persistent contact preferences']);
   assert.equal(report.duplicate_results_merged, 1);
   assert.equal(report.channels, 2);
   assert.equal(report.channels_pasted, 1);

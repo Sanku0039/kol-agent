@@ -52,13 +52,17 @@ function assess(r) {
 
 function eligibility(db, ids = null, plans = new Map(), negotiation = false) {
   if (ids && !ids.length) return new Map();
+  require('./decline-review').collect(db);
+  const preferences=require('./contact-preferences').reader(db);
   const rows = db.raw.prepare(`
-    SELECT c.id, c.name, c.country, c.found_keyword, c.description, c.recent_titles, c.fit_flags, c.fit_reasons, c.found_run_id, c.queued_at,
+    SELECT c.manual_email,mail.to_email,contacts.data contacts,c.id, c.name, c.country, c.found_keyword, c.description, c.recent_titles, c.fit_flags, c.fit_reasons, c.found_run_id, c.queued_at,
       x.checked_at AS checked, s.status, s.score, s.risks, s.reasons, s.scored_at,
       e.state, e.videos, e.attempts, v.decision, v.fingerprint,
       h.market AS held_market, h.phase, h.held_at, h.evidence, h.requested_at, h.checked_at AS rechecked_at, h.result,
       (c.arm = 'agent' AND c.found_keyword = json_extract(a.steps, '$[0].detail.adjacent.keyword')) AS trial
-    FROM channels c LEFT JOIN channel_contacts x ON x.channel_id = c.id
+    FROM channels c LEFT JOIN emails mail ON mail.channel_id=c.id
+    LEFT JOIN channel_contacts contacts ON contacts.channel_id=c.id
+    LEFT JOIN channel_contacts x ON x.channel_id = c.id
     LEFT JOIN scores s ON s.channel_id = c.id
     LEFT JOIN agent_runs a ON a.id = c.found_run_id AND json_valid(a.steps)
     LEFT JOIN creator_evidence e ON e.channel_id = c.id
@@ -67,7 +71,7 @@ function eligibility(db, ids = null, plans = new Map(), negotiation = false) {
     ${ids ? 'WHERE c.id IN (' + inList(ids) + ')' : ''}`).all(...(ids || []));
   const batches = new Map();
   const declined = new Set(db.raw.prepare(`SELECT DISTINCT e.channel_id FROM decline_reviews d JOIN emails e ON e.id=d.email_id
-    WHERE d.decision IN ('hold','pending')`).all().map(r=>r.channel_id));
+    WHERE d.decision IN ('hold','pending') AND d.reason<>'optout'`).all().map(r=>r.channel_id));
   const policies = new Map();
   const controlled = new Set(db.raw.prepare(`SELECT b.channel_id FROM blind_cases b
     JOIN track_trials t ON t.cohort=b.cohort AND t.channel_id=b.channel_id
@@ -115,12 +119,17 @@ function eligibility(db, ids = null, plans = new Map(), negotiation = false) {
       gate.block = policies.get(r.country)(r.id, gate.tier) || gate.block;
     }
     if (controlled.has(r.id) && (!negotiation || !r.allocation?.pilot) && !gate.block) gate.block='blind';
-    if (declined.has(r.id) && !gate.block) gate.block='reply_decline';
+    const address=r.to_email || r.manual_email || parseJson(r.contacts,{})?.emails?.[0]?.value;
+    if (preferences.blocked(r.id,address)) gate.block='reply_decline';
+    else if (declined.has(r.id) && !gate.block) gate.block='reply_decline';
     return [r.id, gate];
   }));
 }
 
-const blocked = (db, id) => eligibility(db, [id]).get(id)?.block;
+const blocked = (db, id, email) => {
+  const gate=eligibility(db,[id]).get(id)?.block;
+  return (email && require('./contact-preferences').reader(db).blocked(id,email)) ? 'reply_decline' : gate;
+};
 // Older fixed-arm errors had no keyword attribution. Conservatively omit
 // those runs from performance estimates but keep the billed quota visible.
 function failedPages(db) {

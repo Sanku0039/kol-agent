@@ -1,3 +1,4 @@
+import ContactPreferences from './ContactPreferences';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { useToast } from '../components/Toast';
@@ -696,6 +697,7 @@ export default function OutreachPage() {
         sync={checkReplies} syncing={busy} />
       <ReplySyncNotice sync={data.reply_sync} t={t} />
       <DeclineReviews rows={(data.decline_reviews || []).filter(r=>country==='all'||r.market===country)} load={load}/>
+      {data.contact_preferences && <ContactPreferences data={data.contact_preferences} channels={data.items} load={load}/>}
       <BusinessContacts groups={data.business_contacts || []} backups={data.backup_contacts || []} load={load}/>
 
       {!job ? (
